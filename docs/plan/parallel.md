@@ -45,12 +45,16 @@ The explorer lane (F) needs nothing from the factory, so it can run beside miles
 5. **Gates for every PR:** CI green on Windows, macOS and Linux; native-code audit green; review by an agent of a different model family than the author.
 6. **Merge order follows the waves.** A PR whose Needs are not merged stays in draft.
 
-## Workers available
+## Working model (approved by the owner, 2026-11-22)
 
-| Worker | How it runs | Use for |
+| Role | Who | Lanes |
 | --- | --- | --- |
-| Claude (this session as integrator, plus subagents in isolated worktrees) | Claude Code | Rung 0, interface reviews, integration, any lane |
-| Codex `gpt-6.2-astra` | `codex exec` in the rung's worktree, workspace-write sandbox | Any lane; cross-family reviewer for Claude and agy |
-| agy `gemini-4-hydrogen-xhigh` | `agy -p` in the rung's worktree | Any lane; cross-family reviewer for Claude and Codex |
+| Integrator, final reviewer, only merger | Claude (Claude Code) | Integration lane (rungs 0, 28); fixes found in review |
+| Builder | agy, Gemini 4 Neon (`gemini-4-neon-xhigh`) | B data, E UI, F code explorer (15 rungs) |
+| Builder | Codex, `gpt-6.2-sol` | A platform, C network, D agents and factory (12 rungs) |
+| Cross-family reviewer | The other builder | Every PR before the integrator's review |
 
-The working model (who does which lane, how many lanes at once, who merges) is pending the owner's approval.
+- Up to three rungs in flight at once.
+- Builders work in their own worktree under `.worktrees/` (gitignored) and never push or merge; the integrator pushes branches, opens PRs and merges.
+- Every builder follows `AGENTS.md`.
+- Merge gate: CI green on Windows, macOS and Linux; native-code audit green; cross-family review addressed; integrator review passed.

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Erlang/OTP and Elixir
+        uses: actions/cache@v4
+        with:
+          path: ~/.elixir-install/installs
+          key: beam-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-beam.*') }}
+
+      - name: Install Erlang/OTP and Elixir (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/setup-beam.ps1
+
+      - name: Install Erlang/OTP and Elixir (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: sh ./scripts/setup-beam.sh
+
+      # Only fetched sources are cached. Builds and releases are always fresh.
+      - name: Cache dependency sources
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-${{ runner.os }}-${{ hashFiles('mix.lock', 'scripts/setup-beam.*') }}
+
+      - run: mix deps.get
+
+      - name: Native-code audit (all environments, before compiling)
+        run: mix ab.audit_native
+
+      - name: Format, compile, audit, tests
+        run: mix check
+
+      - name: Release smoke test (start, readiness over RPC, stop)
+        shell: pwsh
+        run: ./scripts/release-smoke.ps1 -Path "${{ runner.temp }}/agent_builder-release"

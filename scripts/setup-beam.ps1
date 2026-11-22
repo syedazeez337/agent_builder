@@ -51,10 +51,22 @@ if ($newPath -ne $userPath) {
 }
 $env:Path = "$otpBin;$elixirBin;$env:Path"
 
+# On GitHub Actions, expose the binaries to later steps.
+if ($env:GITHUB_PATH) {
+    Add-Content -Path $env:GITHUB_PATH -Value $otpBin
+    Add-Content -Path $env:GITHUB_PATH -Value $elixirBin
+}
+
+# Native commands do not throw on failure, so check each exit code.
+function Invoke-Native([string]$what, [scriptblock]$block) {
+    & $block
+    if ($LASTEXITCODE -ne 0) { throw "$what failed with exit code $LASTEXITCODE" }
+}
+
 # Package tooling.
-& "$elixirBin\mix.bat" local.hex --force --if-missing
-& "$elixirBin\mix.bat" local.rebar --force --if-missing
+Invoke-Native 'mix local.hex' { & "$elixirBin\mix.bat" local.hex --force --if-missing }
+Invoke-Native 'mix local.rebar' { & "$elixirBin\mix.bat" local.rebar --force --if-missing }
 
 # Verify.
-& "$otpBin\erl.exe" -noshell -eval "io:format(""OTP ~s, ERTS ~s~n"",[erlang:system_info(otp_release),erlang:system_info(version)]), halt()."
-& "$elixirBin\elixir.bat" --version
+Invoke-Native 'OTP probe' { & "$otpBin\erl.exe" -noshell -eval "io:format(""OTP ~s, ERTS ~s~n"",[erlang:system_info(otp_release),erlang:system_info(version)]), halt()." }
+Invoke-Native 'elixir --version' { & "$elixirBin\elixir.bat" --version }
