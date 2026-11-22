@@ -1,0 +1,79 @@
+# Integrator tool: create a worktree for a rung and start a builder in it.
+#   ./scripts/build-rung.ps1 -Rung 3 -Name data -Engine neon
+#   ./scripts/build-rung.ps1 -Rung 1 -Name platform -Engine codex
+#   ./scripts/build-rung.ps1 -Rung 3 -Name data -Engine neon -Continue "<follow-up message>"
+# Builders never commit, push or merge; the integrator reviews and commits.
+param(
+    [Parameter(Mandatory)][int]$Rung,
+    [Parameter(Mandatory)][string]$Name,
+    [Parameter(Mandatory)][ValidateSet('neon', 'codex')][string]$Engine,
+    [string]$Continue
+)
+$ErrorActionPreference = 'Stop'
+
+$root = Split-Path $PSScriptRoot -Parent
+$slug = '{0:D2}-{1}' -f $Rung, $Name
+$branch = "rung/$slug"
+$tree = Join-Path $root ".worktrees/$slug"
+$logs = Join-Path $root ".worktrees/_logs"
+New-Item -ItemType Directory -Force $logs | Out-Null
+
+if (-not (Test-Path $tree)) {
+    git -C $root worktree add $tree -b $branch main
+    if ($LASTEXITCODE) { throw "git worktree add failed for $branch" }
+}
+
+# Builders need the BEAM on PATH.
+$env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+
+$canRun = if ($Engine -eq 'codex') {
+    'You can run commands in this worktree. Run `mix check` from the worktree root and iterate until it passes. You have no network: if you need a new Hex dependency, add it to mix.exs, explain why in your report, and stop; the integrator will fetch it.'
+} else {
+    'You cannot run shell commands in this session. Write code and tests carefully: follow `mix format` style exactly (98-column lines, standard Elixir formatting), compile mentally, and keep tests deterministic. The integrator runs `mix check` and will send you the output to fix.'
+}
+
+$prompt = @"
+You are the builder for rung $Rung of agent_builder (GitHub issue #$($Rung + 1)), working in the git worktree $tree on branch $branch.
+
+1. Read AGENTS.md first and follow it strictly. It overrides your defaults.
+2. Read docs/plan/ladder.md (rung $Rung: its Needs, scope and Done-when), docs/plan/parallel.md and docs/decisions/.
+3. Read the existing code under apps/ to match conventions (look at apps/ab_policy).
+4. Implement rung $Rung completely in its own umbrella app under apps/, as AGENTS.md describes. Include thorough tests, especially failure cases and cross-platform cases (Windows, macOS, Linux).
+5. $canRun
+6. Do not commit, push, merge, or change git config. Leave your changes in the worktree.
+7. Finish with the Report section that AGENTS.md requires.
+"@
+
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$log = Join-Path $logs "$slug-$Engine-$stamp"
+
+Push-Location $tree
+try {
+    if ($Engine -eq 'codex') {
+        $threadFile = Join-Path $logs "$slug.codex-thread"
+        if ($Continue) {
+            $thread = (Get-Content $threadFile -Raw).Trim()
+            codex exec resume $thread -c 'model_reasoning_effort="high"' --json -o "$log.report.md" $Continue > "$log.jsonl" 2> "$log.err"
+        } else {
+            codex exec -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s workspace-write -C $tree --json -o "$log.report.md" $prompt > "$log.jsonl" 2> "$log.err"
+            $started = Get-Content "$log.jsonl" -TotalCount 5 | Select-String '"thread.started"' | Select-Object -First 1
+            if ($started) { Set-Content $threadFile ($started.Line | ConvertFrom-Json).thread_id }
+        }
+    } else {
+        $convFile = Join-Path $logs "$slug.neon-conversation"
+        if ($Continue) {
+            $conv = Get-Content $convFile -Raw
+            agy -p $Continue --conversation $conv.Trim() --model gemini-4-neon-xhigh --mode accept-edits --output-format stream-json > "$log.jsonl" 2> "$log.err"
+        } else {
+            agy -p $prompt --model gemini-4-neon-xhigh --mode accept-edits --output-format stream-json > "$log.jsonl" 2> "$log.err"
+        }
+        $result = (Get-Content "$log.jsonl" | Select-String '"event":"result"' | Select-Object -Last 1).Line | ConvertFrom-Json
+        if ($result) {
+            Set-Content $convFile $result.result.conversation_id
+            Set-Content "$log.report.md" $result.result.response
+        }
+    }
+} finally {
+    Pop-Location
+}
+Write-Host "builder finished: $slug ($Engine), exit $LASTEXITCODE, report: $log.report.md"

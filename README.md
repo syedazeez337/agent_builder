@@ -38,13 +38,18 @@ Windows (PowerShell 7):
 ./scripts/setup-beam.ps1
 ```
 
-macOS and Linux:
+macOS and Ubuntu:
 
 ```sh
 sh ./scripts/setup-beam.sh
+export PATH="$HOME/.elixir-install/installs/otp/29.1.2/bin:$HOME/.elixir-install/installs/elixir/1.20.5-otp-29/bin:$PATH"
 ```
 
-Both install the pinned Erlang/OTP 29.1.2 and Elixir 1.20.5 for the current user, with no admin rights. Then:
+Both scripts install the pinned Erlang/OTP 29.1.2 and Elixir 1.20.5 for the current user, with no admin rights. On Windows the script also updates your user PATH; open a new terminal afterwards. On macOS and Ubuntu, add the `export` line to your shell profile.
+
+Other Linux distributions: the upstream installer supports Ubuntu only. Install Erlang/OTP 29.1.2 and Elixir 1.20.5 (built for OTP 29) another way, put them on PATH, and continue below.
+
+Then:
 
 ```sh
 mix deps.get

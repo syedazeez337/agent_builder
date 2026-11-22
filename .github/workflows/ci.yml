@@ -36,26 +36,21 @@ jobs:
         if: runner.os != 'Windows'
         run: sh ./scripts/setup-beam.sh
 
-      - name: Cache deps and build
+      # Only fetched sources are cached. Builds and releases are always fresh.
+      - name: Cache dependency sources
         uses: actions/cache@v4
         with:
-          path: |
-            deps
-            _build
-          key: mix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mix.lock', 'apps/*/mix.exs', 'mix.exs') }}
+          path: deps
+          key: deps-${{ runner.os }}-${{ hashFiles('mix.lock', 'scripts/setup-beam.*') }}
 
       - run: mix deps.get
 
-      - name: Format, compile, native-code audit, tests
+      - name: Native-code audit (all environments, before compiling)
+        run: mix ab.audit_native
+
+      - name: Format, compile, audit, tests
         run: mix check
 
-      - name: Release smoke test
+      - name: Release smoke test (start, readiness over RPC, stop)
         shell: pwsh
-        env:
-          MIX_ENV: prod
-        run: |
-          mix release --overwrite
-          $bin = if ($IsWindows) { '_build/prod/rel/agent_builder/bin/agent_builder.bat' } else { '_build/prod/rel/agent_builder/bin/agent_builder' }
-          $out = & $bin eval "AB.Policy.smoke()"
-          $out
-          if ($LASTEXITCODE -ne 0 -or -not ($out -match 'agent_builder ok')) { throw 'release smoke test failed' }
+        run: ./scripts/release-smoke.ps1 -Path "${{ runner.temp }}/agent_builder-release"

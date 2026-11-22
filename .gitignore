@@ -15,7 +15,5 @@ erl_crash.dump
 /deps/
 *.ez
 
-
 # ExUnit tmp_dir output.
 /apps/*/tmp/
-

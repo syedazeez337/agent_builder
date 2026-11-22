@@ -5,8 +5,15 @@ defmodule AB.Policy.NativeAuditTest do
 
   @moduletag :tmp_dir
 
-  defp dep(root, name, files) do
+  @elf <<0x7F, "ELF", 2, 1, 1, 0>>
+  @macho <<0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1>>
+  @pe <<"MZ", 0x90, 0, 3, 0, 0, 0>>
+  @fat_macho <<0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2>>
+  @java_class <<0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52>>
+
+  defp package(root, name, files) do
     path = Path.join(root, Atom.to_string(name))
+    File.mkdir_p!(path)
 
     for {relative, content} <- files do
       file = Path.join(path, relative)
@@ -14,86 +21,170 @@ defmodule AB.Policy.NativeAuditTest do
       File.write!(file, content)
     end
 
-    File.mkdir_p!(path)
     {name, path}
   end
 
-  test "a pure Elixir dependency passes", %{tmp_dir: root} do
-    deps =
-      Map.new([
-        dep(root, :pure, %{
-          "mix.exs" => "defmodule Pure.MixProject do\n  use Mix.Project\nend\n",
-          "lib/pure.ex" => "defmodule Pure do\nend\n",
-          "priv/static/app.js" => "console.log(1)",
-          "priv/static/app.min.js" => "x"
-        })
-      ])
-
-    assert NativeAudit.scan(deps) == []
+  defp reasons_for(root, files) do
+    {name, path} = package(root, :pkg, files)
+    %{name => path} |> NativeAudit.scan() |> Enum.map(& &1.reason)
   end
 
-  test "flags native source directories, build files and compilers", %{tmp_dir: root} do
-    deps =
-      Map.new([
-        dep(root, :cnif, %{
+  describe "scan/2" do
+    test "a pure Elixir package passes", %{tmp_dir: root} do
+      assert reasons_for(root, %{
+               "mix.exs" => "defmodule Pure.MixProject do\n  use Mix.Project\nend\n",
+               "lib/pure.ex" => "defmodule Pure do\nend\n",
+               "priv/static/app.js" => "console.log(1)",
+               "priv/static/logo.png" => <<0x89, "PNG">>,
+               "priv/data.java.class" => @java_class
+             }) == []
+    end
+
+    test "flags native source directories and always-native build files", %{tmp_dir: root} do
+      reasons =
+        reasons_for(root, %{
           "c_src/nif.c" => "int x;",
-          "Makefile" => "all:",
-          "mix.exs" => "compilers: [:elixir_make] ++ Mix.compilers()"
-        }),
-        dep(root, :rusty, %{
-          "native/rusty/Cargo.toml" => "[package]",
-          "mix.exs" => "use Rustler, otp_app: :rusty"
+          "native/x/src/lib.rs" => "",
+          "Cargo.toml" => "[package]",
+          "CMakeLists.txt" => "project(x)"
         })
-      ])
 
-    reasons = NativeAudit.scan(deps) |> Enum.group_by(& &1.dep, & &1.reason)
+      assert "has a c_src/ directory" in reasons
+      assert "has a native/ directory" in reasons
+      assert "has a Cargo.toml at its root" in reasons
+      assert "has a CMakeLists.txt at its root" in reasons
+    end
 
-    assert "has a c_src/ directory" in reasons[:cnif]
-    assert "has a Makefile at its root" in reasons[:cnif]
-    assert "uses the :elixir_make compiler" in reasons[:cnif]
-    assert "has a native/ directory" in reasons[:rusty]
-    assert "uses Rustler" in reasons[:rusty]
-  end
+    test "a Makefile counts only when it invokes a native compiler", %{tmp_dir: root} do
+      assert reasons_for(Path.join(root, "docs"), %{"Makefile" => "docs:\n\tmix docs\n"}) == []
 
-  test "flags native binaries in priv regardless of extension case", %{tmp_dir: root} do
-    deps =
-      Map.new([
-        dep(root, :bins, %{
-          "priv/watcher.EXE" => "MZ",
-          "priv/lib/nif.so" => "ELF",
-          "priv/arm64/nif.dylib" => "x"
+      assert reasons_for(Path.join(root, "nif"), %{"Makefile" => "all:\n\t$(CC) -o x x.c\n"}) ==
+               ["has a Makefile that invokes a native compiler"]
+    end
+
+    test "Mix declarations are found, comments are ignored", %{tmp_dir: root} do
+      declared =
+        reasons_for(Path.join(root, "declared"), %{
+          "mix.exs" => """
+          def project, do: [compilers: [:elixir_make] ++ Mix.compilers()]
+          defp deps, do: [{:rustler, "~> 0.38"}, {:cc_precompiler, "~> 0.1"}]
+          """
         })
-      ])
 
-    reasons = deps |> NativeAudit.scan() |> Enum.map(& &1.reason)
+      assert "declares the :elixir_make compiler" in declared
+      assert "depends on Rustler" in declared
+      assert "depends on a C precompiler" in declared
 
-    assert "ships a native binary: priv/arm64/nif.dylib" in reasons
-    assert "ships a native binary: priv/lib/nif.so" in reasons
-    assert "ships a native binary: priv/watcher.EXE" in reasons
-  end
+      commented =
+        reasons_for(Path.join(root, "commented"), %{
+          "mix.exs" =>
+            "# We do not use Rustler or {:elixir_make, ...} here.\ndefmodule X do\nend\n"
+        })
 
-  test "flags rebar port specs and the pc plugin", %{tmp_dir: root} do
-    deps =
-      Map.new([
-        dep(root, :rebar_port, %{
+      assert commented == []
+    end
+
+    test "rebar port specs and the pc plugin are found", %{tmp_dir: root} do
+      reasons =
+        reasons_for(root, %{
           "rebar.config" => "{port_specs, [{\"priv/x.so\", [\"c_src/x.c\"]}]}.\n{plugins, [pc]}."
         })
-      ])
 
-    reasons = deps |> NativeAudit.scan() |> Enum.map(& &1.reason)
+      assert "declares rebar port_specs" in reasons
+      assert "uses the rebar pc plugin" in reasons
+    end
 
-    assert "declares rebar port_specs" in reasons
-    assert "uses the rebar pc plugin" in reasons
+    test "binaries are detected by header anywhere in the tree", %{tmp_dir: root} do
+      reasons =
+        reasons_for(root, %{
+          "priv/watcher" => @elf,
+          "priv/darwin/listener" => @macho,
+          "bin/tool" => @pe,
+          "priv/universal" => @fat_macho
+        })
+
+      assert "ships a native binary: bin/tool" in reasons
+      assert "ships a native binary: priv/darwin/listener" in reasons
+      assert "ships a native binary: priv/universal" in reasons
+      assert "ships a native binary: priv/watcher" in reasons
+    end
+
+    test "binaries are detected by extension, including versioned libraries", %{tmp_dir: root} do
+      reasons =
+        reasons_for(root, %{
+          "priv/libfoo.so.1" => "x",
+          "priv/nif.DLL" => "x",
+          "priv/addon.node" => "x"
+        })
+
+      assert "ships a native binary: priv/addon.node" in reasons
+      assert "ships a native binary: priv/libfoo.so.1" in reasons
+      assert "ships a native binary: priv/nif.DLL" in reasons
+    end
+
+    test "tmp, _build and deps at a package root are skipped", %{tmp_dir: root} do
+      assert reasons_for(root, %{
+               "tmp/fixture/priv/x.so" => @elf,
+               "_build/test/lib/x.so" => @elf,
+               "deps/other/priv/x.so" => @elf
+             }) == []
+    end
+
+    test "a missing package directory is a finding, not clean", %{tmp_dir: root} do
+      assert [%{package: :ghost, reason: "source directory could not be read" <> _}] =
+               NativeAudit.scan(%{ghost: Path.join(root, "does-not-exist")})
+    end
+
+    test "allowlisted packages are skipped", %{tmp_dir: root} do
+      packages = Map.new([package(root, :approved, %{"c_src/x.c" => "int x;"})])
+
+      assert NativeAudit.scan(packages, [:approved]) == []
+      assert [%{package: :approved}] = NativeAudit.scan(packages, [])
+    end
   end
 
-  test "allowlisted dependencies are skipped", %{tmp_dir: root} do
-    deps = Map.new([dep(root, :approved, %{"c_src/x.c" => "int x;"})])
+  describe "audit_project/1" do
+    setup %{tmp_dir: root} do
+      deps = Path.join(root, "deps")
+      apps = Path.join(root, "apps")
+      File.mkdir_p!(deps)
+      File.mkdir_p!(apps)
+      %{deps: deps, apps: apps, lock: Path.join(root, "mix.lock")}
+    end
 
-    assert NativeAudit.scan(deps, [:approved]) == []
-    assert [%{dep: :approved}] = NativeAudit.scan(deps, [])
-  end
+    test "covers every fetched dep and every umbrella app", ctx do
+      package(ctx.deps, :prod_only, %{"c_src/x.c" => ""})
+      package(ctx.apps, :ab_thing, %{"priv/helper" => @elf})
+      File.write!(ctx.lock, ~s(%{"prod_only": {:hex, :prod_only, "1.0.0"}}\n))
 
-  test "a missing dependency directory yields no findings", %{tmp_dir: root} do
-    assert NativeAudit.scan(%{ghost: Path.join(root, "does-not-exist")}) == []
+      findings =
+        NativeAudit.audit_project(deps_path: ctx.deps, lockfile: ctx.lock, apps_path: ctx.apps)
+
+      assert %{package: :prod_only, reason: "has a c_src/ directory"} in findings
+      assert %{package: :ab_thing, reason: "ships a native binary: priv/helper"} in findings
+    end
+
+    test "a locked but unfetched dependency is a finding", ctx do
+      File.write!(ctx.lock, ~s(%{"missing": {:hex, :missing, "1.0.0"}}\n))
+
+      assert [
+               %{
+                 package: :missing,
+                 reason: "is in the lockfile but not fetched; run mix deps.get"
+               }
+             ] =
+               NativeAudit.audit_project(deps_path: ctx.deps, lockfile: ctx.lock)
+    end
+
+    test "an unparseable lockfile is a finding", ctx do
+      File.write!(ctx.lock, "%{oops")
+
+      assert [%{package: :"mix.lock", reason: "lockfile could not be parsed"}] =
+               NativeAudit.audit_project(deps_path: ctx.deps, lockfile: ctx.lock)
+    end
+
+    test "no lockfile and no deps passes", ctx do
+      assert NativeAudit.audit_project(deps_path: ctx.deps, lockfile: ctx.lock) == []
+    end
   end
 end

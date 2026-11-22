@@ -9,13 +9,21 @@ defmodule AB.Policy do
   @doc """
   Prints a one-line health summary and returns `:ok`.
 
-  Used by the release smoke test: `bin/agent_builder eval "AB.Policy.smoke()"`.
+  The release smoke test calls it over RPC on a started release
+  (`bin/agent_builder rpc "AB.Policy.smoke()"`) and requires `started=true`.
   """
   @spec smoke() :: :ok
   def smoke do
     IO.puts(
-      "agent_builder ok: otp=#{System.otp_release()} elixir=#{System.version()} os=#{os_family()}"
+      "agent_builder ok: otp=#{System.otp_release()} elixir=#{System.version()} " <>
+        "os=#{os_family()} started=#{started?()}"
     )
+  end
+
+  @doc "Returns true when the `:ab_policy` application is started in this node."
+  @spec started?() :: boolean()
+  def started? do
+    List.keymember?(Application.started_applications(), :ab_policy, 0)
   end
 
   @doc "Returns the operating system family as an atom."

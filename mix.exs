@@ -1,6 +1,8 @@
 defmodule AgentBuilder.MixProject do
   use Mix.Project
 
+  @audit_source "apps/ab_policy/lib/ab/policy/native_audit.ex"
+
   def project do
     [
       apps_path: "apps",
@@ -18,11 +20,14 @@ defmodule AgentBuilder.MixProject do
 
   defp aliases do
     [
+      # Runs on a clean checkout right after `mix deps.get`, before anything compiles,
+      # and covers the dependencies of every environment.
+      "ab.audit_native": &audit_native/1,
       # One command for every check CI runs, so builders and CI agree.
       check: [
         "format --check-formatted",
-        "compile --warnings-as-errors",
         "ab.audit_native",
+        "compile --warnings-as-errors",
         "test"
       ]
     ]
@@ -35,5 +40,54 @@ defmodule AgentBuilder.MixProject do
         include_executables_for: [:unix, :windows]
       ]
     ]
+  end
+
+  defp audit_native(_args) do
+    if Code.ensure_loaded?(AB.Policy.NativeAudit) do
+      run_audit()
+    else
+      Code.require_file(@audit_source, __DIR__)
+
+      try do
+        run_audit()
+      after
+        # Unload the source-loaded copy so the later compile step does not warn
+        # about redefining it.
+        :code.delete(AB.Policy.NativeAudit)
+        :code.purge(AB.Policy.NativeAudit)
+        Code.unrequire_files([Path.expand(@audit_source, __DIR__)])
+      end
+    end
+  end
+
+  defp run_audit do
+    config = Config.Reader.read!(Path.join(__DIR__, "config/config.exs"), env: Mix.env())
+    allowlist = get_in(config, [:ab_policy, :native_allowlist]) || []
+    project = Mix.Project.config()
+
+    findings =
+      AB.Policy.NativeAudit.audit_project(
+        deps_path: Mix.Project.deps_path(),
+        lockfile: Path.expand(project[:lockfile] || "mix.lock", __DIR__),
+        apps_path: Path.expand(project[:apps_path], __DIR__),
+        allowlist: allowlist
+      )
+
+    case findings do
+      [] ->
+        Mix.shell().info(
+          "Native-code audit passed (dependencies of every environment and umbrella apps)."
+        )
+
+      findings ->
+        for %{package: package, reason: reason} <- findings do
+          Mix.shell().error("  #{package}: #{reason}")
+        end
+
+        Mix.raise(
+          "Native-code audit failed: #{length(findings)} finding(s). " <>
+            "Remove the package or record an approved exception in native_allowlist."
+        )
+    end
   end
 end
