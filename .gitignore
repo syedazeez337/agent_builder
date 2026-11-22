@@ -1,2 +1,8 @@
 # Upstream clones are tracked by commit in resources.lock, not vendored.
 /resources/*/
+
+# Throwaway sample apps; delete freely.
+/sandbox/
+
+# BEAM crash dumps.
+erl_crash.dump
