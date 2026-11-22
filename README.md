@@ -12,7 +12,7 @@ The upstream projects are reference material only. Nothing of theirs is installe
 
 ## Status
 
-Planning. No application code yet.
+Building. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
 
 ## Rules
 
@@ -38,7 +38,18 @@ Windows (PowerShell 7):
 ./scripts/setup-beam.ps1
 ```
 
-This installs the pinned Erlang/OTP 29.1.2 and Elixir 1.20.5 for the current user. Setup scripts for macOS and Linux come with rung 0.
+macOS and Linux:
+
+```sh
+sh ./scripts/setup-beam.sh
+```
+
+Both install the pinned Erlang/OTP 29.1.2 and Elixir 1.20.5 for the current user, with no admin rights. Then:
+
+```sh
+mix deps.get
+mix check   # format, compile with warnings as errors, native-code audit, tests
+```
 
 To fetch the reference projects into `resources/` at their pinned commits:
 

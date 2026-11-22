@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Erlang/OTP and Elixir
+        uses: actions/cache@v4
+        with:
+          path: ~/.elixir-install/installs
+          key: beam-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-beam.*') }}
+
+      - name: Install Erlang/OTP and Elixir (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/setup-beam.ps1
+
+      - name: Install Erlang/OTP and Elixir (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: sh ./scripts/setup-beam.sh
+
+      - name: Cache deps and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps
+            _build
+          key: mix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mix.lock', 'apps/*/mix.exs', 'mix.exs') }}
+
+      - run: mix deps.get
+
+      - name: Format, compile, native-code audit, tests
+        run: mix check
+
+      - name: Release smoke test
+        shell: pwsh
+        env:
+          MIX_ENV: prod
+        run: |
+          mix release --overwrite
+          $bin = if ($IsWindows) { '_build/prod/rel/agent_builder/bin/agent_builder.bat' } else { '_build/prod/rel/agent_builder/bin/agent_builder' }
+          $out = & $bin eval "AB.Policy.smoke()"
+          $out
+          if ($LASTEXITCODE -ne 0 -or -not ($out -match 'agent_builder ok')) { throw 'release smoke test failed' }

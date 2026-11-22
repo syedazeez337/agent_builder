@@ -6,3 +6,16 @@
 
 # BEAM crash dumps.
 erl_crash.dump
+
+# Builder worktrees.
+/.worktrees/
+
+# Mix build output.
+/_build/
+/deps/
+*.ez
+
+
+# ExUnit tmp_dir output.
+/apps/*/tmp/
+

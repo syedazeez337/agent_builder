@@ -51,6 +51,12 @@ if ($newPath -ne $userPath) {
 }
 $env:Path = "$otpBin;$elixirBin;$env:Path"
 
+# On GitHub Actions, expose the binaries to later steps.
+if ($env:GITHUB_PATH) {
+    Add-Content -Path $env:GITHUB_PATH -Value $otpBin
+    Add-Content -Path $env:GITHUB_PATH -Value $elixirBin
+}
+
 # Package tooling.
 & "$elixirBin\mix.bat" local.hex --force --if-missing
 & "$elixirBin\mix.bat" local.rebar --force --if-missing
