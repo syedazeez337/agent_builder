@@ -47,6 +47,7 @@ You are the builder for rung $Rung of agent_builder (GitHub issue #$($Rung + 1))
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $log = Join-Path $logs "$slug-$Engine-$stamp"
 
+$code = 0
 Push-Location $tree
 try {
     if ($Engine -eq 'codex') {
@@ -54,8 +55,10 @@ try {
         if ($Continue) {
             $thread = (Get-Content $threadFile -Raw).Trim()
             codex exec resume $thread -c 'model_reasoning_effort="high"' --json -o "$log.report.md" $Continue > "$log.jsonl" 2> "$log.err"
+            $code = $LASTEXITCODE
         } else {
             codex exec -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s workspace-write -C $tree --json -o "$log.report.md" $prompt > "$log.jsonl" 2> "$log.err"
+            $code = $LASTEXITCODE
             $started = Get-Content "$log.jsonl" -TotalCount 5 | Select-String '"thread.started"' | Select-Object -First 1
             if ($started) { Set-Content $threadFile ($started.Line | ConvertFrom-Json).thread_id }
         }
@@ -64,8 +67,10 @@ try {
         if ($Continue) {
             $conv = Get-Content $convFile -Raw
             agy -p $Continue --conversation $conv.Trim() --model gemini-4-neon-xhigh --mode accept-edits --output-format stream-json > "$log.jsonl" 2> "$log.err"
+            $code = $LASTEXITCODE
         } else {
             agy -p $prompt --model gemini-4-neon-xhigh --mode accept-edits --output-format stream-json > "$log.jsonl" 2> "$log.err"
+            $code = $LASTEXITCODE
         }
         $result = (Get-Content "$log.jsonl" | Select-String '"event":"result"' | Select-Object -Last 1).Line | ConvertFrom-Json
         if ($result) {
@@ -76,4 +81,5 @@ try {
 } finally {
     Pop-Location
 }
-Write-Host "builder finished: $slug ($Engine), exit $LASTEXITCODE, report: $log.report.md"
+Write-Host "builder finished: $slug ($Engine), exit $code, report: $log.report.md"
+exit $code

@@ -70,6 +70,7 @@ defmodule AgentBuilder.MixProject do
         deps_path: Mix.Project.deps_path(),
         lockfile: Path.expand(project[:lockfile] || "mix.lock", __DIR__),
         apps_path: Path.expand(project[:apps_path], __DIR__),
+        resolved: Mix.Project.deps_paths(),
         allowlist: allowlist
       )
 

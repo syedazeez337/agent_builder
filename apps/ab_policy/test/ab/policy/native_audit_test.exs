@@ -7,7 +7,9 @@ defmodule AB.Policy.NativeAuditTest do
 
   @elf <<0x7F, "ELF", 2, 1, 1, 0>>
   @macho <<0xCF, 0xFA, 0xED, 0xFE, 7, 0, 0, 1>>
-  @pe <<"MZ", 0x90, 0, 3, 0, 0, 0>>
+  # A minimal PE: DOS header with e_lfanew = 64 at 0x3C, then "PE\0\0" at 64.
+  @pe <<"MZ", 0::size(58)-unit(8), 64::little-32, "PE", 0, 0, 0x64, 0x86>>
+  @fat_macho_64 <<0xCA, 0xFE, 0xBA, 0xBF, 0, 0, 0, 2>>
   @fat_macho <<0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 2>>
   @java_class <<0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52>>
 
@@ -53,6 +55,39 @@ defmodule AB.Policy.NativeAuditTest do
       assert "has a native/ directory" in reasons
       assert "has a Cargo.toml at its root" in reasons
       assert "has a CMakeLists.txt at its root" in reasons
+    end
+
+    test "Makefile comments do not count, direct compiler recipes do", %{tmp_dir: root} do
+      assert reasons_for(Path.join(root, "comment"), %{
+               "Makefile" =>
+                 "# Docs are built with gcc-style flags\ndocs:\n\tmix docs # not gcc\n"
+             }) == []
+
+      assert reasons_for(Path.join(root, "direct"), %{"Makefile" => "all:\n\tcc -o x x.c\n"}) ==
+               ["has a Makefile that invokes a native compiler"]
+    end
+
+    test "plain text starting with MZ is not a PE binary", %{tmp_dir: root} do
+      assert reasons_for(root, %{"priv/notes.txt" => "MZ notes about the project"}) == []
+    end
+
+    test "64-bit fat Mach-O is detected", %{tmp_dir: root} do
+      assert reasons_for(root, %{"priv/universal64" => @fat_macho_64}) ==
+               ["ships a native binary: priv/universal64"]
+    end
+
+    test "symlinks are reported, not followed", %{tmp_dir: root} do
+      {_name, path} = package(root, :linked, %{"priv/real.txt" => "x"})
+
+      case File.ln_s(Path.join(path, "priv/real.txt"), Path.join(path, "priv/link")) do
+        :ok ->
+          assert [%{reason: "could not inspect priv/link (symbolic link, not followed)"}] =
+                   NativeAudit.scan(%{linked: path})
+
+        {:error, _} ->
+          # The BEAM cannot create symlinks on Windows without the privilege.
+          :ok
+      end
     end
 
     test "a Makefile counts only when it invokes a native compiler", %{tmp_dir: root} do
@@ -154,7 +189,12 @@ defmodule AB.Policy.NativeAuditTest do
 
     test "covers every fetched dep and every umbrella app", ctx do
       package(ctx.deps, :prod_only, %{"c_src/x.c" => ""})
-      package(ctx.apps, :ab_thing, %{"priv/helper" => @elf})
+
+      package(ctx.apps, :ab_thing, %{
+        "mix.exs" => "defmodule AbThing.MixProject do\nend\n",
+        "priv/helper" => @elf
+      })
+
       File.write!(ctx.lock, ~s(%{"prod_only": {:hex, :prod_only, "1.0.0"}}\n))
 
       findings =
@@ -162,6 +202,52 @@ defmodule AB.Policy.NativeAuditTest do
 
       assert %{package: :prod_only, reason: "has a c_src/ directory"} in findings
       assert %{package: :ab_thing, reason: "ships a native binary: priv/helper"} in findings
+    end
+
+    test "an app with the same name cannot hide a fetched dependency", ctx do
+      package(ctx.deps, :clash, %{"c_src/x.c" => ""})
+      package(ctx.apps, :clash, %{"mix.exs" => "defmodule Clash.MixProject do\nend\n"})
+
+      findings =
+        NativeAudit.audit_project(deps_path: ctx.deps, lockfile: ctx.lock, apps_path: ctx.apps)
+
+      assert %{package: :clash, reason: "has a c_src/ directory"} in findings
+    end
+
+    test "directories under apps without a mix.exs are not packages", ctx do
+      package(ctx.apps, :not_an_app, %{"priv/x.so" => @elf})
+
+      assert NativeAudit.audit_project(
+               deps_path: ctx.deps,
+               lockfile: ctx.lock,
+               apps_path: ctx.apps
+             ) ==
+               []
+    end
+
+    test "resolved path dependencies outside deps are scanned", ctx do
+      {_, outside} =
+        package(Path.join(ctx.tmp_dir, "elsewhere"), :local_dep, %{"c_src/x.c" => ""})
+
+      findings =
+        NativeAudit.audit_project(
+          deps_path: ctx.deps,
+          lockfile: ctx.lock,
+          resolved: %{local_dep: outside}
+        )
+
+      assert findings == [%{package: :local_dep, reason: "has a c_src/ directory"}]
+    end
+
+    test "a resolved dependency with a missing source is a finding", ctx do
+      gone = Path.join(ctx.tmp_dir, "gone")
+
+      assert [%{package: :gone, reason: "is resolved by Mix but its source is missing: " <> _}] =
+               NativeAudit.audit_project(
+                 deps_path: ctx.deps,
+                 lockfile: ctx.lock,
+                 resolved: %{gone: gone}
+               )
     end
 
     test "a locked but unfetched dependency is a finding", ctx do
