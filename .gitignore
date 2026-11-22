@@ -1,0 +1,2 @@
+# Upstream clones are tracked by commit in resources.lock, not vendored.
+/resources/*/
