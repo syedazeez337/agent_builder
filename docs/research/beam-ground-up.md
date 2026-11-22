@@ -1,5 +1,7 @@
 # Building it from the ground up on Erlang/Elixir
 
+> **Superseded in part (2026-11-22):** the project is now cross-platform (Windows, macOS, Linux) and pure Erlang/Elixir with no Rust. The Rust helper, Rustler NIF and C-NIF libraries below (exqlite, tree-sitter packages, sqlite_vec) are out. The plan of record is `docs/plan/ladder.md`.
+
 Research notes, 2026-11-22. Constraints: native Windows only, no WSL, no Docker. The three upstream repos are reference material; nothing of theirs is installed or run. Feature IDs refer to `docs/features/tracker.md`.
 
 ## 1. What each repo is, at the level of mechanisms

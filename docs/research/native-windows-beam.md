@@ -2,6 +2,8 @@
 
 Research notes, 2026-11-22. Rule: everything runs natively on Windows; WSL is never used.
 
+> **Superseded in part (2026-11-22):** Rust is no longer allowed. The Job Object helper is replaced by a pure guardian process (see `docs/plan/ladder.md`, rung 2), and Rust NIFs are out.
+
 ## Machine inventory
 
 | Item | State |
