@@ -36,12 +36,13 @@ $prompt = @"
 You are the builder for rung $Rung of agent_builder (GitHub issue #$($Rung + 1)), working in the git worktree $tree on branch $branch.
 
 1. Read AGENTS.md first and follow it strictly. It overrides your defaults.
-2. Read docs/plan/ladder.md (rung $Rung: its Needs, scope and Done-when), docs/plan/parallel.md and docs/decisions/.
+2. Read docs/plan/ladder.md (rung ${Rung}: its Needs, scope and Done-when), docs/plan/parallel.md and docs/decisions/.
 3. Read the existing code under apps/ to match conventions (look at apps/ab_policy).
 4. Implement rung $Rung completely in its own umbrella app under apps/, as AGENTS.md describes. Include thorough tests, especially failure cases and cross-platform cases (Windows, macOS, Linux).
 5. $canRun
 6. Do not commit, push, merge, or change git config. Leave your changes in the worktree.
-7. Finish with the Report section that AGENTS.md requires.
+7. This is a single non-interactive session: nobody will answer questions and nothing runs after your turn ends. Do all work yourself; do not invoke or wait for subagents. Do not end your turn until the full implementation and its tests are written.
+8. Finish with the Report section that AGENTS.md requires.
 "@
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'

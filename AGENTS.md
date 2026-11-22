@@ -15,6 +15,18 @@ Rules for every agent working in this repository (Claude, Codex, Gemini, or any 
 - **Toolchain:** Erlang/OTP 29.1.2, Elixir 1.20.5. Use Elixir's `JSON` module, not Jason.
 - **No new dependency** without stating why in the PR and confirming it passes the audit.
 
+## BEAM-native and all-weather (mandatory)
+
+Read `docs/principles/beam-robustness.md` before designing anything. It is binding. In short:
+
+- Supervise every long-lived process (no bare `spawn`); name dynamic processes with `Registry`; label them with `Process.set_label/1`.
+- Crash boundaries where a failure loses least (one process per agent, run, tool call, connection, stream). Important state is rebuilt from durable storage on restart.
+- Lifecycles with phases are `:gen_statem` or explicit exhaustive state records.
+- Explicit timeouts on every call, receive, port read and request. No unbounded queues. No atoms from external input. Bound process memory (`max_heap_size`) where it can grow.
+- Slow or external work never blocks a `GenServer` callback; run it in a supervised task.
+- `:telemetry` events and `Logger` metadata at module boundaries.
+- Name the weather conditions (W1 to W11 in the principles document) your code is exposed to, and test them: crashes, restarts, timeouts, bad input, disk and network failure, Windows file locks, overload.
+
 ## Layout and naming
 
 - Umbrella project. Each rung owns one app under `apps/`, named `ab_<area>` (for example `apps/ab_platform`). Modules are namespaced `AB.<Area>` (for example `AB.Platform.Path`).
@@ -25,6 +37,7 @@ Rules for every agent working in this repository (Claude, Codex, Gemini, or any 
 
 - `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix test`, and `mix ab.audit_native` all pass locally before you report.
 - Tests cover failure cases, not only the happy path: malformed input, timeouts, crashes, and OS differences (paths, line endings, case sensitivity, executables). Use `start_supervised!/1`; never `Process.sleep/1` to wait for something.
+- Property tests (StreamData) for parsers, validators, path handling and state machines. Fault-injection or chaos tests for anything with a supervision tree.
 - No dead code, no commented-out code, no TODOs without an issue number.
 - Errors are tagged tuples (`{:ok, v}` / `{:error, reason}`) at module boundaries; raise only for programmer errors.
 - Never log or store secrets. Never print tokens.
@@ -51,4 +64,5 @@ End your final message with:
 - Checks: the exact commands you ran and their results
 - Not done / risks: anything left, and why
 - Interface changes: anything other rungs must know
+- BEAM and weather: supervision and crash boundaries chosen, timeouts, bounds, telemetry, and which W1-W11 conditions are covered by which tests
 ```

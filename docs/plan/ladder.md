@@ -22,6 +22,7 @@ Plan of record, 2026-11-22. v2 took in the Codex and agy reviews (`docs/reviews/
 - Every external effect (process spawn, file publish, model call, PR, merge) is written as an intent before it happens and as an outcome after. After a crash, an intent without an outcome is reconciled or held for the operator; it is never blindly repeated.
 - Failure tests are part of done: kill points, malformed input, and OS-specific edge cases.
 - A rung's public interface (behaviours, typespecs, schemas) is merged first as a small PR, so dependent rungs can build against it with mocks before the implementation lands.
+- **BEAM-native and all-weather** (`docs/principles/beam-robustness.md`, binding): every rung uses supervision, crash isolation, state machines, registries, explicit timeouts, back-pressure, bounded process memory and telemetry where they apply, and its done criteria include tests for the weather conditions (W1 to W11) it is exposed to.
 
 ## Facts this plan relies on
 
@@ -37,6 +38,32 @@ Plan of record, 2026-11-22. v2 took in the Codex and agy reviews (`docs/reviews/
 | `claude -p` stream-json output needs `--verbose`; `codex exec -` reads the prompt from stdin and is one-shot; `codex app-server` is multi-turn | Reviews |
 | Pure-Elixir Makeup lexers exist for Elixir, Erlang, EEx/HEEx, HTML, JSON, diff, SQL, C, JS | Hex, 2026-11-22 |
 | OTP's `wx` on Windows ships `WebView2Loader.dll`, so a native window hosting the local UI needs nothing outside OTP | Checked on this machine |
+
+## BEAM features and weather per rung
+
+Principle and weather IDs refer to `docs/principles/beam-robustness.md`. This table is the minimum; reviewers reject a rung that misses its row.
+
+| Rung | BEAM features it must use | Weather it must survive (tested) |
+| --- | --- | --- |
+| 1 Platform | Pure functions; injectable OS adapter for tests | W6 file locks and AV retries, W9 odd paths, W11 OS differences |
+| 2 Process runner | One supervised process per child, port monitoring, guardian, `max_heap_size` on output buffers, labels | W1, W2 orphan reaping, W8 many children, W9 output floods, W11 |
+| 3 Data and contracts | Streaming hashing and blob writes, binaries by reference, property tests | W5 disk full, W6, W9 malformed JSON and huge payloads |
+| 4 Journal | One writer process per log, `sync/1` at effect boundaries, projections in ETS, repair on boot | W1, W2 power loss, W5, W10 schema versions |
+| 5 Observability | `:telemetry`, process labels, injectable clock, fault-injection and chaos helpers | Provides the tools to test W1 to W11 everywhere |
+| 6 HTTP client | Supervised connection pools, circuit breaker process, per-chunk timeouts, token buckets in ETS/atomics | W3, W4, W7 resume after sleep, W8 |
+| 7 Model provider | One supervised process per stream, back-pressure to the agent, usage counters | W3, W4, W9 malformed streams |
+| 8 Tools and security | One task per tool call under a `Task.Supervisor`, `max_heap_size`, timeouts per tool | W1 mid-tool crash, W8, W9 hostile output |
+| 9 Workspace | Serialized git operations per repository through one process, bounded retries | W2 interrupted git, W6 Windows locks, W11 |
+| 10 Agent engine | `GenServer` per agent under `DynamicSupervisor` and `Registry`, rebuild from journal, `handle_continue` | W1, W2, W3 provider loss mid-turn, W7 |
+| 11 Harness plugins | One supervised process per external harness, port monitoring, version checks | W1 harness crash, W3, W9 protocol drift |
+| 12 Forge adapter | Rate-limit aware process, retry with `Retry-After` | W3, W4 |
+| 13 Minimal factory | `:gen_statem` per issue, event-driven dispatcher, `rest_for_one` where order matters | W1, W2 at every effect boundary, W10 |
+| 14 to 16 Web | Supervised endpoint, LiveView processes per session, PubSub with bounded fan-out | W1 a crashed view never affects runs, W8 many viewers |
+| 17 MCP | One process per connection and per session, timeouts per request | W3, W9 hostile servers and clients |
+| 18 Team runtime | `:gen_statem` per run, task DAG with supervised workers | W1, W2 mid-plan, objection loops bounded |
+| 19 to 26 Explorer | Indexing as supervised, partitioned work with bounded concurrency; ETS read models; incremental refresh | W1 mid-index, W8 huge repos, W9 binary and minified files, W11 |
+| 27 Desktop shell | `wx` process supervised separately from the server | W1 window crash leaves the server running |
+| 28 Releases | Ordered shutdown, graceful drain, per-user service restart policy | W2, W7, W10 |
 
 ---
 
@@ -82,8 +109,9 @@ Goal: an issue in the ledger becomes a merged PR. One worker in a private worktr
 
 ### Rung 5. Observability and test harness
 - **Needs:** 0.
-- `:telemetry` across the stack; structured logs with rotation; fault-injection hooks; a diagnostics command framework.
-- **Done when:** telemetry and fault hooks are exercised by tests, and a diagnostics command reports environment facts on each OS.
+- `:telemetry` across the stack; structured logs with rotation and metadata; process-label conventions; a diagnostics command framework.
+- **All-weather test kit** for every other rung: fault-injection hooks at named points; a chaos helper that kills random children of a supervision tree under load and asserts the tree converges with no lost or duplicated effects; an injectable clock (no real sleeps in tests); simulated disk-full, file-lock and network-loss adapters; StreamData (pure Elixir, test-only) for property tests.
+- **Done when:** the kit is exercised by its own tests on all three OSes, a chaos run against a sample tree converges, and a diagnostics command reports environment facts on each OS.
 
 ### Rung 6. HTTP client
 - **Needs:** 3, 5.
