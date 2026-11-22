@@ -1,6 +1,6 @@
-# Component ladder (v2)
+# Component ladder (v3)
 
-Plan of record, 2026-11-22. Replaces v1 (see git history) after the Codex and agy reviews in `docs/reviews/`. Feature IDs (`AN-`, `RA-`, `CK-`) point to `docs/features/tracker.md`; that tracker is a catalog, not a scope.
+Plan of record, 2026-11-22. v2 took in the Codex and agy reviews (`docs/reviews/`). v3 adds the native code explorer as its own track and gives every rung an explicit **Needs** list, which `docs/plan/parallel.md` turns into parallel waves. Feature IDs (`AN-`, `RA-`, `CK-`) point to `docs/features/tracker.md`; that tracker is a catalog, not a scope.
 
 ## Decisions
 
@@ -8,186 +8,224 @@ Plan of record, 2026-11-22. Replaces v1 (see git history) after the Codex and ag
 | --- | --- | --- |
 | D1 | Cross-platform: Windows, macOS, Linux. Native on Windows; never WSL or Docker | Owner |
 | D2 | Built from the ground up in Erlang/Elixir. No Rust | Owner |
-| D3 | Allowed: the official OTP distribution (including `crypto`) and any pure Erlang/Elixir Hex package | Owner, after review |
-| D4 | Not allowed: dependencies that ship C/Rust NIFs or Go/Rust binaries (for example exqlite, tree-sitter bindings, sqlite_vec, rustler, esbuild, Tailwind v4, file_system). Rung 0 enforces this | Plan |
+| D3 | Allowed: the official OTP distribution (including `crypto` and `wx`) and any pure Erlang/Elixir Hex package | Owner |
+| D4 | Not allowed: dependencies that ship C/Rust NIFs or Go/Rust binaries (exqlite, tree-sitter bindings, sqlite_vec, rustler, esbuild, Tailwind v4, file_system, makeup_syntect). Rung 0 enforces this | Plan |
 | D5 | Any agent harness (Claude Code, Codex, agy, ...) is a plugin. The core works with none installed | Owner |
-| D6 | Small OS scripts (PowerShell, `sh`) and browser JavaScript are documented exceptions, kept minimal | Review |
-| D7 | Build a thin path end to end first: one issue to one merged PR, on all three OSes, before any breadth | Both reviews |
+| D6 | Small OS scripts (PowerShell, `sh`) and small hand-written browser JavaScript hooks are documented exceptions | Review |
+| D7 | Build a thin path end to end first: one issue to one merged PR, on all three OSes | Reviews |
+| D8 | A native, top-notch code explorer with a components viewer and built-in visualizations is a first-class product, built on the same stack | Owner |
 
 ## Rules for every rung
 
-- A rung depends only on rungs below it. Nothing in milestone 1 depends on the console, MCP, teams or code knowledge.
+- A rung starts only when every rung in its **Needs** list is merged. Nothing in milestone 1 depends on the console, MCP, teams or the explorer.
 - A rung is done only when its checks pass in CI on `windows-latest`, `macos-latest` and `ubuntu-latest`.
 - Every external effect (process spawn, file publish, model call, PR, merge) is written as an intent before it happens and as an outcome after. After a crash, an intent without an outcome is reconciled or held for the operator; it is never blindly repeated.
-- Failure tests are part of done: kill points, malformed input, and OS-specific edge cases, not only the happy path.
+- Failure tests are part of done: kill points, malformed input, and OS-specific edge cases.
+- A rung's public interface (behaviours, typespecs, schemas) is merged first as a small PR, so dependent rungs can build against it with mocks before the implementation lands.
 
 ## Facts this plan relies on
 
 | Fact | Status |
 | --- | --- |
-| A child started through a Port is orphaned when `erl.exe` is hard-killed (with its grandchildren) | Measured on Windows |
+| A child started through a Port is orphaned with its grandchildren when `erl.exe` is hard-killed | Measured on Windows |
 | A PowerShell guardian that kills tracked trees on stdin EOF cleaned them up in about 0.4 s | Measured on Windows, happy path only |
-| `File.rename/2` over an existing file is not atomic on Windows: OTP moves the old file aside first | Codex, from OTP 29.1.2 source |
-| The BEAM cannot create symlinks with Developer Mode alone: OTP omits `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE` | Codex, from OTP 29.1.2 source |
-| Elixir 1.20's `JSON` decodes `null` to `nil`; OTP's `:json` decodes it to `:null` | Measured and Codex |
-| `disk_log` is durable only after `sync/1`; Mnesia `disc_copies` keeps whole tables in RAM | Both reviews, OTP docs |
-| Anthropic has no embeddings API | Both reviews |
-| `claude -p` stream-json output needs `--verbose`; `codex exec` reads the prompt from stdin with `-` and is one-shot; `codex app-server` is the long-lived JSON-RPC mode | Both reviews |
-| Codex CLI is written in Rust | Codex; acceptable as a plugin under D5 |
+| `File.rename/2` over an existing file is not atomic on Windows | Codex, from OTP 29.1.2 source |
+| The BEAM cannot create symlinks with Developer Mode alone | Codex, from OTP 29.1.2 source |
+| Elixir 1.20's `JSON` decodes `null` to `nil`; OTP `:json` gives `:null` | Measured, Codex |
+| `disk_log` is durable only after `sync/1`; Mnesia `disc_copies` keeps whole tables in RAM | Reviews, OTP docs |
+| Anthropic has no embeddings API | Reviews |
+| `claude -p` stream-json output needs `--verbose`; `codex exec -` reads the prompt from stdin and is one-shot; `codex app-server` is multi-turn | Reviews |
+| Pure-Elixir Makeup lexers exist for Elixir, Erlang, EEx/HEEx, HTML, JSON, diff, SQL, C, JS | Hex, 2026-11-22 |
+| OTP's `wx` on Windows ships `WebView2Loader.dll`, so a native window hosting the local UI needs nothing outside OTP | Checked on this machine |
 
 ---
 
 ## Milestone 1: one issue, end to end
 
-Goal: an issue in the ledger becomes a merged PR. One worker in a private worktree, verification bound to the candidate, a durable report, a gate bound to the reviewed head, merge only by the dispatcher. Controlled from the command line.
+Goal: an issue in the ledger becomes a merged PR. One worker in a private worktree, verification bound to the candidate, a durable report, a gate bound to the reviewed head, merge only by the dispatcher, controlled from the command line.
 
 ### Rung 0. Skeleton, CI and policy
-- Mix umbrella; `scripts/setup-beam.ps1` plus `setup-beam.sh` for macOS and Linux with the same pinned versions (OTP 29.1.2, Elixir 1.20.5).
-- CI matrix on the three OSes: compile with warnings as errors, format check, tests.
-- **Release smoke test:** build and boot a minimal `mix release` on each OS.
-- **Native-code audit:** a Mix task that fails if any resolved dependency has `c_src/`, a `Makefile` build step, `elixir_make`, `rustler`, or a native binary in `priv/`. Optional dependencies are checked as resolved.
+- **Needs:** none.
+- Mix umbrella; `scripts/setup-beam.ps1` plus `setup-beam.sh` for macOS and Linux with the same pins (OTP 29.1.2, Elixir 1.20.5); CI matrix on the three OSes (compile with warnings as errors, format check, tests).
+- Release smoke test: build and boot a minimal `mix release` on each OS.
+- Native-code audit: a Mix task that fails if any resolved dependency has `c_src/`, a `Makefile` build step, `elixir_make`, `rustler`, or a native binary in `priv/`.
+- Repository conventions: app layout, naming, PR template, commit style.
 - **Done when:** the empty app, its release and the audit pass on all three runners.
 
 ### Rung 1. Platform layer
-- OS detection; path normalization; case-insensitive comparison on Windows and default macOS; path containment (no escaping a root through `..` or drive letters).
-- Executable resolution with `PATHEXT`. Prefer a real `.exe`; `.bat` and `.cmd` launchers only through individually tested adapters, because batch files do not get native argument semantics. Large or untrusted text (prompts) goes through stdin, never arguments.
-- File writes: write a temp file, flush, rename. On Windows the replace step is not atomic, so readers must tolerate a missing file for a moment and boot recovery restores from the temp file. Anything that must be atomic is published as an immutable new file or a git ref (rung 9), not by overwriting.
-- No dependence on creating symlinks; existing links are detected and handled explicitly.
-- **Done when:** a property suite of path, executable and file operations passes identically on the three OSes, including spaces, Unicode and shell metacharacters in names and arguments.
+- **Needs:** 0.
+- OS detection; path normalization; case-insensitive comparison on Windows and default macOS; path containment.
+- Executable resolution with `PATHEXT`; prefer a real `.exe`; `.bat` and `.cmd` only through tested adapters; large or untrusted text through stdin.
+- File writes: temp file, flush, rename; readers tolerate the non-atomic Windows replace; anything that must be atomic is a new immutable file or a git ref.
+- No dependence on creating symlinks.
+- **Done when:** a property suite of path, executable and file operations passes identically on the three OSes, including spaces, Unicode and shell metacharacters.
 
 ### Rung 2. Process runner
-- Ports with argument lists; streamed stdout as lines or JSON lines; exit status; timeouts; stdin writes; output bounded (keep start and end).
-- Tree kill: `taskkill /T /F` on Windows; on Unix each child runs in its own process group and is killed by group.
-- **Guardian:** one per node (PowerShell on Windows, `sh` on Unix). The node registers each child before using it; on stdin EOF the guardian kills every registered tree.
-- **Boot reaper:** kills a recorded PID only after confirming identity (start time and command line), so PID reuse never kills an unrelated process.
-- **Done when:** on all three OSes, a test suite covers: hard kill of the BEAM with child and grandchild; guardian killed first; a crash between spawn and registration; a child whose parent exits early; a detached grandchild. The supported and unsupported cases are documented, not assumed.
+- **Needs:** 1.
+- Ports with argument lists; streamed lines or JSON lines; exit status; timeouts; stdin; bounded output.
+- Tree kill: `taskkill /T /F` on Windows; a process group per child on Unix.
+- Guardian per node (PowerShell or `sh`) that kills registered trees on stdin EOF. Boot reaper kills a recorded PID only after confirming start time and command line.
+- **Done when:** tests on all three OSes cover a hard BEAM kill with child and grandchild, the guardian dying first, a crash between spawn and registration, an early parent exit, and a detached grandchild; supported cases are documented.
 
 ### Rung 3. Data and contracts
-- Elixir `JSON` at all boundaries (nil, not `:null`); explicit handling of missing versus null fields.
-- Sortable time-based IDs; SHA-256 content hashes.
-- JSON Schema validation for tool arguments, reports and plugin results. Evaluate `jsv` against the dialect we choose before writing our own.
-- Content-addressed blob store on disk for large payloads (transcripts, tool output), referenced by hash.
-- **Done when:** schema test cases for the chosen dialect pass, and blobs round-trip and deduplicate.
+- **Needs:** 0.
+- Elixir `JSON` at all boundaries; missing versus null handled explicitly; sortable IDs; SHA-256 hashes.
+- JSON Schema validation (evaluate `jsv` first) for tool arguments, reports and plugin results.
+- Content-addressed blob store on disk for large payloads.
+- **Done when:** schema cases for the chosen dialect pass, and blobs round-trip and deduplicate.
 
 ### Rung 4. Journal and state
-- One authoritative append-only log per run (`disk_log`, checksummed records, `sync/1` at every effect boundary).
-- Projections rebuilt from the log on boot into ETS; durable indexes in CubDB (pure Elixir), each updated together with its last-applied log sequence.
-- Effect intents and outcomes as first-class records; reconciliation on boot.
-- Retention: closed runs are compacted and old blobs and worktrees are pruned by policy.
-- **Done when:** fault-injection tests kill the BEAM before dispatch, after external success, and before the outcome is synced, and recovery always reaches a correct or operator-held state.
+- **Needs:** 1, 3.
+- One authoritative append-only log per run (`disk_log`, checksummed records, `sync/1` at every effect boundary); projections rebuilt into ETS on boot; durable indexes in CubDB updated with their last-applied sequence.
+- Effect intents and outcomes; reconciliation on boot; retention and pruning.
+- **Done when:** fault injection before dispatch, after external success, and before sync always recovers to a correct or operator-held state.
 
 ### Rung 5. Observability and test harness
-- `:telemetry` events across the stack; structured logs with rotation.
-- **Scripted mock provider** that replays recorded model conversations deterministically.
-- Fault-injection hooks used by rungs 2, 4, 6 and later.
-- Diagnostics commands: check provider, check plugins, check forge, check workspace.
-- **Done when:** a full scripted run executes in CI with no network.
+- **Needs:** 0.
+- `:telemetry` across the stack; structured logs with rotation; fault-injection hooks; a diagnostics command framework.
+- **Done when:** telemetry and fault hooks are exercised by tests, and a diagnostics command reports environment facts on each OS.
 
 ### Rung 6. HTTP client
-- `Req` (on Finch and Mint) with TLS peer and hostname verification against the OS certificate store; optional compression dependencies left off unless audited.
-- Server-Sent Events parser; per-host concurrency and rate limits; circuit breaker.
-- Retry policy by request kind: idempotent requests retry with backoff; a billable POST that was interrupted is not retried blindly.
-- **Done when:** tests pass for a wrong-host certificate, non-200 responses, SSE events split across chunks, partial tool-call arguments, and a provider error event after HTTP 200.
+- **Needs:** 3, 5.
+- `Req` (Finch, Mint) with TLS peer and hostname verification against the OS store; SSE parser; per-host limits; circuit breaker; no blind retry of an interrupted billable POST.
+- **Done when:** tests pass for a wrong-host certificate, non-200 responses, SSE split across chunks, partial tool arguments, and an error event after HTTP 200.
 
 ### Rung 7. Model provider
-- A provider behaviour: messages, tools, streaming, reasoning effort, usage.
-- First adapter: Anthropic Messages API. Then OpenAI-compatible (Chat Completions and Responses) for any compatible endpoint. Embeddings are a separate contract in milestone 4.
-- Token and cost accounting with `:counters`.
-- **Done when:** a prompt with one tool round-trip passes against the mock provider in CI and against the live API in a local smoke test.
+- **Needs:** 6.
+- Provider behaviour (messages, tools, streaming, reasoning effort, usage); **scripted mock provider** replaying recorded conversations; Anthropic Messages adapter, then OpenAI-compatible; token and cost accounting.
+- **Done when:** a tool round-trip passes against the mock in CI and against the live API in a local smoke test.
 
 ### Rung 8. Tools and security core
-- Tool registry with schemas; per-actor permissions and forbidden tools; every call goes through effect intents.
-- Native tools: read with line tags, search (`git ls-files` and `git grep` where available, our own walker otherwise), edit by tag with snapshot checks, create, and shell through rung 2.
-- **Security:** untrusted tool output is wrapped in delimiters and labeled as data; secrets are redacted from logs, journals, errors and UI; credentials are scoped by role, and workers never receive merge or forge-write credentials.
-- **Done when:** a stale edit is rejected, a forbidden tool is refused, a secret in tool output never reaches the journal unredacted, and an interrupted tool is journaled as unknown.
+- **Needs:** 2, 3, 4.
+- Tool registry with schemas; per-actor permissions; effect intents on every call; native tools (tagged read, search via `git ls-files`/`git grep` or our walker, tagged edit with snapshot checks, create, shell).
+- Untrusted output delimited and labeled as data; secrets redacted everywhere; role-scoped credentials; workers never get merge or forge-write credentials.
+- **Done when:** a stale edit is rejected, a forbidden tool refused, a secret never reaches the journal unredacted, and an interrupted tool is journaled as unknown.
 
 ### Rung 9. Workspace
-- Git through the CLI: status, diff, branches, commits.
-- One git worktree per issue, pinned to a base commit. Linked worktrees share repository data, so the trust boundary is the OS account plus tool permissions, stated in docs.
-- A candidate is an immutable commit. Verification commands run against that commit and produce a receipt bound to its hash.
-- Publishing is a conditional ref update (`git update-ref <ref> <new> <expected-old>` locally, lease-protected push remotely), so a changed branch is never overwritten. Unrelated local edits are preserved.
-- **Done when:** verification binds to the candidate, publishing refuses when the branch moved, and unrelated local edits survive.
+- **Needs:** 2, 4.
+- Git CLI wrapper; one worktree per issue pinned to a base commit; candidates are immutable commits; verification receipts bound to a commit hash; publishing by conditional ref update or lease-protected push; unrelated local edits preserved.
+- **Done when:** verification binds to the candidate, publishing refuses a moved branch, and unrelated edits survive.
 
 ### Rung 10. Native agent engine
-- One `GenServer` per agent under a `DynamicSupervisor` and `Registry`; the model and tool loop; context assembly and compaction; budgets; a checkpoint each turn; restart rebuilds from the journal.
-- Project instruction loader (`AGENTS.md`, `CLAUDE.md`, `CONTRIBUTING.md` within a budget) and skill folder discovery.
-- Operator controls (pause, resume, guide, stop) through the command line.
-- **Done when:** an agent completes a small task in a worktree, is killed mid-run, restarts, and finishes from its checkpoint, using the mock provider in CI.
+- **Needs:** 4, 7, 8.
+- One `GenServer` per agent under a `DynamicSupervisor` and `Registry`; model and tool loop; context compaction; budgets; checkpoint per turn; restart from the journal; project instruction and skill loader; CLI operator controls.
+- **Done when:** an agent finishes a small task in a worktree after being killed mid-run, using the mock provider in CI.
 
 ### Rung 11. Harness plugins
-- A plugin behaviour for **worker engines**: input is a brief and a worktree; output is an event stream and a typed result (`completed`, `failed`, `blocked`, `cancelled`, `unknown`) with a report. This contract is separate from the model-provider contract, because harnesses run their own tool loops.
-- Plugin discovery, capability declaration, version checks and per-plugin config.
-- Built-in plugin: the native engine (rung 10).
-- External plugins, each optional: Claude Code (`-p`, `--input-format stream-json --output-format stream-json --verbose`, explicit permission mode), Codex (`exec --json --output-schema -` with the prompt on stdin, or `app-server` for multi-turn), agy (`-p --output-format stream-json`). All run through rung 2 and inside the issue's worktree.
-- **Done when:** the same brief runs through the native engine and at least one external plugin, and both produce a schema-valid result. CI uses recorded plugin streams; live plugins are smoke-tested locally.
+- **Needs:** 2, 3, 10.
+- Worker-engine plugin behaviour: brief and worktree in; event stream and typed result (`completed`, `failed`, `blocked`, `cancelled`, `unknown`) plus report out. Discovery, capabilities, version checks, per-plugin config.
+- Plugins: native engine (built in); Claude Code, Codex, agy (optional, external).
+- **Done when:** one brief runs through the native engine and one external plugin with schema-valid results; CI uses recorded streams.
 
 ### Rung 12. Forge adapter
-- GitHub first, through `gh` or the REST API over rung 6: open a PR, read checks, comment, merge with the expected head SHA, handle rate limits.
-- Forge-write credentials live only with the dispatcher.
-- **Done when:** a PR merge is refused when the head moved after review, against a test repository.
+- **Needs:** 2, 3, 6.
+- GitHub through `gh` or REST: PRs, checks, comments, merge with the expected head SHA, rate limits; forge-write credentials only with the dispatcher.
+- **Done when:** a merge is refused when the head moved after review, against a test repository.
 
 ### Rung 13. Minimal factory
-- Ledger: issues as journaled events; issue lifecycle as a `gen_statem`.
-- Dispatcher: takes a ready issue, writes a brief, starts a worker engine plugin in a worktree, collects the result.
-- Cross-family review: a second engine from a different model family reviews the PR and returns findings.
-- **Gate:** pure rules over paths, sizes and added-line patterns, plus checks and review findings. Approval is bound to the head SHA, the verification receipt and the policy version; any change invalidates it.
-- The dispatcher alone merges. A tier C change becomes an owner question with a recommended option.
-- Command-line control plane: create issue, list, show, answer question, pause, resume.
-- **Milestone 1 done when:** on all three OSes, an issue goes from ledger to merged PR with only the gate deciding; a tier C change stops for the owner; and kill tests at every effect boundary recover correctly.
-
----
+- **Needs:** 9, 10, 11, 12.
+- Ledger as journaled events; issue lifecycle `gen_statem`; dispatcher; cross-family review; gate (pure rules, approval bound to head SHA, verification receipt and policy version); dispatcher-only merge; tier C owner questions; CLI control plane.
+- **Milestone 1 done when:** on all three OSes, an issue goes from ledger to merged PR with only the gate deciding, a tier C change stops for the owner, and kill tests at every effect boundary recover.
 
 ## Milestone 2: watch and connect
 
 ### Rung 14. HTTP server
-- Bandit and Plug, bound to loopback by default; Host-header check against DNS rebinding; per-session access token.
-- **Done when:** requests with a foreign Host header or no token are refused.
+- **Needs:** 0.
+- Bandit and Plug on loopback; Host-header check against DNS rebinding; per-session access token.
+- **Done when:** a foreign Host header or a missing token is refused.
 
-### Rung 15. Console
+### Rung 15. UI shell and component kit
+- **Needs:** 14.
 - Phoenix LiveView with its prebuilt JavaScript and plain CSS; no esbuild, Tailwind or `file_system`.
-- Runs, transcripts, tool calls, gate decisions, owner questions, budgets, and the same controls as the command line.
-- **Done when:** a live run streams to the browser, can be paused from it, and an owner question can be answered from it.
+- Shared by the factory console and the code explorer: layout, navigation, command palette, keyboard shortcuts, light and dark themes, accessible components (tables, trees, tabs, split panes, virtualized long lists, code view frame, toasts).
+- **Done when:** a component gallery page renders every component, keyboard navigation works, and accessibility checks pass.
 
-### Rung 16. MCP
-- Pin one MCP revision (2026-07-28 at the time of writing) and test against real clients.
-- MCP client first (stdio through rung 2, Streamable HTTP through rung 6), then a stdio server, then an HTTP server on rung 14 (loopback with token, or OAuth 2.1 if exposed). Evaluate `ex_mcp` before writing our own protocol layer.
-- **Done when:** our client uses a third-party MCP server, and Claude Code and Codex call tools on our server.
+### Rung 16. Factory console
+- **Needs:** 13, 15.
+- Runs, transcripts, tool calls, gate decisions, owner questions, budgets, and the same controls as the CLI.
+- **Done when:** a live run streams to the browser, can be paused, and an owner question can be answered from it.
+
+### Rung 17. MCP
+- **Needs:** 2, 3, 6, 14.
+- Pinned revision (2026-07-28 now); client over stdio and Streamable HTTP; then stdio server; then HTTP server (loopback with token, or OAuth 2.1 if exposed). Evaluate `ex_mcp` first.
+- **Done when:** our client uses a third-party server, and Claude Code and Codex call tools on our server.
 
 ## Milestone 3: teams
 
-### Rung 17. Team runtime
-- A headless `gen_statem` per run: plan, coordinate, freeze, acknowledge, work, verify, review, verdict. The verdict is evidence for the gate, not a replacement for it.
-- Write ownership per worker; a task DAG that starts each task when its predecessors finish; one objection sends the team back to coordination.
-- Deferred until a workload needs them: generated teams, review panels, adding workers mid-run, shared memory, specialists.
+### Rung 18. Team runtime
+- **Needs:** 13.
+- Headless `gen_statem` per run (plan, coordinate, freeze, acknowledge, work, verify, review, verdict); verdict is gate evidence; write ownership; task DAG; objection handling. Panels, mid-run onboarding, shared memory and specialists deferred.
 - **Done when:** two workers with disjoint ownership complete a frozen plan, and an objection is handled.
 
-## Milestone 4: code knowledge (an optional service, never on the factory's critical path)
+## Milestone 4: native code explorer
 
-### Rung 18. Retrieval benchmark
-- Named queries with expected symbols on this repo and one external repo; measure accuracy, index size, refresh cost and latency.
+A local, keyboard-driven code explorer that reads repositories, understands their components, and draws them. It runs in the browser from our own server, and optionally in a native desktop window (rung 27). Agents use the same index through MCP. It does not depend on the factory.
 
-### Rung 19. Code index
-- Erlang and Elixir through the compiler (`Code.string_to_quoted/2`, `:epp`, `xref` on compiled BEAM files); BM25 search over all files; call graph with a confidence per edge and unresolved edges kept; recursive components collapsed with `digraph_utils`.
-- Incremental refresh checked against a full rebuild on fixtures with recursion, renames, deletions and dynamic calls.
-- Other languages only on demand, through language-server plugins (rung 11 style) using `callHierarchy`, never hand-written parsers.
-- Exposed through the MCP server (rung 16).
+### Rung 19. Explorer benchmark and fixtures
+- **Needs:** 0.
+- Fixture repositories (Elixir, Erlang, mixed, with recursion, macros, dynamic calls, renames); named queries with expected symbols; performance targets: index a 2,000-file repo, open a file, render a graph.
+- **Done when:** the benchmark runs in CI and reports accuracy and timings.
 
-### Rung 20. Summaries and embeddings
-- Dataflow summarizer: a function is summarized as soon as its callees are.
-- Embeddings contract (OpenAI-compatible `/v1/embeddings` or a local server), recording model, dimensions and index version. Adopted only if the benchmark shows a gain over BM25.
+### Rung 20. Code index
+- **Needs:** 1, 2, 3.
+- Repository ingestion with exclusions and `.gitignore`; Erlang and Elixir through the compiler (`Code.string_to_quoted/2`, `:epp`, `:erl_scan`, `xref` on compiled BEAM files); components: modules, functions, macros, structs, behaviours and callbacks, protocols, GenServers, supervisors, LiveViews, routes, schemas; specs and docs.
+- BM25 full-text index; symbol index; call graph and module dependency graph with a confidence per edge and unresolved edges kept; recursive components collapsed with `digraph_utils`; references and definitions.
+- Incremental refresh from `git diff`, checked against a full rebuild. Stored in CubDB plus the blob store.
+- **Done when:** the rung 19 benchmark passes its accuracy targets for BEAM languages, and incremental equals full rebuild on every fixture.
 
-## Milestone 5: grow the factory (each item only when a real need appears)
+### Rung 21. Syntax highlighting and source model
+- **Needs:** 3.
+- Server-side highlighting with pure-Elixir Makeup lexers (Elixir, Erlang, EEx/HEEx, HTML, JSON, diff, SQL, C, JS); plain-text fallback; new lexers written on Makeup and NimbleParsec when needed.
+- Source model: lines, token spans, folding ranges, line tags shared with rung 8 tools.
+- **Done when:** highlighting is snapshot-tested per language and a 10,000-line file renders within the rung 19 target.
 
-Measurement, retrospective loop, signals intake, triage, delegation, digest, routines, idle upkeep (AN-14 and AN-17 to AN-31).
+### Rung 22. Graph layout engine
+- **Needs:** 0.
+- Pure Elixir layouts rendered to SVG: layered (Sugiyama) for call and dependency graphs, tidy tree for supervision and module trees, force-directed for general graphs, squarified treemap for size and churn; edge routing, labels, clustering by app or directory.
+- Deterministic output for snapshot tests; incremental expand and collapse.
+- **Done when:** every layout is snapshot-tested, and a 2,000-node graph lays out within the rung 19 target.
+
+### Rung 23. Explorer: browser and components viewer
+- **Needs:** 15, 20, 21.
+- Multi-repo workspace; file tree; fuzzy file and symbol finder; source viewer with highlighting, line numbers, folding, go to definition, find references, hover with docs and specs, breadcrumbs, outline.
+- **Components viewer:** one page per component with signature, docs, specs, callers and callees, implemented behaviours, tests that reference it, and git blame and history (through rung 2).
+- Search: full-text and symbol, with filters by app, kind and path.
+- **Done when:** every benchmark query resolves through the UI, and navigation is fully keyboard-driven.
+
+### Rung 24. Explorer: visualizations
+- **Needs:** 22, 23.
+- Call graph explorer (expand on click, focus mode); module dependency graph; application and supervision tree from code; **live** process and supervision view of a running node (ours or a connected one); impact view (what a change to this component reaches); git churn heatmap and size treemap; diff-in-context for agent changes.
+- Pan and zoom through one small documented JS hook (D6); every view exportable as SVG.
+- **Done when:** each view renders on the fixtures, is snapshot-tested, and links back to the components viewer.
+
+### Rung 25. Summaries and embeddings
+- **Needs:** 7, 19, 20.
+- Dataflow summarizer (a function as soon as its callees are summarized); embeddings contract (OpenAI-compatible `/v1/embeddings` or a local server), adopted only if the benchmark beats BM25.
+
+### Rung 26. Language-server plugins
+- **Needs:** 2, 3, 20.
+- LSP client over stdio (JSON-RPC) as plugins for non-BEAM languages: symbols, definitions, references, `callHierarchy`; edges marked with their source and confidence. No hand-written parsers.
+- **Done when:** one non-BEAM fixture repo is navigable through an installed language server on each OS.
+
+### Rung 27. Desktop shell
+- **Needs:** 23.
+- A native window through OTP `wx` with `wxWebView` hosting the local explorer and console; menu, file-open dialog, tray icon; falls back to the system browser when `wx` or a web view is unavailable on a platform.
+- **Done when:** the window opens the explorer on Windows, and macOS and Linux either open it or fall back cleanly.
+
+## Milestone 5: grow the factory
+
+Measurement, retrospective loop, signals, triage, delegation, digest, routines, idle upkeep (AN-14, AN-17 to AN-31), each only when a real need appears.
 
 ## Milestone 6: packaging
 
-### Rung 21. Releases and background running
-- `mix release` per OS. Default background mode is per-user: a scheduled task or a foreground supervisor on Windows (a `SYSTEM` `erlsrv` service loses the user's PATH, git credentials and CLI logins), a launchd user agent on macOS, a systemd user unit on Linux.
-- **Not planned:** remote agent placement across a cluster. Andon's own ADR-0050 rejected it; if builds get heavy, move build and test commands to other machines instead.
+### Rung 28. Releases and background running
+- **Needs:** 13, 16, 23.
+- `mix release` per OS; per-user background mode by default (scheduled task or foreground supervisor on Windows, launchd user agent, systemd user unit); remote agent placement is not planned.
+- **Done when:** a release installs and starts in the background on each OS and serves the console and explorer.
 
 ## Open items
 
 - Choose the JSON Schema dialect (rung 3).
-- Decide whether `jsv` and `ex_mcp` pass the dependency audit and the interoperability tests.
-- First non-BEAM language for rung 19, from real demand only.
+- Whether `jsv` and `ex_mcp` pass the dependency audit and interoperability tests.
+- First non-BEAM language for rung 26, from real demand.
+- `wx` availability in the macOS and Linux OTP builds installed by `setup-beam.sh` (rung 27).
