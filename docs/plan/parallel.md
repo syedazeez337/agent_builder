@@ -50,9 +50,10 @@ The explorer lane (F) needs nothing from the factory, so it can run beside miles
 | Role | Who | Lanes |
 | --- | --- | --- |
 | Integrator, final reviewer, only merger | Claude (Claude Code) | Integration lane (rungs 0, 28); fixes found in review |
-| Builder | agy, Gemini 4 Neon (`gemini-4-neon-xhigh`) | B data, E UI, F code explorer (15 rungs) |
-| Builder | Codex, `gpt-6.2-sol` | A platform, C network, D agents and factory (12 rungs) |
-| Cross-family reviewer | The other builder | Every PR before the integrator's review |
+| Builder | Claude (Claude Code, with subagents in isolated worktrees) | B data (3 follow-ups, 4, 5), E UI (14, 15, 16, 27), explorer UI (21, 23, 24), follow-ups on rung 22 |
+| Builder | Codex, `gpt-6.2-sol` | A platform, C network, D agents and factory, explorer 19, 20, 25, 26 |
+| Builder, paused | agy, Gemini 4 Neon (`gemini-4-neon-xhigh`) | Paused for usage limits since 2026-11-22; built the first versions of rungs 3 and 22 |
+| Cross-family reviewer | The other builder | Codex reviews Claude's work; Claude reviews Codex's |
 
 - Up to three rungs in flight at once.
 - Builders work in their own worktree under `.worktrees/` (gitignored) and never push or merge; the integrator pushes branches, opens PRs and merges.
