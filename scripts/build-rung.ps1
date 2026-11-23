@@ -2,12 +2,14 @@
 #   ./scripts/build-rung.ps1 -Rung 3 -Name data -Engine neon
 #   ./scripts/build-rung.ps1 -Rung 1 -Name platform -Engine codex
 #   ./scripts/build-rung.ps1 -Rung 3 -Name data -Engine neon -Continue "<follow-up message>"
+#   ./scripts/build-rung.ps1 -Rung 5 -Name observe -Engine codex -Task "<fix round for a fresh session>"
 # Builders never commit, push or merge; the integrator reviews and commits.
 param(
     [Parameter(Mandatory)][int]$Rung,
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][ValidateSet('neon', 'codex')][string]$Engine,
-    [string]$Continue
+    [string]$Continue,
+    [string]$Task
 )
 $ErrorActionPreference = 'Stop'
 
@@ -29,8 +31,13 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [En
 $canRun = if ($Engine -eq 'codex') {
     'You can run commands in this worktree. Run `mix check` from the worktree root and iterate until it passes. You have no network: if you need a new Hex dependency, add it to mix.exs, explain why in your report, and stop; the integrator will fetch it.'
 } else {
-    'You cannot run shell commands in this session. Write code and tests carefully: follow `mix format` style exactly (98-column lines, standard Elixir formatting), compile mentally, and keep tests deterministic. The integrator runs `mix check` and will send you the output to fix.'
+    'You cannot run shell commands in this session. Do not attempt any (not git, mix, ls or anything else): one denied command ends your session with nothing done. Use only file read, search and edit tools. Write code and tests carefully: follow `mix format` style exactly (98-column lines, standard Elixir formatting), compile mentally, and keep tests deterministic. The integrator runs `mix check` and will send you the output to fix.'
 }
+
+$step4 = if ($Task) { $Task } else { "Implement rung $Rung completely in its own umbrella app under apps/, as AGENTS.md describes. Include thorough tests, especially failure cases and cross-platform cases (Windows, macOS, Linux)." }
+
+# Headless agy ends its turn when a shell command is denied, so every Neon message must say so.
+if ($Continue -and $Engine -eq 'neon') { $Continue = "$Continue`n`n$canRun" }
 
 $prompt = @"
 You are the builder for rung $Rung of agent_builder (GitHub issue #$($Rung + 1)), working in the git worktree $tree on branch $branch.
@@ -38,7 +45,7 @@ You are the builder for rung $Rung of agent_builder (GitHub issue #$($Rung + 1))
 1. Read AGENTS.md first and follow it strictly. It overrides your defaults.
 2. Read docs/plan/ladder.md (rung ${Rung}: its Needs, scope and Done-when), docs/plan/parallel.md and docs/decisions/.
 3. Read the existing code under apps/ to match conventions (look at apps/ab_policy).
-4. Implement rung $Rung completely in its own umbrella app under apps/, as AGENTS.md describes. Include thorough tests, especially failure cases and cross-platform cases (Windows, macOS, Linux).
+4. $step4
 5. $canRun
 6. Do not commit, push, merge, or change git config. Leave your changes in the worktree.
 7. This is a single non-interactive session: nobody will answer questions and nothing runs after your turn ends. Do all work yourself; do not invoke or wait for subagents. Do not end your turn until the full implementation and its tests are written.
