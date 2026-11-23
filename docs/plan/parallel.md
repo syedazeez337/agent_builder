@@ -9,16 +9,17 @@ A rung can start when every rung it needs is merged. Rungs in the same wave can 
 | Wave | Rungs | Width |
 | --- | --- | --- |
 | W0 | 0 Skeleton, CI and policy | 1 |
-| W1 | 1 Platform · 3 Data and contracts · 5 Observability · 14 HTTP server · 19 Explorer benchmark · 22 Graph layout engine | 6 |
-| W2 | 2 Process runner · 4 Journal · 6 HTTP client · 15 UI shell · 21 Syntax highlighting | 5 |
-| W3 | 7 Model provider · 8 Tools and security · 9 Workspace · 12 Forge adapter · 17 MCP · 20 Code index | 6 |
-| W4 | 10 Native agent engine · 23 Explorer browser and components · 25 Summaries · 26 Language-server plugins | 4 |
-| W5 | 11 Harness plugins · 24 Explorer visualizations · 27 Desktop shell | 3 |
-| W6 | 13 Minimal factory | 1 |
-| W7 | 16 Factory console · 18 Team runtime | 2 |
-| W8 | 28 Releases | 1 |
+| W1 | 1 Platform · 14 HTTP server · 19 Explorer benchmark · 22 Graph layout engine | 4 |
+| W2 | 2 Process runner · 3 Data and contracts · 5 Observability · 15 UI shell | 4 |
+| W3 | 4 Journal · 6 HTTP client · 20 Code index · 21 Syntax highlighting | 4 |
+| W4 | 7 Model provider · 8 Tools and security · 9 Workspace · 12 Forge adapter · 17 MCP · 23 Explorer browser and components · 26 Language-server plugins | 7 |
+| W5 | 10 Native agent engine · 24 Explorer visualizations · 25 Summaries · 27 Desktop shell | 4 |
+| W6 | 11 Harness plugins | 1 |
+| W7 | 13 Minimal factory | 1 |
+| W8 | 16 Factory console · 18 Team runtime | 2 |
+| W9 | 28 Releases | 1 |
 
-**Critical path:** 0 → 3 → 6 → 7 → 10 → 11 → 13 → 16 → 28. Delays on these rungs delay everything; staff them first.
+**Critical path:** 0 → 1 → 3 → 6 → 7 → 10 → 11 → 13 → 16 → 28. Delays on these rungs delay everything; staff them first.
 
 ## Lanes
 

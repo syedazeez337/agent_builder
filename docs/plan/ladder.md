@@ -95,7 +95,7 @@ Goal: an issue in the ledger becomes a merged PR. One worker in a private worktr
 - **Done when:** tests on all three OSes cover a hard BEAM kill with child and grandchild, the guardian dying first, a crash between spawn and registration, an early parent exit, and a detached grandchild; supported cases are documented.
 
 ### Rung 3. Data and contracts
-- **Needs:** 0.
+- **Needs:** 0, 1.
 - Elixir `JSON` at all boundaries; missing versus null handled explicitly; sortable IDs; SHA-256 hashes.
 - JSON Schema validation (evaluate `jsv` first) for tool arguments, reports and plugin results.
 - Content-addressed blob store on disk for large payloads.
@@ -108,7 +108,7 @@ Goal: an issue in the ledger becomes a merged PR. One worker in a private worktr
 - **Done when:** fault injection before dispatch, after external success, and before sync always recovers to a correct or operator-held state.
 
 ### Rung 5. Observability and test harness
-- **Needs:** 0.
+- **Needs:** 0, 1.
 - `:telemetry` across the stack; structured logs with rotation and metadata; process-label conventions; a diagnostics command framework.
 - **All-weather test kit** for every other rung: fault-injection hooks at named points; a chaos helper that kills random children of a supervision tree under load and asserts the tree converges with no lost or duplicated effects; an injectable clock (no real sleeps in tests); simulated disk-full, file-lock and network-loss adapters; StreamData (pure Elixir, test-only) for property tests.
 - **Done when:** the kit is exercised by its own tests on all three OSes, a chaos run against a sample tree converges, and a diagnostics command reports environment facts on each OS.
