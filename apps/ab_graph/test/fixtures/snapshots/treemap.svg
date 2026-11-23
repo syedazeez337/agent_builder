@@ -1,0 +1,30 @@
+<svg id="snap" xmlns="http://www.w3.org/2000/svg" class="ab-graph ab-graph--light" viewBox="0 0 200 100" width="200" height="100" data-layout="treemap" data-theme="light">
+  <style>
+    #snap text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; fill: #111827; }
+    #snap .ab-graph-cluster-rect { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1; }
+    #snap .ab-graph-cluster-label { font-size: 10px; font-weight: 600; fill: #334155; }
+    #snap .ab-graph-edge-path { fill: none; stroke: #64748b; stroke-width: 1.4; }
+    #snap .ab-graph-edge-path--reversed { stroke-dasharray: 4 3; }
+    #snap .ab-graph-edge-label { font-size: 10px; fill: #475569; text-anchor: middle; }
+    #snap .ab-graph-node-rect { fill: #f1f5f9; stroke: #475569; stroke-width: 1.2; }
+    #snap .ab-graph-node-rect--summary { fill: #e0f2fe; stroke: #0284c7; stroke-dasharray: 3 2; }
+    #snap .ab-graph-node-label { text-anchor: middle; dominant-baseline: central; }
+    #snap .ab-graph-tile-label { font-size: 10px; dominant-baseline: hanging; }
+    #snap .ab-graph-node-rect.ab-graph-heat-0 { fill: #dbeafe; }
+    #snap .ab-graph-node-rect.ab-graph-heat-1 { fill: #bae6fd; }
+    #snap .ab-graph-node-rect.ab-graph-heat-2 { fill: #fde68a; }
+    #snap .ab-graph-node-rect.ab-graph-heat-3 { fill: #fdba74; }
+    #snap .ab-graph-node-rect.ab-graph-heat-4 { fill: #fca5a5; }
+  </style>
+  <rect class="ab-graph-bg" x="0" y="0" width="200" height="100" fill="#ffffff"/>
+  <g class="ab-graph-nodes">
+    <g class="ab-graph-node" data-node-id="a" data-heat="1">
+      <rect class="ab-graph-node-rect ab-graph-heat-4" x="0" y="0" width="120" height="100" rx="2" ry="2" style="fill: #fca5a5"/>
+      <text class="ab-graph-tile-label" x="5" y="5">Core</text>
+    </g>
+    <g class="ab-graph-node" data-node-id="b" data-heat="0">
+      <rect class="ab-graph-node-rect ab-graph-heat-0" x="120" y="0" width="80" height="100" rx="2" ry="2" style="fill: #dbeafe"/>
+      <text class="ab-graph-tile-label" x="125" y="5">Web</text>
+    </g>
+  </g>
+</svg>
