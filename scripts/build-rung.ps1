@@ -55,7 +55,7 @@ try {
         $threadFile = Join-Path $logs "$slug.codex-thread"
         if ($Continue) {
             $thread = (Get-Content $threadFile -Raw).Trim()
-            codex exec resume $thread -c 'model_reasoning_effort="high"' --json -o "$log.report.md" $Continue > "$log.jsonl" 2> "$log.err"
+            codex exec resume $thread -c 'model="gpt-6.2-sol"' -c 'model_reasoning_effort="high"' -c 'sandbox_mode="workspace-write"' --json -o "$log.report.md" $Continue > "$log.jsonl" 2> "$log.err"
             $code = $LASTEXITCODE
         } else {
             codex exec -m gpt-6.2-sol -c 'model_reasoning_effort="high"' -s workspace-write -C $tree --json -o "$log.report.md" $prompt > "$log.jsonl" 2> "$log.err"
