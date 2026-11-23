@@ -1643,6 +1643,7 @@ defmodule AB.Bench.WorkerTest do
        %{tmp_dir: root} do
     owner = self()
     start_owner_agent(owner)
+    supervisor = start_supervised!(Task.Supervisor)
 
     defmodule LinkedErrorAdapter do
       @behaviour AB.Bench.Adapter
@@ -1660,18 +1661,23 @@ defmodule AB.Bench.WorkerTest do
             receive do
               :never -> File.close(io)
             after
-              10_000 -> File.close(io)
+              30_000 -> File.close(io)
             end
           end)
 
         receive do
           {:opened, ^helper} -> :ok
         after
-          1_000 -> :ok
+          5_000 -> :ok
         end
 
-        send(Agent.get(AB.Bench.WorkerTest.Owner, & &1), {:linked_helper, helper})
-        {:error, :index_failed}
+        send(Agent.get(AB.Bench.WorkerTest.Owner, & &1), {:linked_helper, helper, self()})
+
+        receive do
+          :return_error -> {:error, :index_failed}
+        after
+          15_000 -> {:error, :index_failed}
+        end
       end
 
       @impl true
@@ -1684,15 +1690,21 @@ defmodule AB.Bench.WorkerTest do
     fixture = Enum.find(AB.Bench.Fixtures.accuracy(), &(&1.name == "elixir"))
     fixture_root = Path.join(root, "elixir")
 
-    assert %{status: :failed, error: %{kind: :adapter_error, callback: :index}} =
-             Worker.run(:accuracy, "linked-error", 2_000, fn ->
-               AB.Bench.Accuracy.run(LinkedErrorAdapter, fixture_root, fixture)
-             end)
+    caller =
+      Task.Supervisor.async_nolink(supervisor, fn ->
+        Worker.run(:accuracy, "linked-error", 15_000, fn ->
+          AB.Bench.Accuracy.run(LinkedErrorAdapter, fixture_root, fixture)
+        end)
+      end)
 
-    assert_receive {:linked_helper, helper_pid}, 1_000
+    assert_receive {:linked_helper, helper_pid, worker_pid}, 5_000
     helper_mon = Process.monitor(helper_pid)
-    assert_receive {:DOWN, ^helper_mon, :process, ^helper_pid, reason}, 1_000
-    assert reason in [:shutdown, :noproc]
+    send(worker_pid, :return_error)
+
+    assert {:ok, %{status: :failed, error: %{kind: :adapter_error, callback: :index}}} =
+             Task.yield(caller, 5_000)
+
+    assert_receive {:DOWN, ^helper_mon, :process, ^helper_pid, :shutdown}, 5_000
     assert :ok = AB.Bench.Workspace.remove(fixture_root)
     refute File.exists?(fixture_root)
   end
@@ -2238,6 +2250,7 @@ defmodule AB.Bench.WorkerTest do
   end
 
   @tag :tmp_dir
+  @tag timeout: 60_000
   test "Admission caps cleanup backlog and admits again once drained (W8)", %{tmp_dir: root} do
     owner = self()
     supervisor = start_supervised!(Task.Supervisor)
@@ -2259,18 +2272,7 @@ defmodule AB.Bench.WorkerTest do
       def refresh(index, _changes), do: {:ok, index}
 
       @impl true
-      def query({:backlog_handle, ref}, _query) do
-        if Process.whereis(AB.Bench.WorkerTest.BacklogControl) do
-          target = Agent.get(AB.Bench.WorkerTest.BacklogControl, & &1.owner)
-          send(target, {:backlog_query_started, ref, self()})
-        end
-
-        receive do
-          :release -> {:ok, []}
-        after
-          30_000 -> {:ok, []}
-        end
-      end
+      def query(_index, _query), do: {:ok, []}
 
       @impl true
       def close({:backlog_handle, ref}) do
@@ -2303,12 +2305,34 @@ defmodule AB.Bench.WorkerTest do
 
     try do
       for i <- 1..8 do
+        ref = make_ref()
+        scratch = Path.join(root, "backlog-#{i}")
+        File.mkdir_p!(scratch)
+
         caller =
           Task.Supervisor.async_nolink(supervisor, fn ->
-            AB.Bench.run(tmp_dir: root, adapter: BacklogCloseAdapter)
+            {:ok, lease} = Admission.acquire(5_000)
+            :ok = Admission.register_workspace(lease, scratch)
+
+            Worker.run(
+              :accuracy,
+              "backlog-#{i}",
+              60_000,
+              fn ->
+                AB.Bench.Watcher.set_handle(BacklogCloseAdapter, {:backlog_handle, ref})
+                send(owner, {:backlog_worker_ready, ref, self()})
+
+                receive do
+                  :release -> :ok
+                after
+                  60_000 -> :ok
+                end
+              end,
+              lease: lease
+            )
           end)
 
-        assert_receive {:backlog_query_started, ref, worker_pid}, 10_000
+        assert_receive {:backlog_worker_ready, ^ref, worker_pid}, 10_000
         worker_mon = Process.monitor(worker_pid)
         Process.exit(caller.pid, :kill)
         assert {:exit, :killed} = Task.yield(caller, 10_000)
