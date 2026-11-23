@@ -28,7 +28,7 @@ defmodule AB.Graph.MixProject do
 
   defp deps do
     [
-      {:telemetry, "~> 1.3", manager: :mix},
+      {:telemetry, "~> 1.3", manager: :mix, override: true},
       {:stream_data, "~> 1.2", only: :test}
     ]
   end

@@ -14,7 +14,7 @@ Rules for every agent working in this repository (Claude, Codex, Gemini, or any 
 - **Cross-platform.** Windows, macOS and Linux. Native Windows, never WSL or Docker. No symlinks. No shell strings: spawn programs with argument lists. No `/bin/sh` assumptions in Elixir code.
 - **Toolchain:** Erlang/OTP 29.1.2, Elixir 1.20.5. Use Elixir's `JSON` module, not Jason.
 - **No new dependency** without stating why in the PR and confirming it passes the audit.
-- **Shared dependencies are declared identically in every app** of the umbrella, or Mix reports them as diverged. Current specs: `{:telemetry, "~> 1.3", manager: :mix}`, `{:stream_data, "~> 1.2", only: :test}`, `{:jsv, "~> 0.28"}`. Reuse the spec already in another app's `mix.exs`; depend on sibling apps with `{:ab_<area>, in_umbrella: true}`.
+- **Shared dependencies are declared identically in every app** of the umbrella, or Mix reports them as diverged. Current specs: `{:telemetry, "~> 1.3", manager: :mix, override: true}` (the override is required because Bandit's `thousand_island` declares telemetry with the default manager), `{:stream_data, "~> 1.2", only: :test}`, `{:jsv, "~> 0.28"}`. Reuse the spec already in another app's `mix.exs`; depend on sibling apps with `{:ab_<area>, in_umbrella: true}`.
 - **Reuse merged rungs instead of re-implementing them**: file publication and retries come from `AB.Platform.Files`, paths from `AB.Platform.Path`, executables from `AB.Platform.Executable`.
 
 ## BEAM-native and all-weather (mandatory)

@@ -12,7 +12,7 @@ defmodule AB.Platform.MixProject do
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: [
-        {:telemetry, "~> 1.3", manager: :mix},
+        {:telemetry, "~> 1.3", manager: :mix, override: true},
         {:stream_data, "~> 1.2", only: :test}
       ]
     ]
