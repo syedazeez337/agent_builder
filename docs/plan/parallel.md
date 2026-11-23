@@ -46,17 +46,17 @@ The explorer lane (F) needs nothing from the factory, so it can run beside miles
 5. **Gates for every PR:** CI green on Windows, macOS and Linux; native-code audit green; review by an agent of a different model family than the author.
 6. **Merge order follows the waves.** A PR whose Needs are not merged stays in draft.
 
-## Working model (approved by the owner, 2026-11-22)
+## Working model (approved by the owner, updated 2026-11-23)
 
-| Role | Who | Lanes |
+| Role | Who | Work |
 | --- | --- | --- |
-| Integrator, final reviewer, only merger | Claude (Claude Code) | Integration lane (rungs 0, 28); fixes found in review |
-| Builder | Claude (Claude Code, with subagents in isolated worktrees) | B data (3 follow-ups, 4, 5), E UI (14, 15, 16, 27), explorer UI (21, 23, 24), follow-ups on rung 22 |
-| Builder | Codex, `gpt-6.2-sol` | A platform, C network, D agents and factory, explorer 19, 20, 25, 26 |
-| Builder, paused | agy, Gemini 4 Neon (`gemini-4-neon-xhigh`) | Paused for usage limits since 2026-11-22; built the first versions of rungs 3 and 22 |
-| Cross-family reviewer | The other builder | Codex reviews Claude's work; Claude reviews Codex's |
+| Integrator, final reviewer, only merger | Claude (Claude Code) | Integration lane (rungs 0, 28); runs the native `mix check`; mechanical fixes found in review |
+| Builder | agy, Gemini 4 Neon (`gemini-4-neon-xhigh`) | All new rungs from 2026-11-23 |
+| Reviewer | Codex, `gpt-6.2-sol` | Cross-family review of Neon's rungs |
+| Cross-family reviewer for Codex-built rungs | Neon, or Claude | Rungs 2 and 19, which Codex built before the change |
 
 - Up to three rungs in flight at once.
 - Builders work in their own worktree under `.worktrees/` (gitignored) and never push or merge; the integrator pushes branches, opens PRs and merges.
+- Headless agy cannot run shell commands: a denied command ends its turn. Neon writes code and tests without running them; the integrator runs `mix check` and sends the output back. Neon cannot read files outside its worktree, so review files are copied into the gitignored `apps/<app>/tmp/`.
 - Every builder follows `AGENTS.md`.
 - Merge gate: CI green on Windows, macOS and Linux; native-code audit green; cross-family review addressed; integrator review passed.
