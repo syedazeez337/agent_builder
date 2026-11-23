@@ -1,0 +1,42 @@
+<svg id="snap" xmlns="http://www.w3.org/2000/svg" class="ab-graph ab-graph--light" viewBox="0 0 220 160" width="220" height="160" data-layout="tidy_tree" data-theme="light">
+  <defs>
+    <marker id="snap-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    </marker>
+  </defs>
+  <style>
+    #snap text { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; fill: #111827; }
+    #snap .ab-graph-cluster-rect { fill: #f8fafc; stroke: #94a3b8; stroke-width: 1; }
+    #snap .ab-graph-cluster-label { font-size: 10px; font-weight: 600; fill: #334155; }
+    #snap .ab-graph-edge-path { fill: none; stroke: #64748b; stroke-width: 1.4; }
+    #snap .ab-graph-edge-path--reversed { stroke-dasharray: 4 3; }
+    #snap .ab-graph-edge-label { font-size: 10px; fill: #475569; text-anchor: middle; }
+    #snap .ab-graph-node-rect { fill: #f1f5f9; stroke: #475569; stroke-width: 1.2; }
+    #snap .ab-graph-node-rect--summary { fill: #e0f2fe; stroke: #0284c7; stroke-dasharray: 3 2; }
+    #snap .ab-graph-node-label { text-anchor: middle; dominant-baseline: central; }
+    #snap .ab-graph-tile-label { font-size: 10px; dominant-baseline: hanging; }
+  </style>
+  <rect class="ab-graph-bg" x="0" y="0" width="220" height="160" fill="#ffffff"/>
+  <g class="ab-graph-edges">
+    <g class="ab-graph-edge" data-edge-id="root-&gt;l" data-source="root" data-target="l">
+      <path class="ab-graph-edge-path" d="M 110 60 L 110 80 L 60 80 L 60 100" marker-end="url(#snap-arrow)"/>
+    </g>
+    <g class="ab-graph-edge" data-edge-id="root-&gt;r" data-source="root" data-target="r">
+      <path class="ab-graph-edge-path" d="M 110 60 L 110 80 L 160 80 L 160 100" marker-end="url(#snap-arrow)"/>
+    </g>
+  </g>
+  <g class="ab-graph-nodes">
+    <g class="ab-graph-node" data-node-id="l">
+      <rect class="ab-graph-node-rect" x="20" y="100" width="80" height="40" rx="6" ry="6"/>
+      <text class="ab-graph-node-label" x="60" y="120">Left</text>
+    </g>
+    <g class="ab-graph-node" data-node-id="r">
+      <rect class="ab-graph-node-rect" x="120" y="100" width="80" height="40" rx="6" ry="6"/>
+      <text class="ab-graph-node-label" x="160" y="120">Right</text>
+    </g>
+    <g class="ab-graph-node" data-node-id="root">
+      <rect class="ab-graph-node-rect" x="70" y="20" width="80" height="40" rx="6" ry="6"/>
+      <text class="ab-graph-node-label" x="110" y="40">Root</text>
+    </g>
+  </g>
+</svg>
