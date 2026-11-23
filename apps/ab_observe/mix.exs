@@ -13,7 +13,7 @@ defmodule AB.Observe.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: [
         {:ab_platform, in_umbrella: true},
-        {:telemetry, "~> 1.3", manager: :mix},
+        {:telemetry, "~> 1.3", manager: :mix, override: true},
         {:stream_data, "~> 1.2", only: :test}
       ]
     ]

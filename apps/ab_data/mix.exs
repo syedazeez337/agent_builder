@@ -26,7 +26,7 @@ defmodule AB.Data.MixProject do
     [
       {:ab_platform, in_umbrella: true},
       {:jsv, "~> 0.28"},
-      {:telemetry, "~> 1.3", manager: :mix},
+      {:telemetry, "~> 1.3", manager: :mix, override: true},
       {:stream_data, "~> 1.2", only: :test}
     ]
   end
