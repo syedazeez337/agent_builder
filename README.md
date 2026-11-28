@@ -28,13 +28,13 @@ The application becomes usable at step 7 (one agent from the command line) and d
 | 4 | **Durable journal.** Every run and effect recorded; recovery after a crash without replaying an effect blindly; unclear effects held for the owner. | 4 | In progress (contract done, durable store being built) |
 | 5 | **Talk to models.** HTTPS client with verified TLS, streaming and per-host limits; provider adapters (Anthropic, then OpenAI-compatible) with token and cost accounting, plus a scripted mock provider. | 6, 7 | In progress (rung 6 being narrowed) |
 | 6 | **Safe tools and workspaces.** Tool registry with permissions and secret redaction; one private git worktree per issue, with verification bound to the exact commit. | 8, 9 | Next |
-| 7 | **First usable: run one agent.** From the command line, an agent completes a small task in a local worktree against the live model API and survives being killed mid-run. | 10 | Planned |
+| 7 | **First usable: run one agent.** From the command line, an agent completes a small task in a local worktree with a live model. Recovery after being killed mid-run is tested with the scripted provider; with a live model, a request that was in flight when the agent died is held for the owner instead of being sent again. | 7, 10 | Planned |
 | 8 | **Other agents as workers.** Claude Code, Codex and agy as optional worker plugins with typed results. | 11 | Planned |
 | 9 | **GitHub.** Pull requests, checks and comments; merge only at the reviewed head commit. | 12 | Planned |
-| 10 | **Milestone 1: one issue, end to end.** An issue in the ledger becomes a reviewed, merged pull request; the gate decides and the owner is asked only for tier C changes. Command line only. | 13 | Planned |
+| 10 | **Milestone 1: one issue, end to end.** An issue in the ledger becomes a reviewed, merged pull request; the gate decides, and policy approval is needed only for tier C changes. An effect whose outcome cannot be established after a crash (for example an interrupted merge) is held for the owner. Command line only. | 13 | Planned |
 | 11 | **Milestone 2: watch and connect.** A local browser console to watch and control runs; agents connect over MCP. | 14 to 17 | Planned (rung 14 parked) |
-| 12 | **Milestone 3: teams.** Agent teams with a frozen plan, write ownership, a task graph and a typed verdict. | 18 | Planned |
-| 13 | **Milestone 4: code explorer.** Code index, syntax highlighting, a browser and components viewer, visualizations, summaries, language-server plugins and a desktop window; also served to agents over MCP. | 20, 21, 23 to 27 | Planned (frozen until milestone 1) |
+| 12 | **Milestone 3: teams.** Agent teams with a frozen plan, write ownership, a task graph and a verdict used as gate evidence. | 18 | Planned |
+| 13 | **Milestone 4: code explorer.** Code index, syntax highlighting, a browser and components viewer, visualizations, summaries, language-server plugins and a desktop window. Serving the explorer to agents over MCP needs an integration step on top of rungs 17 and 20 that the ladder does not yet name. | 20, 21, 23 to 27 | Planned (frozen until milestone 1) |
 | 14 | **Milestone 6: packaging.** Installable releases that run in the background. | 28 | Planned |
 | 15 | **Milestone 5: grow the factory.** Measurement, retrospectives, triage, routines and similar features, each when a real need appears. | | On demand |
 ## Rules
