@@ -2,58 +2,45 @@
 
 The working log for agent_builder. Read this first in every new session, then `docs/status/2026-11-23-checklist.md` for the short status. Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (PAUSED by the owner, 2026-11-24 08:12)
+## Current state (2026-11-28 22:30, resumed by the owner; two build lanes)
 
-Nothing is running. No agy or Codex sessions of ours are active (the owner's own interactive `agy` may be open; leave it alone).
+Main is green on all three OSes at `b6c43fb`. Working model: Neon (`gemini-4-neon-medium`) and Codex (`gpt-6.2-sol`, medium) both build, each reviews the other; rubric and a two-round cap in `scripts/review-rung.ps1` and `docs/plan/parallel.md`. Milestone 1 focus; lanes E and F frozen.
 
-### Merged on `main` (head `b1b3cd5`): 6 of 29 rungs
+### Merged on `main`
 
 | Rung | Issue | PR | App | Tests |
 | --- | --- | --- | --- | --- |
 | 0 Skeleton, CI, native audit | #1 | #30 | `ab_policy` | 25 |
 | 1 Platform layer | #2 | #32 | `ab_platform` | 63 |
 | 3 Data and contracts | #4 | #38 | `ab_data` | 131 |
+| 4 Journal, interface only | #5 (open) | #48 | `ab_journal` | 18 |
 | 5 Observability and test harness | #6 | #36 | `ab_observe` | 112 |
 | 19 Explorer benchmark | #20 | #43 | `ab_bench` | 87 |
-| 22 Graph layout engine | #23 | #37 | `ab_graph` | 291 |
+| 22 Graph layout engine | #23 | #37 | `ab_graph` | 294 |
 
-Process PRs merged: #31, #33, #34, #35, #39, #41.
+Also merged on 2026-11-28: #47 (main CI fix; closed #44 and #45), #46 (two lanes, rubric, two-round cap). Open follow-up: #42.
 
-Open follow-up issues: #42 (rung 19 compound cleanup failures, deferred by the owner), #44 (flaky `ab_data` `validate_isolated/3` deadline test, rung 3), #45 (`ab_graph` `Budget.bounded_float/4` raises on bignum plus subnormal input, rung 22). #44 and #45 can fail CI on unrelated PRs; rerun the failed job.
+### In flight
 
-### Rungs in flight (worktrees under `.worktrees/`, uncommitted work)
+**Rung 2, process runner** (`.worktrees/02-process`, draft PR #40, backups `refs/backup/02-process-20261128-*`). Green: Windows 92/92 x3, Linux 95/95 x3, 0 orphans; exit 86 fixed. Codex round 2 (`02-process-review-codex-20261128-214726.md`) hit the cap with 3 Blockers: (1) Admissions mailbox cap is a snapshot, (2) the recovery scan can keep dying on one oversized shard, (3) `remove_lease` returns ok when `rm` fails. Waiting for the owner. Recommendation: Neon fixes 3 and 1; 2 and the Should-fix become an issue and README limits; a Codex check of those fixes only; macOS CI; merge.
 
-Backup refs exist in each worktree: `refs/backup/<slug>-20261123-2156`, `-20261123-2257`, `-20261124-0812` (pause). Restore with `git checkout <ref> -- .` inside the worktree.
+**Rung 6, HTTP client** (`.worktrees/06-httpc`, not pushed). Narrowed contract drafted at `.worktrees/_logs/contract-06-httpc.md` (stock Req on Finch, delete the custom Pool, one admission owner, one absolute deadline). Waiting for owner approval; then Neon builds, Codex reviews.
 
-**Rung 2, process runner** (`.worktrees/02-process`, branch `rung/02-process`, issue #3, draft PR #40, WIP commit `dd50d84` on old `main` `b9e3f99`)
-- Was being finished when the owner paused. Eight Codex review rounds this session; blockers went 6, 3, 4, 6. The owner allowed "one more round, then stop"; that round was cancelled mid-way by the pause.
-- Last verified state (before the cancelled follow-up): Windows 89/89 x3, no leftover helpers; Linux 91/92 x3, 0 orphans. The one Linux failure: `unix_helper_checks.sh` blocker-6 check exits 86 at line 1009. The leader-loss reap works (child, grandchild killed, bystander spared), but the lease, `.child` sidecar or shard dir `aa/` is left behind; probably the reap lock file in the same shard dir blocks the rmdir.
-- The cancelled Neon follow-up may have partly edited `process.sh` or `unix_helper_checks.sh`. Its state is in `refs/backup/02-process-20261124-0812`, so re-run the checks before trusting the worktree.
-- Latest review: `.worktrees/_logs/02-process-review-codex-20261124-072446.md` (6 blockers), with fixes applied by Neon's final round. A confirming review of that round has not been run.
-- Next: (1) run Windows x3 and Linux x3 with orphan checks; (2) if the exit-86 check still fails, send it to Neon (`-Continue`, conversation saved); (3) Codex confirming review; (4) merge only at 0 blockers. If blockers keep appearing in code added the round before, ask the owner (as for rung 19).
+**Rung 4 implementation** (durable `disk_log` backend that passes `AB.Journal.StoreCase`, boot reconciliation, retention). Next for the Codex lane; closes #5.
 
-**Rung 14, HTTP server** (`.worktrees/14-http`, branch `rung/14-http`, issue #15, not pushed, based on `b9e3f99`)
-- Windows 98/99 after an interrupted round. Latest review `14-http-review-codex-20261123-224154.md` (4 blockers, 6 should-fix) is at `apps/ab_http/tmp/review2.md`. Its last complete round was 99/99 on Windows and Linux.
-
-**Rung 6, HTTP client** (`.worktrees/06-httpc`, branch `rung/06-httpc`, issue #7, not pushed, based on `b9e3f99`)
-- Compiles; format fails at `stream.ex:918`; Windows 92/94 (`host_limits_test.exs:365` and `:202` pass a function to `AB.Observe.Fault.inject/3`; `client_test.exs:1010` W7 test flaky). Latest review `06-httpc-review-codex-20261123-215605.md` (10 blockers, 7 should-fix). Log: `.worktrees/_logs/06-httpc-integrator-windows-20261123.log`.
-
-### Not started
-
-Rungs 4, 7 to 13, 15 to 18, 20, 21 and 23 to 28. Can start now: 4 (needs 1, 3), 21 (needs 3); 20 needs 2. Critical path: 0, 1, 3, 6, 7, 10, 11, 13, 16, 28.
+**Rung 14** parked on `origin/rung/14-http` (no PR).
 
 ### Known issues
 
-- `docs/architecture/` (overview PNG and SVG) is untracked and of unknown origin. Ask the owner before committing it.
-- `docs/status/` (this runlog and the checklist) is not committed yet.
-- `docs/plan/ladder.md` omits rung 5 (`ab_observe`) from rung 14's Needs list.
-
+- `docs/architecture/` (overview PNG and SVG) is untracked and of unknown origin. Ask the owner.
+- `.worktrees/04-journal` folder may be left on disk (locked); delete it when free.
+- Deferred Should-fix: `build-rung.ps1 -Continue` passes the Codex follow-up as an argument, not stdin.
 ## Roles and rules (owner decisions)
 
 - **Claude** (Claude Code) is the orchestrator and integrator, and the only one who pushes and merges. Since 2026-11-23 evening (owner): Claude edits no product code at all, not even format fixes. It runs every native check and Linux run, routes exact failures to Neon, sends reviews to Codex, takes backup refs and keeps this runlog.
-- **Neon** (agy, `gemini-4-neon-xhigh`) builds. Since 2026-11-23 it builds all new rungs.
-- **Codex** (`gpt-6.2-sol`) reviews only. It builds nothing new.
-- Every change gets a review from a different model family than its author. While Neon is unavailable, Claude reviews Codex's work.
+- **Neon** (agy, `gemini-4-neon-medium`) and **Codex** (`gpt-6.2-sol`, medium effort) both build, one lane each, since 2026-11-28 (owner). Each reviews the other's work.
+- Every change gets a review from a different model family than its author: Neon reviews Codex's changes and Codex reviews Neon's. Claude's own process and docs changes go to either. If one engine is unavailable, Claude reviews the other's work.
+- At most two review rounds per change, under the rubric in `scripts/review-rung.ps1`; after round 2 any remaining Blockers go to the owner.
 - At most three rungs in flight. One worktree and branch per rung (`rung/NN-name`). One PR per rung, linked to its issue (issue number = rung + 1).
 - Merge gate: CI green on Windows, macOS and Linux; native-code audit green; cross-family review addressed; integrator review passed.
 - Pure Erlang/Elixir. No NIFs, no Rust, no WSL or Docker for the product. `docs/principles/beam-robustness.md` is binding.
@@ -62,10 +49,10 @@ Rungs 4, 7 to 13, 15 to 18, 20, 21 and 23 to 28. Can start now: 4 (needs 1, 3), 
 
 ## How to resume
 
-1. Read this file. Order agreed with the owner: one rung at a time, finished to merge. Rung 2 first, then 14, then 6. At most three rungs in flight; do not start new rungs until those land.
-2. Per rung: Neon fix (`build-rung.ps1 -Engine neon`, `-Continue` when the conversation is on the current account, else `-Task`), then integrator checks (Windows `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, app tests x3, and Linux x3 on `box-c40b62` with orphan checks), then Codex confirming review (`review-rung.ps1 -Engine codex`, invoked through `cmd /c "... < NUL"`). Repeat until 0 blockers.
-3. Merge: commit on the rung branch with `git commit -F <file>` (no `Co-Authored-By`), push with the token header, open or update the PR (`Closes #<rung+1>`), wait for CI with a background `gh run watch <id> --interval 30 --exit-status`, then `gh pr merge N --squash --match-head-commit <sha>`. Pull `main`, delete the remote and local branch, remove the worktree.
-4. Update this runlog at the end of every session. Never run two `instabox` test runs at once. Never delete `box-c40b62`.
+1. Read this file and `docs/plan/parallel.md` (working model and review rules). Two lanes run in parallel, one per engine; at most three rungs in flight. Order agreed on 2026-11-28: rung 2, rung 4 (interface merged, implementation next), rung 6 (narrowed). Rung 14 stays parked until milestone 1 lands.
+2. Per change: builder round (`build-rung.ps1 -Engine neon|codex`, `-Continue` when the conversation is on the current account, else `-Task`), then integrator checks (Windows `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, app tests x3, and Linux x3 on `box-c40b62` with orphan checks), then a review by the other engine (`review-rung.ps1 -Engine <other>`; Codex gets the prompt on stdin, Neon gets it as an `agy -p` argument, so keep Neon's `-Context` short). Round 1 is a full review; after fixes, round 2 is `-Round 2 -PriorReview <round-1 file>`. If Blockers remain after round 2, stop and ask the owner.
+3. Merge: commit on the rung branch with `git commit -F <file>` (no `Co-Authored-By`), push with the token header, open or update the PR (`Closes #<rung+1>` only on the PR that completes the rung; an interface-only PR uses `Refs #<rung+1>`), wait for CI with a background `gh run watch <id> --interval 30 --exit-status`, then `gh pr merge N --squash --match-head-commit <sha>`. Pull `main`, delete the remote and local branch, remove the worktree.
+4. Update this runlog at the end of every session. After every merge, and whenever a rung starts, update the Timeline section in `README.md` (owner request, 2026-11-28): it tracks features and functionality in delivery order with a status for each step, not dates. Never run two `instabox` test runs at once. Never delete `box-c40b62`.
 
 ## Tools and commands
 
