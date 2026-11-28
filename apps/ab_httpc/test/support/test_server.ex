@@ -119,7 +119,8 @@ defmodule AB.HTTPC.TestServer do
       {:packet, :raw},
       {:active, false},
       {:reuseaddr, true},
-      {:nodelay, true}
+      {:nodelay, true},
+      {:backlog, 128}
     ]
 
     with {:ok, sock} <- :gen_tcp.listen(0, opts),
@@ -136,7 +137,8 @@ defmodule AB.HTTPC.TestServer do
         {:packet, :raw},
         {:active, false},
         {:reuseaddr, true},
-        {:nodelay, true}
+        {:nodelay, true},
+        {:backlog, 128}
       ] ++ ssl_opts
 
     with {:ok, sock} <- :ssl.listen(0, opts),
