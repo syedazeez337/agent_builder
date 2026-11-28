@@ -207,8 +207,8 @@ defmodule AB.Graph.Budget do
   @doc """
   Validates that `value` is a number in `[min_val, max_val]` before converting to float.
 
-  Comparing integers against float bounds never overflows in Erlang/Elixir, so
-  oversized integers are rejected cleanly instead of raising `ArithmeticError`.
+  Integers that overflow on conversion return the supplied error, even when
+  integer bounds admit them.
   Accepted magnitudes below `min_magnitude/0` (including subnormals) are flushed
   to `0.0` when zero lies in the range, so they never reach later arithmetic.
   """
@@ -220,6 +220,8 @@ defmodule AB.Graph.Budget do
     else
       {:error, error_reason}
     end
+  rescue
+    ArithmeticError -> {:error, error_reason}
   end
 
   def bounded_float(_value, _min_val, _max_val, error_reason), do: {:error, error_reason}
@@ -231,15 +233,9 @@ defmodule AB.Graph.Budget do
   because they are used as sizes, spacings and divisors.
   """
   @spec positive_float(term(), number(), term()) :: {:ok, float()} | {:error, term()}
-  def positive_float(value, max_val, error_reason) when is_number(value) and is_number(max_val) do
-    if value >= @min_positive and value <= max_val do
-      {:ok, value * 1.0}
-    else
-      {:error, error_reason}
-    end
+  def positive_float(value, max_val, error_reason) do
+    bounded_float(value, @min_positive, max_val, error_reason)
   end
-
-  def positive_float(_value, _max_val, error_reason), do: {:error, error_reason}
 
   defp flush_tiny(value, min_val, max_val) do
     if abs(value) < @min_magnitude and min_val <= 0 and max_val >= 0, do: 0.0, else: value

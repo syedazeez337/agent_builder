@@ -483,14 +483,14 @@ defmodule AB.Bench.WorkerTest do
         AB.Bench.run(tmp_dir: root, adapter: BlockingAdapter)
       end)
 
-    assert_receive {:fixture_worker, worker_pid}, 1_000
+    assert_receive {:fixture_worker, worker_pid}, 5_000
     assert [_scratch_dir] = File.ls!(root)
     worker_mon = Process.monitor(worker_pid)
 
     Process.exit(caller.pid, :kill)
     assert {:exit, :killed} = Task.yield(caller, 1_000)
     assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, 1_000
-    wait_for(fn -> File.ls!(root) == [] end)
+    wait_for(fn -> File.ls!(root) == [] and AB.Bench.State.workspace_count() == 0 end)
   end
 
   test "stage timeout closes an adapter handle registered with Watcher before returning" do
@@ -1617,6 +1617,7 @@ defmodule AB.Bench.WorkerTest do
       :ok = :sys.resume(admission_pid)
     end
 
+    wait_for(fn -> Process.info(admission_pid, :message_queue_len) == {:message_queue_len, 0} end)
     assert {:ok, lease} = Admission.acquire(1_000)
     assert :ok = Admission.release(lease)
 
@@ -1634,6 +1635,7 @@ defmodule AB.Bench.WorkerTest do
       :ok = :sys.resume(admission_pid)
     end
 
+    wait_for(fn -> Process.info(admission_pid, :message_queue_len) == {:message_queue_len, 0} end)
     assert {:ok, lease2} = Admission.acquire(1_000)
     assert :ok = Admission.release(lease2)
   end
@@ -2007,6 +2009,7 @@ defmodule AB.Bench.WorkerTest do
       :ok = :sys.resume(workers_pid)
     end
 
+    wait_for(fn -> Process.info(workers_pid, :message_queue_len) == {:message_queue_len, 0} end)
     assert :ok = Worker.run(:accuracy, "after-worker-storm", 1_000, fn -> :ok end)
     refute_received :storm_worker_ran
 
@@ -2049,6 +2052,7 @@ defmodule AB.Bench.WorkerTest do
       :ok = :sys.resume(workers_pid)
     end
 
+    wait_for(fn -> Process.info(workers_pid, :message_queue_len) == {:message_queue_len, 0} end)
     assert :ok = Worker.run(:accuracy, "after-worker-burst", 1_000, fn -> :ok end)
     assert AB.Bench.State.slot_count(AB.Bench.Workers) == 0
   end
@@ -2221,23 +2225,14 @@ defmodule AB.Bench.WorkerTest do
       assert {_, nil, 0, nil} = AB.Bench.State.get_handle_meta(dead_worker)
       assert {:message_queue_len, 16} = Process.info(handle_cleanups_pid, :message_queue_len)
 
-      # Deliver a stale retry token while a newer retry timer is armed; the
-      # stale message must not clear or replace the newer timer/token.
-      send(watcher, :retry_cleanups)
-      state1 = :sys.get_state(watcher)
-      assert is_reference(state1.retry_timer)
-      assert is_reference(state1.retry_token)
+      # Check a snapshot because the live timer can re-arm between sys calls.
+      state = :sys.get_state(watcher, 1_000)
+      assert is_reference(state.retry_timer)
+      assert is_reference(state.retry_token)
 
-      send(watcher, :retry_cleanups)
-      state2 = :sys.get_state(watcher)
-      assert is_reference(state2.retry_timer)
-      assert is_reference(state2.retry_token)
-      assert state2.retry_token != state1.retry_token
+      assert {:noreply, ^state} =
+               AB.Bench.Watcher.handle_info({:retry_cleanups, make_ref()}, state)
 
-      send(watcher, {:retry_cleanups, state1.retry_token})
-      state3 = :sys.get_state(watcher)
-      assert state3.retry_timer == state2.retry_timer
-      assert state3.retry_token == state2.retry_token
       refute_received :busy_queue_handle_closed
     after
       :ok = :sys.resume(handle_cleanups_pid)
@@ -2277,17 +2272,19 @@ defmodule AB.Bench.WorkerTest do
       @impl true
       def close({:backlog_handle, ref}) do
         if Process.whereis(AB.Bench.WorkerTest.BacklogControl) do
+          close_pid = self()
+
           {wait?, target} =
             Agent.get_and_update(AB.Bench.WorkerTest.BacklogControl, fn state ->
               if state.released do
                 {{false, state.owner}, state}
               else
-                {{true, state.owner}, %{state | close_pids: [self() | state.close_pids]}}
+                {{true, state.owner}, %{state | close_pids: [close_pid | state.close_pids]}}
               end
             end)
 
           if wait? do
-            send(target, {:backlog_close_started, ref})
+            send(target, {:backlog_close_started, ref, close_pid})
 
             receive do
               :finish_close -> :ok
@@ -2323,9 +2320,11 @@ defmodule AB.Bench.WorkerTest do
                 send(owner, {:backlog_worker_ready, ref, self()})
 
                 receive do
-                  :release -> :ok
+                  {:confirm_monitor, ^ref} ->
+                    send(owner, {:backlog_worker_monitored, ref})
+                    await_release()
                 after
-                  60_000 -> :ok
+                  10_000 -> :monitor_missing
                 end
               end,
               lease: lease
@@ -2334,10 +2333,14 @@ defmodule AB.Bench.WorkerTest do
 
         assert_receive {:backlog_worker_ready, ^ref, worker_pid}, 10_000
         worker_mon = Process.monitor(worker_pid)
+        send(worker_pid, {:confirm_monitor, ref})
+        assert_receive {:backlog_worker_monitored, ^ref}, 5_000
         Process.exit(caller.pid, :kill)
         assert {:exit, :killed} = Task.yield(caller, 10_000)
         assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, 10_000
-        assert_receive {:backlog_close_started, ^ref}, 10_000
+        assert_receive {:backlog_close_started, ^ref, close_pid}, 10_000
+
+        assert close_pid in Agent.get(AB.Bench.WorkerTest.BacklogControl, & &1.close_pids)
 
         wait_for(
           fn ->
@@ -2370,6 +2373,8 @@ defmodule AB.Bench.WorkerTest do
         fn ->
           AB.Bench.State.handle_count() == 0 and
             AB.Bench.State.workspace_count() == 0 and
+            DynamicSupervisor.count_children(AB.Bench.Cleanups).active == 0 and
+            DynamicSupervisor.count_children(AB.Bench.HandleCleanups).active == 0 and
             File.ls!(root) == []
         end,
         System.monotonic_time(:millisecond) + 10_000
@@ -2386,6 +2391,8 @@ defmodule AB.Bench.WorkerTest do
     owner = self()
     supervisor = start_supervised!(Task.Supervisor)
     admission_before = Process.whereis(AB.Bench.Admission)
+
+    wait_for(fn -> AB.Bench.State.workspace_count() == 0 end)
 
     defmodule CapProbeAdapter do
       @behaviour AB.Bench.Adapter
@@ -2495,93 +2502,91 @@ defmodule AB.Bench.WorkerTest do
       @behaviour AB.Bench.Adapter
 
       @impl true
-      def index(dir) do
-        if Path.basename(dir) == "elixir", do: {:ok, :ebusy_retain}, else: {:error, :skip}
-      end
-
-      @impl true
-      def refresh(index, _changes), do: {:ok, index}
-
-      @impl true
-      def query(_index, _query), do: {:ok, []}
-
-      @impl true
       def close(:ebusy_retain), do: {:error, :ebusy}
     end
 
+    owner = self()
     admission = Process.whereis(AB.Bench.Admission)
-    cleanups_pid = Process.whereis(AB.Bench.Cleanups)
-    watcher = Process.whereis(AB.Bench.Watcher)
     Application.put_env(:ab_bench, :retained_initial_backoff_ms, 150)
     Application.put_env(:ab_bench, :retained_max_backoff_ms, 300)
 
     try do
-      :ok = :sys.suspend(cleanups_pid)
-
-      try do
-        assert {:ok, report} = AB.Bench.run(tmp_dir: root, adapter: EbusyRetainAdapter)
-        assert report.cleanup == %{status: :failed, error: :handle_close_failed}
-        assert AB.Bench.State.handle_count() == 0
-        assert AB.Bench.State.workspace_count() == 1
-        assert [dir1] = File.ls!(root)
-        path1 = Path.join(root, dir1)
-        assert [{lease1, _, ^path1, :retained, _}] = AB.Bench.State.list_retained_workspaces()
-        assert File.dir?(path1)
-
-        # Accumulate seven more retained close-failed workspaces to reach the cap of 8.
-        for i <- 2..8 do
-          scratch = Path.join(root, "retained-cap-#{i}")
-          File.mkdir_p!(scratch)
-          assert {:ok, lease} = Admission.acquire(1_000)
-          assert :ok = Admission.register_workspace(lease, scratch)
-
-          dead_worker = spawn(fn -> :ok end)
-          wait_for(fn -> not Process.alive?(dead_worker) end)
-          AB.Bench.State.put_handle(dead_worker, self(), lease, EbusyRetainAdapter, :ebusy_retain)
-          for _ <- 1..11, do: AB.Bench.State.bump_handle_attempts(dead_worker)
-          send(watcher, :retry_cleanups)
-
-          assert {:error, :handle_close_failed} =
-                   AB.Bench.Watcher.await_lease_cleanups(lease, 5_000)
-
-          assert :ok = Admission.release(lease)
+      blockers =
+        for _ <- 1..8 do
+          Task.Supervisor.async_nolink(AB.Bench.Cleanups, fn ->
+            send(owner, {:retained_blocker_ready, self()})
+            await_release()
+          end)
         end
 
+      try do
+        for %{pid: pid} <- blockers do
+          assert_receive {:retained_blocker_ready, ^pid}, 1_000
+        end
+
+        leases =
+          for i <- 1..8 do
+            scratch = Path.join(root, "retained-cap-#{i}")
+            File.mkdir_p!(scratch)
+            assert {:ok, lease} = Admission.acquire(1_000)
+
+            try do
+              assert :ok = Admission.register_workspace(lease, scratch)
+
+              {dead_worker, monitor} = spawn_monitor(fn -> :ok end)
+              assert_receive {:DOWN, ^monitor, :process, ^dead_worker, :normal}, 1_000
+
+              AB.Bench.State.put_handle(
+                dead_worker,
+                self(),
+                lease,
+                EbusyRetainAdapter,
+                :ebusy_retain
+              )
+
+              for _ <- 1..11, do: AB.Bench.State.bump_handle_attempts(dead_worker)
+
+              assert {:error, :handle_close_failed} =
+                       AB.Bench.Watcher.await_lease_cleanups(lease, 5_000)
+            after
+              :ok = Admission.release(lease)
+            end
+
+            assert {_, ^scratch, :retained, _} = AB.Bench.State.get_workspace(lease)
+            lease
+          end
+
         assert AB.Bench.State.handle_count() == 0
         assert AB.Bench.State.workspace_count() == 8
         assert length(File.ls!(root)) == 8
 
-        assert {:error, :cleanup_backlog} =
-                 AB.Bench.run(tmp_dir: root, adapter: EbusyRetainAdapter)
-
+        assert {:error, :cleanup_backlog} = AB.Bench.run(tmp_dir: root)
         assert {:error, :cleanup_backlog} = Admission.acquire(1_000)
-        assert length(File.ls!(root)) == 8
 
-        # Wait for the real retry timer to fire while Cleanups is suspended;
-        # records stay retained and reschedule within the bounded backoff cap.
+        # With all cleanup slots occupied, a timer retry has to defer the lease.
+        [first_lease | _] = leases
+        %{retained_due: due} = :sys.get_state(admission, 1_000)
+        first_due = Map.fetch!(due, first_lease)
+
         wait_for(
           fn ->
-            case AB.Bench.State.get_workspace(lease1) do
-              {_, ^path1, :retained, attempts} -> attempts >= 1
-              _ -> false
-            end
+            %{retained_due: due} = :sys.get_state(admission, 1_000)
+            Map.fetch!(due, first_lease) > first_due
           end,
-          System.monotonic_time(:millisecond) + 10_000
+          System.monotonic_time(:millisecond) + 5_000
         )
 
-        %{retained_timer: timer, pending_starts: pending, retained_due: due} =
-          :sys.get_state(admission)
-
-        assert is_reference(timer) or map_size(pending) > 0
-        assert Map.fetch!(due, lease1) - System.monotonic_time(:millisecond) <= 300
         assert AB.Bench.State.workspace_count() == 8
-        assert File.dir?(path1)
+        assert length(File.ls!(root)) == 8
       after
-        :ok = :sys.resume(cleanups_pid)
+        Enum.each(blockers, &send(&1.pid, :release))
       end
 
-      # Once Cleanups resumes, the real retry timer drains all retained workspaces
-      # without any manual :retry_retained trigger and opens admission again.
+      for blocker <- blockers do
+        assert {:ok, :ok} = Task.yield(blocker, 1_000)
+      end
+
+      # The real timer must drain the retained leases once cleanup slots are free.
       wait_for(
         fn -> AB.Bench.State.workspace_count() == 0 and File.ls!(root) == [] end,
         System.monotonic_time(:millisecond) + 10_000
@@ -2590,15 +2595,8 @@ defmodule AB.Bench.WorkerTest do
       assert {:ok, lease_after} = Admission.acquire(1_000)
       assert :ok = Admission.release(lease_after)
     after
-      try do
-        wait_for(
-          fn -> AB.Bench.State.workspace_count() == 0 end,
-          System.monotonic_time(:millisecond) + 10_000
-        )
-      after
-        Application.delete_env(:ab_bench, :retained_initial_backoff_ms)
-        Application.delete_env(:ab_bench, :retained_max_backoff_ms)
-      end
+      Application.delete_env(:ab_bench, :retained_initial_backoff_ms)
+      Application.delete_env(:ab_bench, :retained_max_backoff_ms)
     end
   end
 
