@@ -17,3 +17,8 @@ erl_crash.dump
 
 # ExUnit tmp_dir output.
 /apps/*/tmp/
+
+# Review hand-off files copied into worktrees.
+/tmp/
+
+.claude/settings.local.json

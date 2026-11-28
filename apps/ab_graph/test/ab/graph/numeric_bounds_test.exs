@@ -110,6 +110,30 @@ defmodule AB.Graph.NumericBoundsTest do
     assert {:ok, 1.0e-6} = Budget.positive_float(1.0e-6, 1.0, :bad)
   end
 
+  test "bounded_float rejects a bignum within a range starting at a subnormal" do
+    huge = Integer.pow(2, 1024)
+
+    assert {:error, :bad} = Budget.bounded_float(huge, 1.0e-320, huge, :bad)
+  end
+
+  test "positive_float rejects a bignum even when the upper bound admits it" do
+    huge = Integer.pow(2, 1024)
+
+    assert {:error, :bad} = Budget.positive_float(huge, huge, :bad)
+  end
+
+  property "bounded_float rejects oversized integers even when the bounds admit them" do
+    check all(
+            exponent <- StreamData.integer(1024..4096),
+            factor <- StreamData.integer(1..100)
+          ) do
+      huge = factor * Integer.pow(2, exponent)
+
+      assert {:error, :bad} = Budget.bounded_float(huge, 1.0e-320, huge, :bad)
+      assert {:error, :bad} = Budget.bounded_float(-huge, -huge, -1.0e-320, :bad)
+    end
+  end
+
   property "accepted finite extremes never raise in any layout, and every success renders" do
     check all({node_specs, edge_specs} <- graph_gen(), opts <- opts_gen(), max_runs: 60) do
       edges = for {s, t, w} <- edge_specs, do: {"n#{s}", "n#{t}", weight: w}

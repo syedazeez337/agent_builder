@@ -17,6 +17,27 @@ defmodule AB.Data.WeatherTest do
 
   @moduletag :tmp_dir
 
+  defmodule BlockingFormat do
+    @behaviour JSV.FormatValidator
+
+    @impl true
+    def supported_formats, do: ["blocking-test"]
+
+    @impl true
+    def applies_to_type?("blocking-test", value), do: is_binary(value)
+
+    @impl true
+    def validate_cast("blocking-test", value) do
+      send(__MODULE__, {:validator_started, self()})
+
+      receive do
+        :finish_validation -> {:ok, value}
+      after
+        10_000 -> exit(:test_deadline)
+      end
+    end
+  end
+
   defmodule PreReadyFailure do
     use GenServer
 
@@ -706,24 +727,23 @@ defmodule AB.Data.WeatherTest do
     end
 
     test "enforces the deadline in validate_isolated/3 and kills the worker" do
-      compiled = Schema.compile!(%{"type" => "array", "items" => %{"type" => "integer"}})
-      big_list = Enum.to_list(1..1_000_000)
-      children_before = Task.Supervisor.children(AB.Data.TaskSupervisor)
-      started_at = System.monotonic_time(:millisecond)
+      compiled =
+        Schema.compile!(%{"type" => "string", "format" => "blocking-test"},
+          formats: [BlockingFormat]
+        )
 
-      assert {:error, :timeout} =
-               Schema.validate_isolated(compiled, big_list,
-                 max_nodes: 2_000_000,
-                 max_heap_words: 200_000_000,
-                 timeout: 1
-               )
+      supervisor = start_supervised!(Task.Supervisor)
+      Process.register(self(), BlockingFormat)
 
-      assert System.monotonic_time(:millisecond) - started_at < 500
+      caller =
+        Task.Supervisor.async_nolink(supervisor, fn ->
+          Schema.validate_isolated(compiled, "blocked", timeout: 2_000)
+        end)
 
-      wait_until(fn ->
-        Isolator.stats(Isolator).active == 0 and
-          Task.Supervisor.children(AB.Data.TaskSupervisor) == children_before
-      end)
+      assert_receive {:validator_started, worker}, 1_000
+      monitor = Process.monitor(worker)
+      assert {:ok, {:error, :timeout}} = Task.yield(caller, 5_000)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}, 1_000
     end
 
     test "isolated schema deadline covers admission when TaskSupervisor or Isolator is suspended" do
