@@ -12,7 +12,45 @@ The upstream projects are reference material only. Nothing of theirs is installe
 
 ## Status
 
-Building. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
+Building. Not usable yet as an application: what exists today are libraries (platform, data, journal contract, observability, graph layout, benchmark) with their tests. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
+
+## Timeline
+
+Last updated: 2026-11-28. The integrator updates this table whenever a rung merges or an estimate moves.
+
+Dates are estimates, not promises. They assume two build lanes (Neon and Codex) working every day, at most two review rounds per change, about one medium rung per lane per day, and two to three days for the large rungs (6, 10, 13). The main risks are builder quota running out (it has happened twice) and a large rung needing a redesign.
+
+### When you can use it
+
+| Date (estimate) | What you can do | Needs |
+| --- | --- | --- |
+| **2026-12-08** | **First functional use:** from the command line, run one agent on a small task in a local git worktree, against the live model API; it survives being killed mid-run. | Rungs 2, 4, 6, 7, 8, 10 |
+| **2026-12-12** | **Milestone 1:** put an issue in the ledger and get a reviewed, merged pull request, with the gate deciding and the owner asked only for tier C changes. Command line only. | Rungs 9, 11, 12, 13 |
+| 2026-12-23 | **Milestone 2:** watch runs in a local browser console; connect agents over MCP. | Rungs 14 to 17 |
+| 2026-12-30 | **Milestone 3:** agent teams with a frozen plan, a task graph and a typed verdict. | Rung 18 |
+| 2027-01-09 | **Milestone 4:** the native code explorer in the browser or a desktop window, also served to agents over MCP. | Rungs 20, 21, 23 to 27 |
+| 2027-01-13 | **Milestone 6:** installable releases that run in the background. | Rung 28 |
+| On demand | **Milestone 5:** factory growth features, each when a real need appears. | |
+
+The realistic range for milestone 1 is 2026-12-12 to 2026-12-19. Taking rung 11 (external harness plugins) out of milestone 1, as both reviewers proposed, would bring it about two days closer.
+
+### Rung schedule for milestone 1
+
+| Rung | Lane | Planned | Status |
+| --- | --- | --- | --- |
+| 0 Skeleton, 1 Platform, 3 Data, 5 Observability | | | Merged |
+| 2 Process runner | Neon | 2026-11-29 | Final fixes |
+| 4 Journal | Codex | interface merged; implementation 2026-11-29 to 12-01 | Interface merged |
+| 6 HTTP client | Neon | 2026-11-30 to 12-02 | Being narrowed |
+| 7 Model provider | Codex | 2026-12-02 to 12-03 | Not started |
+| 8 Tools and security | Neon | 2026-12-02 to 12-04 | Not started |
+| 9 Workspace | Codex | 2026-12-03 to 12-04 | Not started |
+| 12 Forge adapter | Codex | 2026-12-04 to 12-05 | Not started |
+| 10 Native agent engine | Neon, Codex reviews | 2026-12-05 to 12-08 | Not started |
+| 11 Harness plugins | Codex | 2026-12-08 to 12-09 | Not started |
+| 13 Minimal factory | Both | 2026-12-09 to 12-12 | Not started |
+
+Explorer and UI work (milestones 2 and 4) is frozen until milestone 1 lands; rung 14 is parked on its branch.
 
 ## Rules
 
