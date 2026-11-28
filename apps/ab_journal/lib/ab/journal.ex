@@ -102,20 +102,43 @@ defmodule AB.Journal do
   def list_operator_holds(journal, from_sequence, limit, timeout),
     do: invoke(journal, :list_operator_holds, [from_sequence, limit], timeout)
 
+  @doc """
+  Checks unresolved intents and syncs the resulting outcomes. Call after
+  reopening and before starting other work for the run. The checker receives
+  one intent and answers `:succeeded`, `:failed` or `:unknown`. An unknown
+  result, checker error or missing checker produces an operator hold.
+
+  The timeout covers the whole operation. After a timeout or storage error,
+  reopen or retry reconciliation before advancing the workflow. A successful
+  call returns the synced sequence. The checker must only inspect external state.
+  """
+  @spec reconcile(
+          t(),
+          (EffectIntent.t() -> :succeeded | :failed | :unknown) | nil,
+          Store.timeout_ms()
+        ) :: {:ok, non_neg_integer()} | {:error, Effects.error()}
+  def reconcile(journal, checker, timeout) do
+    measure(:reconcile, fn -> AB.Journal.Reconcile.run(journal, checker, timeout) end)
+  end
+
   defp invoke(%__MODULE__{backend: backend, handle: handle}, operation, args, timeout),
     do: dispatch(backend, operation, [handle | args], timeout)
 
   defp invoke(_journal, _operation, _args, _timeout), do: {:error, {:invalid_input, :handle}}
 
   defp dispatch(backend, operation, args, timeout) do
-    started = System.monotonic_time()
-
-    result =
+    measure(operation, fn ->
       cond do
         not Input.timeout(timeout) -> {:error, {:invalid_input, :timeout}}
         timeout == 0 -> {:error, :timeout}
         true -> apply(backend, operation, args ++ [timeout])
       end
+    end)
+  end
+
+  defp measure(operation, call) do
+    started = System.monotonic_time()
+    result = call.()
 
     :telemetry.execute(
       [:ab, :journal, :operation],
