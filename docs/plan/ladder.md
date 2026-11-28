@@ -158,7 +158,7 @@ Goal: an issue in the ledger becomes a merged PR. One worker in a private worktr
 ## Milestone 2: watch and connect
 
 ### Rung 14. HTTP server
-- **Needs:** 0.
+- **Needs:** 0, 5.
 - Bandit and Plug on loopback; Host-header check against DNS rebinding; per-session access token.
 - **Done when:** a foreign Host header or a missing token is refused.
 
@@ -190,7 +190,7 @@ Goal: an issue in the ledger becomes a merged PR. One worker in a private worktr
 A local, keyboard-driven code explorer that reads repositories, understands their components, and draws them. It runs in the browser from our own server, and optionally in a native desktop window (rung 27). Agents use the same index through MCP. It does not depend on the factory.
 
 ### Rung 19. Explorer benchmark and fixtures
-- **Needs:** 0.
+- **Needs:** 0, 1, 22.
 - Fixture repositories (Elixir, Erlang, mixed, with recursion, macros, dynamic calls, renames); named queries with expected symbols; performance targets: index a 2,000-file repo, open a file, render a graph.
 - **Done when:** the benchmark runs in CI and reports accuracy and timings.
 
