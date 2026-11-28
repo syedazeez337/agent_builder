@@ -2,34 +2,34 @@
 
 The working log for agent_builder. Read this first in every new session, then `docs/status/2026-11-23-checklist.md` for the short status. Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-11-28 22:30, resumed by the owner; two build lanes)
+## Current state (2026-11-28 23:40, two build lanes)
 
 Main is green on all three OSes at `b6c43fb`. Working model: Neon (`gemini-4-neon-medium`) and Codex (`gpt-6.2-sol`, medium) both build, each reviews the other; rubric and a two-round cap in `scripts/review-rung.ps1` and `docs/plan/parallel.md`. Milestone 1 focus; lanes E and F frozen.
 
-### Merged on `main`
+### Merged on `main` (head `6c02892`)
 
-| Rung | Issue | PR | App | Tests |
-| --- | --- | --- | --- | --- |
-| 0 Skeleton, CI, native audit | #1 | #30 | `ab_policy` | 25 |
-| 1 Platform layer | #2 | #32 | `ab_platform` | 63 |
-| 3 Data and contracts | #4 | #38 | `ab_data` | 131 |
-| 4 Journal, interface only | #5 (open) | #48 | `ab_journal` | 18 |
-| 5 Observability and test harness | #6 | #36 | `ab_observe` | 112 |
-| 19 Explorer benchmark | #20 | #43 | `ab_bench` | 87 |
-| 22 Graph layout engine | #23 | #37 | `ab_graph` | 294 |
+| Rung | Issue | PR | App |
+| --- | --- | --- | --- |
+| 0 Skeleton, CI, native audit | #1 | #30 | `ab_policy` |
+| 1 Platform layer | #2 | #32 | `ab_platform` |
+| 2 Process runner | #3 | #40 | `ab_process` |
+| 3 Data and contracts | #4 | #38 | `ab_data` |
+| 4 Journal (interface #48, durable #51) | #5 | #48, #51 | `ab_journal` |
+| 5 Observability and test harness | #6 | #36 | `ab_observe` |
+| 19 Explorer benchmark | #20 | #43 | `ab_bench` |
+| 22 Graph layout engine | #23 | #37 | `ab_graph` |
 
-Also merged on 2026-11-28: #47 (main CI fix; closed #44 and #45), #46 (two lanes, rubric, two-round cap). Open follow-up: #42.
+Also merged on 2026-11-28: #46 (two lanes, rubric, two-round cap), #47 (main CI fix; closed #44, #45), #49 (functionality timeline). Open follow-ups: #42 (rung 19), #50 (rung 2).
 
 ### In flight
 
-**Rung 2, process runner** (`.worktrees/02-process`, draft PR #40, backups `refs/backup/02-process-20261128-*`). Green: Windows 92/92 x3, Linux 95/95 x3, 0 orphans; exit 86 fixed. Codex round 2 (`02-process-review-codex-20261128-214726.md`) hit the cap with 3 Blockers: (1) Admissions mailbox cap is a snapshot, (2) the recovery scan can keep dying on one oversized shard, (3) `remove_lease` returns ok when `rm` fails. Waiting for the owner. Recommendation: Neon fixes 3 and 1; 2 and the Should-fix become an issue and README limits; a Codex check of those fixes only; macOS CI; merge.
+**Rung 6, HTTP client** (`.worktrees/06-httpc`, not pushed, backups `refs/backup/06-httpc-20261128-*`). Narrowed to the owner-approved contract (stock Req on Finch, custom pool deleted). Natively green 96/96 on Windows and Linux. Codex round 1 (`06-httpc-review-codex-20261128-232240.md`): 12 Blockers, 2 Should-fixes; Neon is fixing them. Next: native checks, Codex round 2 (the last).
 
-**Rung 6, HTTP client** (`.worktrees/06-httpc`, not pushed). Narrowed contract drafted at `.worktrees/_logs/contract-06-httpc.md` (stock Req on Finch, delete the custom Pool, one admission owner, one absolute deadline). Waiting for owner approval; then Neon builds, Codex reviews.
+**Rung 9, workspace** (Codex building, `.worktrees/09-workspace`). Neon reviews.
 
-**Rung 4 implementation** (durable `disk_log` backend that passes `AB.Journal.StoreCase`, boot reconciliation, retention). Next for the Codex lane; closes #5.
+**Next:** rung 8 (Neon, after rung 6), rung 7 (after rung 6 merges), rung 12 (after rung 6).
 
 **Rung 14** parked on `origin/rung/14-http` (no PR).
-
 ### Known issues
 
 - `docs/architecture/` (overview PNG and SVG) is untracked and of unknown origin. Ask the owner.
