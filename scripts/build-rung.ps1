@@ -1,3 +1,4 @@
+#Requires -Version 7
 # Integrator tool: create a worktree for a rung and start a builder in it.
 #   ./scripts/build-rung.ps1 -Rung 3 -Name data -Engine neon
 #   ./scripts/build-rung.ps1 -Rung 1 -Name platform -Engine codex
@@ -86,7 +87,8 @@ try {
             agy -p $prompt --model $AgyModel --mode accept-edits --output-format stream-json > "$log.jsonl" 2> "$log.err"
             $code = $LASTEXITCODE
         }
-        $result = (Get-Content "$log.jsonl" | Select-String '"event":"result"' | Select-Object -Last 1).Line | ConvertFrom-Json
+        $line = (Get-Content "$log.jsonl" | Select-String '"event":"result"' | Select-Object -Last 1).Line
+        $result = if ($line) { $line | ConvertFrom-Json } else { $null }
         if ($result) {
             Set-Content $convFile $result.result.conversation_id
             Set-Content "$log.report.md" $result.result.response

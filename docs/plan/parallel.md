@@ -18,7 +18,7 @@ A rung can start when every rung it needs is merged. Rungs in the same wave can 
 | W7 | 13 Minimal factory | 1 |
 | W8 | 16 Factory console · 18 Team runtime | 2 |
 | W9 | 28 Releases | 1 |
-**Milestone 1 critical path:** 0 → 1 → 3 → 5 → 6 → 7 → 10 → 11 → 13. Two more chains of almost the same length join it: 3 → 4 → 8 → 10 and 1 → 2 → 8, 9, 12. Rungs 2 and 4 each block three or more M1 rungs, so staff them as early as rung 6.
+**Milestone 1 critical paths:** three chains of the same length (8 rungs, waves W0 to W7): 0 → 1 → 3 → 6 → 7 → 10 → 11 → 13, 0 → 1 → 5 → 6 → 7 → 10 → 11 → 13, and 0 → 1 → 3 → 4 → 8 → 10 → 11 → 13. Rung 2 (needed by 8, 9 and 12) is one wave short of critical. Rungs 2 and 4 each block three or more M1 rungs, so staff them as early as rung 6.
 
 **After milestone 1:** 13 → 16 → 28 (rung 16 also needs 15, which needs 14).
 

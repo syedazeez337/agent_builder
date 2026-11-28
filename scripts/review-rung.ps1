@@ -1,3 +1,4 @@
+#Requires -Version 7
 # Integrator tool: run a read-only cross-family review of a rung's worktree.
 #   ./scripts/review-rung.ps1 -Rung 2 -Name process -Engine neon
 #   ./scripts/review-rung.ps1 -Rung 3 -Name data -Engine codex -Context "<extra notes>"
@@ -21,12 +22,13 @@ $slug = if ($Slug) { $Slug } else { '{0:D2}-{1}' -f $Rung, $Name }
 $tree = Join-Path $root ".worktrees/$slug"
 $logs = Join-Path $root ".worktrees/_logs"
 if (-not (Test-Path $tree)) { throw "no worktree for $slug" }
+New-Item -ItemType Directory -Force $logs | Out-Null
 
 $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
 
 # Reviewers may be unable to run shell commands, so hand them the changed files directly.
 $changed = git -C $tree status --porcelain --untracked-files=all |
-    ForEach-Object { $_.Substring(3).Trim('"') } |
+    ForEach-Object { ($_.Substring(3) -split ' -> ')[-1].Trim('"') } |
     ForEach-Object { "- " + (Join-Path $tree $_) }
 $tools = if ($Engine -eq 'neon') {
     'You cannot run shell commands in this session (they are denied). Use only file reading and search tools.'
