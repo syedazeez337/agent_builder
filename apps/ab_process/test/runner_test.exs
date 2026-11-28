@@ -284,9 +284,19 @@ defmodule AB.Process.RunnerTest do
     test "Unix launch env overrides like PERL5OPT and UID work with and without '=' paths", %{
       tmp_dir: root
     } do
-      {:ok, printenv} = Executable.resolve("printenv")
-      {:ok, base} = Executable.prepare(printenv, ["PERL5OPT", "UID"], "")
       env = [{"PERL5OPT", "-MNoSuchModule"}, {"UID", "fixture"}]
+
+      body = """
+      #!/usr/bin/env bash
+      printf '%s\\n' "$PERL5OPT"
+      printenv UID
+      """
+
+      plain = Path.join(root, "plain.sh")
+      File.write!(plain, body)
+      File.chmod!(plain, 0o700)
+      {:ok, plain_exec} = Executable.resolve(plain)
+      {:ok, base} = Executable.prepare(plain_exec, [], "")
       launch = %{base | env: env}
       assert {:ok, job} = Runner.start(launch, timeout: 8_000)
       assert Runner.next(job, 8_000) == {:ok, {:line, "-MNoSuchModule"}}
@@ -296,13 +306,7 @@ defmodule AB.Process.RunnerTest do
       # An executable path containing '=' bypasses direct env argv[0] parsing,
       # exercising env+nice on Linux and the Perl wrapper on macOS.
       script = Path.join(root, "perl=fallback.sh")
-
-      File.write!(script, """
-      #!/usr/bin/env bash
-      printf '%s\\n' "$PERL5OPT"
-      printenv UID
-      """)
-
+      File.write!(script, body)
       File.chmod!(script, 0o700)
       {:ok, fallback_exec} = Executable.resolve(script)
       {:ok, fallback_base} = Executable.prepare(fallback_exec, [], "")
