@@ -14,11 +14,15 @@ defmodule AB.Journal.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: [
         {:ab_data, in_umbrella: true},
+        {:ab_observe, in_umbrella: true},
+        {:ab_platform, in_umbrella: true},
         {:telemetry, "~> 1.3", manager: :mix, override: true},
         {:stream_data, "~> 1.2", only: :test}
       ]
     ]
   end
+
+  def application, do: [mod: {AB.Journal.Application, []}, extra_applications: [:logger, :crypto]]
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_env), do: ["lib"]

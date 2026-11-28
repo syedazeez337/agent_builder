@@ -58,6 +58,23 @@ defmodule AB.Journal.MemoryTest do
     end
   end
 
+  test "reconciliation emits its own operation result", %{journal: journal} do
+    event = [:ab, :journal, :operation]
+    handler = {__MODULE__, self()}
+    assert :ok = :telemetry.attach(handler, event, &__MODULE__.forward_operation/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    assert {:ok, 0} = Journal.reconcile(journal, nil, @journal_timeout)
+    assert {:error, :timeout} = Journal.reconcile(journal, nil, 0)
+
+    for result <- [:ok, :error] do
+      assert_receive {^event, %{duration: duration}, %{operation: :reconcile, result: ^result}},
+                     @journal_timeout
+
+      assert is_integer(duration) and duration >= 0
+    end
+  end
+
   @doc false
   @spec forward_operation([atom()], map(), map(), pid()) :: :ok
   def forward_operation(event, measurements, metadata, owner) do

@@ -12,7 +12,7 @@ The upstream projects are reference material only. Nothing of theirs is installe
 
 ## Status
 
-Building. Not usable yet as an application: what exists today are libraries (platform, data, journal contract, observability, graph layout, benchmark) with their tests. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
+Building. Not usable yet as an application: what exists today are libraries (platform, process runner, data, durable journal, observability, graph layout, benchmark) with their tests. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
 
 ## Timeline
 
@@ -24,10 +24,10 @@ The application becomes usable at step 7 (one agent from the command line) and d
 | --- | --- | --- | --- |
 | 1 | **Foundations.** Cross-OS paths, files and executables; data contracts with JSON Schema validation; a content-addressed blob store; telemetry, structured logs and an all-weather test kit (fault injection, chaos, test clock). | 0, 1, 3, 5 | Done |
 | 2 | **Explorer groundwork.** Graph layout engine and the explorer benchmark with fixtures. | 19, 22 | Done |
-| 3 | **Run programs safely.** Start, stream and stop child processes with whole-tree cleanup on all three OSes, even after a crash. | 2 | In progress |
-| 4 | **Durable journal.** Every run and effect recorded; recovery after a crash without replaying an effect blindly; unclear effects held for the owner. | 4 | In progress (contract done, durable store being built) |
-| 5 | **Talk to models.** HTTPS client with verified TLS, streaming and per-host limits; provider adapters (Anthropic, then OpenAI-compatible) with token and cost accounting, plus a scripted mock provider. | 6, 7 | In progress (rung 6 being narrowed) |
-| 6 | **Safe tools and workspaces.** Tool registry with permissions and secret redaction; one private git worktree per issue, with verification bound to the exact commit. | 8, 9 | Next |
+| 3 | **Run programs safely.** Start, stream and stop child processes with whole-tree cleanup on all three OSes, even after a crash. | 2 | Done |
+| 4 | **Durable journal.** Every run and effect recorded; recovery after a crash without replaying an effect blindly; unclear effects held for the owner. | 4 | Done |
+| 5 | **Talk to models.** HTTPS client with verified TLS, streaming and per-host limits; provider adapters (Anthropic, then OpenAI-compatible) with token and cost accounting, plus a scripted mock provider. | 6, 7 | In progress (rung 6 in review) |
+| 6 | **Safe tools and workspaces.** Tool registry with permissions and secret redaction; one private git worktree per issue, with verification bound to the exact commit. | 8, 9 | In progress (rung 9 being built) |
 | 7 | **First usable: run one agent.** From the command line, an agent works on a small task in a local worktree. Checked by two tests: a tool round-trip against the live model API (rung 7), and finishing a task after being killed mid-run with the scripted provider (rung 10). After a crash, a model request whose outcome cannot be confirmed is held for the owner, never sent again blindly. | 7, 10 | Planned |
 | 8 | **Other agents as workers.** Claude Code, Codex and agy as optional worker plugins with typed results. | 11 | Planned |
 | 9 | **GitHub.** Pull requests, checks and comments; merge only at the reviewed head commit. | 12 | Planned |

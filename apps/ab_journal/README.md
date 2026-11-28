@@ -22,20 +22,40 @@ returned sequence durable. Record and sync the outcome before advancing the
 workflow. After an in-flight timeout, inspect the journal before retrying
 a write. A failed sync blocks dispatch.
 
-On boot, use the unresolved listing to find recovered intents without outcomes.
-The caller's checker inspects external state. If the checker cannot determine
-the outcome, record and sync an ambiguous outcome to put the effect on operator
-hold. Held effects have their own paged listing. Never replay an unresolved or
-held effect automatically.
+After reopening, call `AB.Journal.reconcile(journal, checker, timeout_ms)`
+before starting other work for the run. The checker inspects external state
+for one intent and returns `:succeeded`, `:failed` or `:unknown`. Pass `nil`
+to place all unresolved intents on hold. A successful call syncs the outcomes
+and returns the covered sequence. Held effects have their own paged listing.
+Never replay an unresolved or held effect automatically.
+
+## Disk backend
+
+Open with `AB.Journal.open(AB.Journal.Disk, [root: directory], run, timeout_ms)`.
+Use a trusted local directory with one BEAM node managing it. Each run has
+one OTP internal halt log named `<run-id>.log`. A supervised writer verifies
+and folds the log into private ETS indexes on each open. A complete invalid
+frame, envelope, checksum or sequence returns `{:error, :corrupt}`. For a
+torn tail, OTP repairs a staging copy before the journal publishes it.
+Recovery does not execute effects.
+
+Writers admit one operation at a time. Concurrent operations can return
+`{:error, :overloaded}`. Up to 64 runs may be open, each with up to 50,000
+records and 32 MiB of encoded record bodies. The writer reserves space for
+outcomes of unresolved intents. An uncertain disk write or sync
+retires the writer. Reopen and inspect the log before retrying. A timed-out
+operation already in progress may finish after the caller receives its error.
+
+To enable age-based retention, pass `retention_ms: minimum_age` as part of
+the Disk configuration. Once a run has finished, supply its finish timestamp
+to `AB.Journal.Disk.close_and_prune(journal, finished_at_ms, timeout_ms)`.
+One call checks and removes one run. A recent run, unresolved intent or hold
+prevents removal. Retention is disabled by default.
 
 `AB.Journal.Memory` and `AB.Journal.StoreCase` are compiled in the test
 environment. The memory backend caps each writer at 1,024 records and loses
 its records when that writer stops. Use the shared case with an empty journal
 per test to check another adapter.
 
-## Not yet implemented
-
-- Durable `:disk_log` writer, sync, boot repair and corruption recovery.
-- ETS projections, durable indexes and last-applied sequence tracking.
-- Boot reconciliation orchestration, checker execution and operator resolution.
-- Retention, pruning and crash and power-loss fault injection.
+Durable CubDB indexes, last-applied sequence checkpoints and operator
+resolution are deferred.
