@@ -12,6 +12,14 @@ defmodule AB.Process.Transport do
 
   def id, do: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
+  def lease_path(session_dir, id) when is_binary(session_dir) and is_binary(id) do
+    if byte_size(id) >= 2 and Regex.match?(~r/\A[0-9a-f]{2}/, id) do
+      Path.join([session_dir, binary_part(id, 0, 2), "r-" <> id])
+    else
+      Path.join(session_dir, "r-" <> id)
+    end
+  end
+
   def encode(%Launch{executable: executable, args: args, env: env, stdin: input}, stdin_limit)
       when length(args) <= 4096 and length(env) <= 4096 and is_binary(input) and
              byte_size(input) <= stdin_limit do
@@ -195,7 +203,8 @@ defmodule AB.Process.Transport do
 
   defp abandon_registration(path) do
     # No launch frame was sent, so there is no external effect to reconcile.
-    remove(path)
+    _ = remove(path)
+    prune_shard_dir(path)
     {:error, :registration_failed}
   end
 
@@ -203,10 +212,18 @@ defmodule AB.Process.Transport do
     :telemetry.execute([:ab, :process, :register], %{count: 1}, %{job_id: id, worker: owner})
   end
 
-  defp publish_intent(path, identity) do
-    case Files.write_new(path, identity) do
-      {:ok, _path} -> :ok
-      {:error, reason} -> {:error, {:state_file, reason}}
+  defp publish_intent(path, identity, attempts \\ 3) do
+    parent = Path.dirname(path)
+
+    with :ok <- File.mkdir_p(parent),
+         {:ok, _path} <- Files.write_new(path, identity) do
+      :ok
+    else
+      {:error, :enoent} when attempts > 1 ->
+        publish_intent(path, identity, attempts - 1)
+
+      {:error, reason} ->
+        {:error, {:state_file, reason}}
     end
   end
 
@@ -286,7 +303,38 @@ defmodule AB.Process.Transport do
   end
 
   defp remove_receipt(path) do
-    with :ok <- remove(path), do: remove(path <> ".done")
+    id = String.trim_leading(Path.basename(path), "r-")
+    child_stage = Path.join(Path.dirname(path), ".ab-write-" <> id <> ".child")
+
+    with :ok <- remove(child_stage),
+         :ok <- remove(path <> ".child"),
+         :ok <- remove(path),
+         :ok <- remove(path <> ".done") do
+      prune_shard_dir(path)
+    end
+  end
+
+  defp prune_shard_dir(path) do
+    parent = Path.dirname(path)
+    leaf = Path.basename(parent)
+
+    if Regex.match?(~r/\A[0-9a-f]{2}\z/, leaf) do
+      rmdir = fn ->
+        case File.rmdir(parent) do
+          :ok -> :ok
+          {:error, reason} when reason in [:enoent, :eexist, :enotempty] -> :ok
+          {:error, reason} -> {:error, reason}
+        end
+      end
+
+      if AB.Platform.os_family() == :windows do
+        _ = Retry.run(rmdir, [:eacces, :ebusy], 4, 10, &:timer.sleep/1, fn _, _, _ -> :ok end)
+      else
+        _ = rmdir.()
+      end
+    end
+
+    :ok
   end
 
   defp remove(path) do

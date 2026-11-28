@@ -20,7 +20,7 @@ defmodule AB.Process do
   """
 
   alias AB.Platform.Executable.Launch
-  alias AB.Process.{Guardian, Transport, Worker}
+  alias AB.Process.{Admissions, Guardian, Transport}
 
   @opaque job :: pid()
   @type format :: :lines | :json_lines | :bytes
@@ -42,10 +42,12 @@ defmodule AB.Process do
     stdin: :close
   ]
   @stdin_limit 1024 * 1024
+  @admission_timeout 5_000
 
   @doc """
   Starts a job asynchronously. Read the stream for launch failures and the
-  exit status. Returns `{:error, :overloaded}` when all child slots are in use.
+  exit status. Returns `{:error, :overloaded}` when all child slots are in use,
+  or `{:error, :admission_timeout}` if child admission exceeds its deadline.
 
   The default deadline is 30 seconds. Output is capped at 8 MiB and each
   line at 256 KiB by default. Override those bounds up to one hour, 64 MiB
@@ -57,18 +59,106 @@ defmodule AB.Process do
     with {:ok, options} <- options(opts),
          {:ok, spec} <- Transport.encode(launch, @stdin_limit),
          {:ok, session} <- Guardian.session() do
-      case DynamicSupervisor.start_child(
-             AB.Process.Children,
-             {Worker, {self(), session, spec, options}}
-           ) do
-        {:error, :max_children} -> {:error, :overloaded}
-        {:error, :guardian_unavailable} -> {:error, :guardian_unavailable}
-        {:error, _reason} -> {:error, :unavailable}
-        result -> result
-      end
+      admit(self(), session, spec, options)
     end
   catch
     :exit, _reason -> {:error, :unavailable}
+  end
+
+  defp admit(caller, session, spec, options) do
+    admission_timeout = min(options.timeout, @admission_timeout)
+    deadline = System.monotonic_time(:millisecond) + admission_timeout
+    token = make_ref()
+
+    case Admissions.start_admission(caller, token, session, deadline, admission_timeout) do
+      {:ok, pid} ->
+        starter_ref = Process.monitor(pid)
+        await_admission(pid, starter_ref, token, spec, options, deadline)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp await_admission(pid, starter_ref, token, spec, options, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^token, result} ->
+        Process.demonitor(starter_ref, [:flush])
+        complete_admission(result, token, spec, options, deadline)
+
+      {:DOWN, ^starter_ref, :process, ^pid, _reason} ->
+        receive do
+          {^token, result} ->
+            complete_admission(result, token, spec, options, deadline)
+        after
+          0 ->
+            if System.monotonic_time(:millisecond) >= deadline or Admissions.cancelled?(token) do
+              {:error, :admission_timeout}
+            else
+              {:error, :unavailable}
+            end
+        end
+    after
+      remaining ->
+        Process.demonitor(starter_ref, [:flush])
+        Admissions.cancel(token)
+
+        receive do
+          {^token, {:ok, job}} ->
+            send(job, {:abort_admission, token})
+            {:error, :admission_timeout}
+
+          {^token, _other} ->
+            {:error, :admission_timeout}
+        after
+          0 -> {:error, :admission_timeout}
+        end
+    end
+  end
+
+  defp complete_admission({:ok, job}, token, spec, options, deadline) do
+    now = System.monotonic_time(:millisecond)
+
+    if now > deadline do
+      Admissions.cancel(token)
+      send(job, {:abort_admission, token})
+      {:error, :admission_timeout}
+    else
+      handshake(job, token, spec, options, deadline, max(deadline - now, 0))
+    end
+  end
+
+  defp complete_admission({:error, :max_children}, _token, _spec, _options, _deadline),
+    do: {:error, :overloaded}
+
+  defp complete_admission({:error, :guardian_unavailable}, _token, _spec, _options, _deadline),
+    do: {:error, :guardian_unavailable}
+
+  defp complete_admission({:error, _reason}, _token, _spec, _options, _deadline),
+    do: {:error, :unavailable}
+
+  defp complete_admission(:ignore, _token, _spec, _options, _deadline),
+    do: {:error, :unavailable}
+
+  defp handshake(job, token, spec, options, deadline, remaining) do
+    case :gen_statem.call(job, {:ack_admission, token, spec, options}, remaining + 500) do
+      :ok -> {:ok, job}
+      {:error, reason} -> {:error, reason}
+    end
+  catch
+    :exit, {:timeout, _} ->
+      Admissions.cancel(token)
+      send(job, {:abort_admission, token})
+      {:error, :admission_timeout}
+
+    :exit, _reason ->
+      if System.monotonic_time(:millisecond) >= deadline do
+        {:error, :admission_timeout}
+      else
+        {:error, :unavailable}
+      end
   end
 
   @doc """

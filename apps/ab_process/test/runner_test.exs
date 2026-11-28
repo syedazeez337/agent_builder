@@ -97,6 +97,25 @@ defmodule AB.Process.RunnerTest do
     assert Runner.next(job) == {:ok, {:exit, 0}}
   end
 
+  test "write returns :ok when a target exits immediately after reading the bytes" do
+    for _ <- 1..5 do
+      job =
+        start(
+          """
+          :ok = :io.setopts(:standard_io, encoding: :latin1)
+          IO.puts("ready")
+          "quit" = IO.binread(:stdio, 4)
+          System.halt(0)
+          """,
+          stdin: :open
+        )
+
+      assert Runner.next(job, 12_000) == {:ok, {:line, "ready"}}
+      assert Runner.write(job, "quit") == :ok
+      assert Runner.next(job, 12_000) == {:ok, {:exit, 0}}
+    end
+  end
+
   test "malformed JSON is a tagged failure and never returned as an event" do
     job = start(~S|IO.puts(~s({"value":null})); IO.puts("nope")|, format: :json_lines)
     assert Runner.next(job) == {:ok, {:json, %{"value" => nil}}}
@@ -220,15 +239,78 @@ defmodule AB.Process.RunnerTest do
       {:ok, executable} = Executable.resolve(exe)
       {:ok, launch} = Executable.prepare(executable, flags, "")
       port = TestFixture.port(launch, [:stderr_to_stdout])
-      assert_receive {^port, {:exit_status, 0}}, 8_000
+      assert_receive {^port, {:exit_status, 0}}, 45_000
     end
   else
+    @tag :tmp_dir
+    test "Unix helper locking, lease cursors, controller cleanup and minimal env overrides", %{
+      tmp_dir: root
+    } do
+      {:ok, bash} = TestFixture.unix_helper_shell()
+      script = Path.join(__DIR__, "support/unix_helper_checks.sh")
+      helper = :ab_process |> :code.priv_dir() |> List.to_string() |> Path.join("process.sh")
+      flags = ["--noprofile", "--norc", script, helper, root]
+      {:ok, launch} = Executable.prepare(bash, flags, "")
+      port = TestFixture.port(launch, [:stderr_to_stdout])
+      assert_receive {^port, {:exit_status, 0}}, 45_000
+    end
+
     test "a Unix child can reopen stdin by path" do
       {:ok, executable} = Executable.resolve("cat")
       {:ok, launch} = Executable.prepare(executable, ["/dev/stdin"], "from stdin\n")
       assert {:ok, job} = Runner.start(launch)
       assert Runner.next(job) == {:ok, {:line, "from stdin"}}
       assert Runner.next(job) == {:ok, {:exit, 0}}
+    end
+
+    test "Unix targets inherit default SIGPIPE so pipelines like yes | head -n 1 exit 0" do
+      {:ok, bash} = Executable.resolve("bash")
+
+      cases = [
+        {"yes | head -n 1", "y"},
+        {"while true; do printf 'line\\n'; done | head -n 1", "line"},
+        {"trap -p PIPE; printf 'ok\\n'", "ok"}
+      ]
+
+      for {script, expected} <- cases do
+        {:ok, launch} = Executable.prepare(bash, ["--noprofile", "--norc", "-c", script], "")
+        assert {:ok, job} = Runner.start(launch, max_output_bytes: 4096, timeout: 8_000)
+        assert Runner.next(job, 8_000) == {:ok, {:line, expected}}
+        assert Runner.next(job, 8_000) == {:ok, {:exit, 0}}
+      end
+    end
+
+    @tag :tmp_dir
+    test "Unix launch env overrides like PERL5OPT and UID work with and without '=' paths", %{
+      tmp_dir: root
+    } do
+      {:ok, printenv} = Executable.resolve("printenv")
+      {:ok, base} = Executable.prepare(printenv, ["PERL5OPT", "UID"], "")
+      env = [{"PERL5OPT", "-MNoSuchModule"}, {"UID", "fixture"}]
+      launch = %{base | env: env}
+      assert {:ok, job} = Runner.start(launch, timeout: 8_000)
+      assert Runner.next(job, 8_000) == {:ok, {:line, "-MNoSuchModule"}}
+      assert Runner.next(job, 8_000) == {:ok, {:line, "fixture"}}
+      assert Runner.next(job, 8_000) == {:ok, {:exit, 0}}
+
+      # An executable path containing '=' bypasses direct env argv[0] parsing,
+      # exercising env+nice on Linux and the Perl wrapper on macOS.
+      script = Path.join(root, "perl=fallback.sh")
+
+      File.write!(script, """
+      #!/usr/bin/env bash
+      printf '%s\\n' "$PERL5OPT"
+      printenv UID
+      """)
+
+      File.chmod!(script, 0o700)
+      {:ok, fallback_exec} = Executable.resolve(script)
+      {:ok, fallback_base} = Executable.prepare(fallback_exec, [], "")
+      fallback_launch = %{fallback_base | env: env}
+      assert {:ok, job} = Runner.start(fallback_launch, timeout: 8_000)
+      assert Runner.next(job, 8_000) == {:ok, {:line, "-MNoSuchModule"}}
+      assert Runner.next(job, 8_000) == {:ok, {:line, "fixture"}}
+      assert Runner.next(job, 8_000) == {:ok, {:exit, 0}}
     end
   end
 

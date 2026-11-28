@@ -69,7 +69,8 @@ function Get-ProcessState([int]$processId, [string]$started) {
     }
 }
 
-function Stop-Tree([int]$ProcessId) {
+function Stop-Tree([int]$ProcessId, [int]$timeoutMs = 3000) {
+    if ($timeoutMs -le 0) { return $false }
     $killer = [Diagnostics.ProcessStartInfo]::new($taskkill, "/T /F /PID $ProcessId")
     $killer.UseShellExecute = $false
     $killer.CreateNoWindow = $true
@@ -79,7 +80,7 @@ function Stop-Tree([int]$ProcessId) {
     try {
         [void]$proc.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
         [void]$proc.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-        if (!$proc.WaitForExit(3000)) {
+        if (!$proc.WaitForExit($timeoutMs)) {
             $proc.Kill()
             return $false
         }
@@ -89,11 +90,288 @@ function Stop-Tree([int]$ProcessId) {
     }
 }
 
+function Stop-VerifiedLease($record, [int]$timeoutMs = 3000) {
+    $processId = 0
+    if ($timeoutMs -le 0 -or $record.Count -ne 3 -or $record[0] -notmatch '^[1-9][0-9]{0,9}$' -or
+        ![int]::TryParse($record[0], [ref]$processId) -or $processId -le 1) { return $false }
+    $witness = $null
+    $proc = $null
+    try {
+        $witness = [Threading.EventWaitHandle]::OpenExisting((Get-WitnessName $record))
+        $proc = Get-Process -Id $processId -ErrorAction Stop
+        # Accessing .Handle opens and caches a native OS process handle until
+        # $proc.Dispose(), pinning $processId in the kernel against PID reuse.
+        $null = $proc.Handle
+        if ($proc.HasExited) { return $false }
+        if ($proc.StartTime.ToUniversalTime().Ticks.ToString() -cne $record[1]) { return $false }
+        if (!(Stop-Tree $processId ([Math]::Min(3000, $timeoutMs)))) { return $false }
+        return $proc.WaitForExit([Math]::Min(1000, [Math]::Max(1, $timeoutMs)))
+    } catch {
+        return $false
+    } finally {
+        if ($proc) { $proc.Dispose() }
+        if ($witness) { $witness.Dispose() }
+    }
+}
+
+if (-not (Get-Variable -Name jobApi -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:jobApi = $null
+}
+if (-not (Get-Variable -Name activeLaunchJob -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:activeLaunchJob = [IntPtr]::Zero
+}
+
+function Get-Sha256Hex([string]$value) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $hash.ComputeHash($utf8.GetBytes($value))
+        return [BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $hash.Dispose()
+    }
+}
+
+function Get-ExpectedCommandLine([string]$fileName, [AllowEmptyString()][string]$arguments = '') {
+    # Matches .NET Framework Process.BuildCommandLine so Win32_Process.CommandLine verifies verbatim.
+    $trimmed = $fileName.Trim()
+    $quoted = if ($trimmed.Length -ge 2 -and $trimmed.StartsWith('"') -and $trimmed.EndsWith('"')) {
+        $trimmed
+    } else {
+        '"' + $trimmed + '"'
+    }
+    if ([string]::IsNullOrEmpty($arguments)) { return $quoted }
+    return $quoted + ' ' + $arguments
+}
+
+function Get-JobApi {
+    if ($script:jobApi) { return $script:jobApi }
+    $asmName = [Reflection.AssemblyName]::new('ABProcessJobApi')
+    $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
+        $asmName, [Reflection.Emit.AssemblyBuilderAccess]::Run
+    )
+    $mod = $asm.DefineDynamicModule('ABProcessJobApi')
+    $tb = $mod.DefineType(
+        'ABProcessNativeJob', [Reflection.TypeAttributes]'Public, Abstract, Sealed'
+    )
+    $attrs = [Reflection.MethodAttributes]'Public, Static, PinvokeImpl'
+    $call = [Runtime.InteropServices.CallingConvention]::Winapi
+    $charset = [Runtime.InteropServices.CharSet]::Unicode
+
+    $defs = @(
+        @('CreateJobObjectW', [IntPtr], [Type[]]@([IntPtr], [IntPtr])),
+        @('SetInformationJobObject', [bool], [Type[]]@([IntPtr], [int], [IntPtr], [uint32])),
+        @('AssignProcessToJobObject', [bool], [Type[]]@([IntPtr], [IntPtr])),
+        @('CloseHandle', [bool], [Type[]]@([IntPtr]))
+    )
+    foreach ($def in $defs) {
+        $mb = $tb.DefinePInvokeMethod(
+            $def[0], 'kernel32.dll', $attrs,
+            [Reflection.CallingConventions]::Standard, $def[1], [Type[]]$def[2], $call, $charset
+        )
+        $mb.SetImplementationFlags(
+            $mb.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig
+        )
+    }
+    $script:jobApi = $tb.CreateType()
+    return $script:jobApi
+}
+
+function Set-JobLimits([IntPtr]$jobHandle, [int]$limitFlags) {
+    $api = Get-JobApi
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes on x64 and 112 bytes on x86;
+    # BasicLimitInformation.LimitFlags sits at offset 16 on both architectures.
+    $size = if ([IntPtr]::Size -eq 8) { 144 } else { 112 }
+    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+    try {
+        $zeros = [byte[]]::new($size)
+        [Runtime.InteropServices.Marshal]::Copy($zeros, 0, $buf, $size)
+        [Runtime.InteropServices.Marshal]::WriteInt32($buf, 16, $limitFlags)
+        return $api::SetInformationJobObject($jobHandle, 9, $buf, [uint32]$size)
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+    }
+}
+
+function Test-JobObjectSupport {
+    $api = $null
+    $jobHandle = [IntPtr]::Zero
+    $cur = $null
+    try {
+        $api = Get-JobApi
+        $jobHandle = $api::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+        if ($jobHandle -eq [IntPtr]::Zero) { return $false }
+        if (!(Set-JobLimits $jobHandle 0x2000)) { return $false }
+        $cur = [Diagnostics.Process]::GetCurrentProcess()
+        if (!$api::AssignProcessToJobObject($jobHandle, $cur.Handle)) { return $false }
+        if (!(Set-JobLimits $jobHandle 0)) { return $false }
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($cur) { $cur.Dispose() }
+        if ($api -and $jobHandle -ne [IntPtr]::Zero) {
+            try { [void](Set-JobLimits $jobHandle 0) } catch {}
+            [void]$api::CloseHandle($jobHandle)
+        }
+    }
+}
+
+function Enter-LaunchJob {
+    $api = Get-JobApi
+    $jobHandle = $api::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+    if ($jobHandle -eq [IntPtr]::Zero) { throw 'CreateJobObjectW failed' }
+    $cur = [Diagnostics.Process]::GetCurrentProcess()
+    try {
+        # 0x2000 = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Keeping the helper in this job
+        # until cleanup writes .done ensures the kernel kills the target and all
+        # descendants if the helper dies during launch, execution, or cleanup.
+        if (!(Set-JobLimits $jobHandle 0x2000)) { throw 'SetInformationJobObject failed' }
+        if (!$api::AssignProcessToJobObject($jobHandle, $cur.Handle)) {
+            throw 'AssignProcessToJobObject failed'
+        }
+        return $jobHandle
+    } catch {
+        [void]$api::CloseHandle($jobHandle)
+        throw
+    } finally {
+        $cur.Dispose()
+    }
+}
+
+function Release-LaunchJob([IntPtr]$jobHandle) {
+    if ($jobHandle -eq [IntPtr]::Zero) { return }
+    $api = Get-JobApi
+    if (!(Set-JobLimits $jobHandle 0)) { throw 'SetInformationJobObject clear failed' }
+    [void]$api::CloseHandle($jobHandle)
+}
+
+function Test-HelperDead($record) {
+    $processId = 0
+    if ($record.Count -ne 3 -or $record[0] -notmatch '^[1-9][0-9]{0,9}$' -or
+        ![int]::TryParse($record[0], [ref]$processId) -or $processId -le 1) { return $false }
+    try {
+        $witness = [Threading.EventWaitHandle]::OpenExisting((Get-WitnessName $record))
+        $witness.Dispose()
+        return $false
+    } catch [Threading.WaitHandleCannotBeOpenedException] {
+        # Witness closed; verify the helper PID is no longer running with its recorded start time.
+    } catch {
+        return $false
+    }
+    $state = Get-ProcessState $processId $record[1]
+    return $state -in @('gone', 'reused')
+}
+
+function Stop-VerifiedChildRecord([string]$childPath, [int]$budgetMs = 4000, [bool]$allowJobGone = $false) {
+    if ($budgetMs -le 0) { return $false }
+    $budget = [Diagnostics.Stopwatch]::StartNew()
+    $proc = $null
+    $isJobBacked = $false
+    try {
+        $record = @(Read-Record $childPath)
+        $processId = 0
+        $isJobBacked = $record.Count -eq 4 -and $record[3] -ceq 'job'
+        if (($record.Count -ne 3 -and !$isJobBacked) -or
+            $record[0] -notmatch '^[1-9][0-9]{0,9}$' -or
+            ![int]::TryParse($record[0], [ref]$processId) -or $processId -le 1 -or
+            $record[1] -notmatch '^[0-9]{1,20}$' -or
+            $record[2] -cnotmatch '^sha256:[0-9a-f]{64}$') {
+            return $false
+        }
+        # Never sweep an already-gone, unpinned parent PID: Windows can reuse it for
+        # an unrelated process whose children would pass a creation-time check.
+        # When the helper died with KILL_ON_JOB_CLOSE still armed ($allowJobGone and
+        # $isJobBacked), the kernel already terminated every process in the job.
+        try {
+            $proc = Get-Process -Id $processId -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::ObjectNotFound) {
+                return ($allowJobGone -and $isJobBacked)
+            }
+            return $false
+        }
+        $null = $proc.Handle
+        if ($proc.StartTime.ToUniversalTime().Ticks.ToString() -cne $record[1]) {
+            return ($allowJobGone -and $isJobBacked)
+        }
+        if (!$proc.HasExited) {
+            $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+            if ($remMs -lt 1000) { return $false }
+            $opSec = [Math]::Min(3, [int][Math]::Floor($remMs / 1000.0))
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $processId" -OperationTimeoutSec $opSec -ErrorAction Stop
+            if (!$cim -or [string]::IsNullOrEmpty($cim.CommandLine)) {
+                if ($proc.HasExited -and $allowJobGone -and $isJobBacked) { return $true }
+                return $false
+            }
+            if (('sha256:' + (Get-Sha256Hex $cim.CommandLine)) -cne $record[2]) {
+                return $false
+            }
+            $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+            if ($remMs -le 0) { return $false }
+            [void](Stop-Tree $processId ([Math]::Min(3000, $remMs)))
+            $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+            if (!$proc.WaitForExit([Math]::Max(1, [Math]::Min(1000, $remMs)))) { return $false }
+        }
+        $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+        return Stop-RemainingChildren $proc $remMs
+    } catch {
+        if ($proc -and $allowJobGone -and $isJobBacked) {
+            try { if ($proc.HasExited) { return $true } } catch {}
+        }
+        return $false
+    } finally {
+        if ($proc) { $proc.Dispose() }
+    }
+}
+
+function Write-ChildRecord([string]$lease, $child, [string]$fileName, [AllowEmptyString()][string]$arguments = '') {
+    if (!$lease) { return }
+    $target = $lease + '.child'
+    $stage = Join-Path ([IO.Path]::GetDirectoryName($lease)) ('.ab-write-' + [Guid]::NewGuid().ToString('N'))
+    $cmdDigest = 'sha256:' + (Get-Sha256Hex (Get-ExpectedCommandLine $fileName $arguments))
+    $lines = @("$($child.Id)", $child.StartTime.ToUniversalTime().Ticks.ToString(), $cmdDigest, 'job')
+    $bytes = $utf8.GetBytes(($lines -join "`n") + "`n")
+    $delay = 10
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            $stream = [IO.FileStream]::new($stage, [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try {
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush($true)
+            } finally {
+                $stream.Dispose()
+            }
+            [IO.File]::Move($stage, $target)
+            return
+        } catch {
+            try { [IO.File]::Delete($stage) } catch {}
+            if ($attempt -eq 4) { throw }
+            Start-Sleep -Milliseconds $delay
+            $delay = [Math]::Min($delay * 2, 160)
+        }
+    }
+}
+
 function Read-Record([string]$path) {
-    $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
-    if ($file -and !$file.PSIsContainer -and $file.Length -le 24576 -and
-        !($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        return [IO.File]::ReadAllLines($path, $utf8)
+    $delay = 10
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
+        try {
+            $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if (!$file -or $file.PSIsContainer -or $file.Length -gt 24576 -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return $null
+            }
+            return [IO.File]::ReadAllLines($path, $utf8)
+        } catch [IO.FileNotFoundException] {
+            return $null
+        } catch [IO.DirectoryNotFoundException] {
+            return $null
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Milliseconds $delay
+            $delay = [Math]::Min($delay * 2, 80)
+        }
     }
 }
 
@@ -109,45 +387,223 @@ function Test-CleanupReceipt([string]$path) {
     }
 }
 
-function Reap-Session([string]$session) {
-    $pending = $false
-    foreach ($item in Get-ChildItem -LiteralPath $session -File -Filter 'r-*') {
-        if ($item.Name -notmatch '^r-[0-9a-f]{32}$') { continue }
+function Remove-FileWithRetry([string]$path) {
+    $delay = 10
+    for ($attempt = 0; $attempt -lt 4; $attempt++) {
         try {
-            $lease = @(Read-Record $item.FullName)
-            if (Test-CleanupReceipt ($item.FullName + '.done')) {
-                [IO.File]::Delete($item.FullName)
-                [IO.File]::Delete($item.FullName + '.done')
-            } else {
-                $verified = Test-Identity $lease
-                if ($verified -eq $true -and (Stop-Tree ([int]$lease[0]))) {
-                    [IO.File]::Delete($item.FullName)
-                    [IO.File]::Delete($item.FullName + '.done')
-                } elseif (Test-CleanupReceipt ($item.FullName + '.done')) {
-                    # The helper completed cleanup while taskkill was starting.
-                    [IO.File]::Delete($item.FullName)
-                    [IO.File]::Delete($item.FullName + '.done')
-                } else {
-                    # A vanished root alone cannot prove its descendants are gone.
-                    $pending = $true
+            [IO.File]::Delete($path)
+            return
+        } catch [IO.DirectoryNotFoundException] {
+            return
+        } catch {
+            if ($attempt -eq 3) { throw }
+            Start-Sleep -Milliseconds $delay
+            $delay = [Math]::Min($delay * 2, 80)
+        }
+    }
+}
+
+function Remove-LeaseFiles([string]$leasePath) {
+    Remove-FileWithRetry ($leasePath + '.child')
+    Remove-FileWithRetry $leasePath
+    Remove-FileWithRetry ($leasePath + '.done')
+    $parent = [IO.Path]::GetDirectoryName($leasePath)
+    if ($parent -and ([IO.Path]::GetFileName($parent) -cmatch '^[0-9a-f]{2}$')) {
+        try { [IO.Directory]::Delete($parent) } catch [IO.IOException] {} catch [UnauthorizedAccessException] {}
+    }
+}
+
+function Test-DeadPreChildLease($record, [string]$leasePath) {
+    if ($record.Count -ne 3 -or $record[1] -notmatch '^[0-9]{1,20}$') { return $false }
+    $leaf = [IO.Path]::GetFileName($leasePath)
+    if ($leaf -cnotmatch '^r-([0-9a-f]{32})$') { return $false }
+    $jobId = $Matches[1]
+    if ($record[2].IndexOf($jobId, [StringComparison]::Ordinal) -lt 0) { return $false }
+    return Test-HelperDead $record
+}
+
+function Reap-SingleLease([string]$leasePath, $budget, [int]$budgetMs) {
+    try {
+        $leaseExists = [IO.File]::Exists($leasePath)
+        $donePath = $leasePath + '.done'
+        $childPath = $leasePath + '.child'
+        $doneExists = [IO.File]::Exists($donePath)
+        $childExists = [IO.File]::Exists($childPath)
+        if (!$leaseExists -and !$doneExists -and !$childExists) { return $true }
+        if (Test-CleanupReceipt $donePath) {
+            Remove-LeaseFiles $leasePath
+            return $true
+        }
+        if (!$leaseExists) {
+            if ($childExists) {
+                $remMs = if ($budget) { [int]($budgetMs - $budget.ElapsedMilliseconds) } else { 4000 }
+                if ($remMs -gt 0 -and (Stop-VerifiedChildRecord $childPath ([Math]::Min(4000, $remMs)) $false)) {
+                    Remove-LeaseFiles $leasePath
+                    return $true
+                }
+                return $false
+            }
+            Remove-FileWithRetry $donePath
+            return $true
+        }
+        $lease = @(Read-Record $leasePath)
+        $remMs = if ($budget) { [int]($budgetMs - $budget.ElapsedMilliseconds) } else { 3000 }
+        if ($remMs -le 0) { return $false }
+        if (Stop-VerifiedLease $lease ([Math]::Min(3000, $remMs))) {
+            Remove-LeaseFiles $leasePath
+            return $true
+        }
+        if (Test-CleanupReceipt $donePath) {
+            Remove-LeaseFiles $leasePath
+            return $true
+        }
+        if ($childExists) {
+            $helperDead = Test-HelperDead $lease
+            $remMs = if ($budget) { [int]($budgetMs - $budget.ElapsedMilliseconds) } else { 4000 }
+            if ($remMs -gt 0 -and (Stop-VerifiedChildRecord $childPath ([Math]::Min(4000, $remMs)) $helperDead)) {
+                Remove-LeaseFiles $leasePath
+                return $true
+            }
+        } elseif (![IO.File]::Exists($donePath) -and ![IO.File]::Exists($childPath)) {
+            # Start-Worker enters KILL_ON_JOB_CLOSE before spawning the target and
+            # releases it only after writing .done. A lease with neither .child nor
+            # .done whose helper is verified gone has no surviving job processes.
+            $remMs = if ($budget) { [int]($budgetMs - $budget.ElapsedMilliseconds) } else { 1000 }
+            if ($remMs -gt 0 -and (Test-DeadPreChildLease $lease $leasePath)) {
+                Remove-LeaseFiles $leasePath
+                return $true
+            }
+        }
+        return $false
+    } catch {
+        return $false
+    }
+}
+
+$script:sweepCursor = $null
+$script:leaseCursors = @{}
+
+function Reap-Session([string]$session, $budget = $null, [int]$budgetMs = 0) {
+    $pending = $false
+    $shardDirs = @(Get-ChildItem -LiteralPath $session -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -cmatch '^[0-9a-f]{2}$' -and
+        !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } | Sort-Object Name)
+    $items = @()
+    $items += @(Get-ChildItem -LiteralPath $session -File -Filter 'r-*' -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -cmatch '^r-[0-9a-f]{32}$' -and
+        !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    })
+    foreach ($shard in $shardDirs) {
+        $items += @(Get-ChildItem -LiteralPath $shard.FullName -File -Filter 'r-*' -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -cmatch '^r-[0-9a-f]{32}$' -and
+            !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        })
+    }
+    $items = @($items | Sort-Object Name)
+    if ($items.Count -gt 0) {
+        $startIdx = 0
+        $cursor = $script:leaseCursors[$session]
+        if ($cursor) {
+            for ($i = 0; $i -lt $items.Count; $i++) {
+                if ($items[$i].Name -cgt $cursor) {
+                    $startIdx = $i
+                    break
                 }
             }
-        } catch {
-            $pending = $true
+        }
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            if ($budget -and ($budgetMs - $budget.ElapsedMilliseconds) -le 0) {
+                $pending = $true
+                break
+            }
+            $item = $items[($startIdx + $i) % $items.Count]
+            $script:leaseCursors[$session] = $item.Name
+            try {
+                if (!(Reap-SingleLease $item.FullName $budget $budgetMs)) {
+                    $pending = $true
+                }
+            } catch {
+                $pending = $true
+            }
         }
     }
     if ($pending) {
         [Console]::Write("PENDING`n")
+        return $false
     } else {
-        foreach ($item in Get-ChildItem -LiteralPath $session -File -Force) {
-            if ($item.Name -match '^r-[0-9a-f]{32}\.done$|^\.ab-write-' -and
+        $script:leaseCursors.Remove($session)
+        foreach ($shard in $shardDirs) {
+            foreach ($item in Get-ChildItem -LiteralPath $shard.FullName -File -Force -ErrorAction SilentlyContinue) {
+                if ($item.Name -cmatch '^r-[0-9a-f]{32}\.(?:done|child)$|^\.ab-write-' -and
+                    !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    Remove-FileWithRetry $item.FullName
+                }
+            }
+            try { [IO.Directory]::Delete($shard.FullName) } catch [IO.IOException] {}
+        }
+        foreach ($item in Get-ChildItem -LiteralPath $session -File -Force -ErrorAction SilentlyContinue) {
+            if ($item.Name -cmatch '^r-[0-9a-f]{32}\.(?:done|child)$|^\.ab-write-' -and
                 !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                [IO.File]::Delete($item.FullName)
+                Remove-FileWithRetry $item.FullName
             }
         }
-        [IO.File]::Delete((Join-Path $session 'owner'))
+        Remove-FileWithRetry (Join-Path $session 'owner')
         try { [IO.Directory]::Delete($session) } catch [IO.IOException] {}
+        return $true
     }
+}
+
+function Sweep-DeadSessions([string]$root, [string]$session, [int]$budgetMs = 8000) {
+    $budget = [Diagnostics.Stopwatch]::StartNew()
+    $allClean = $true
+    foreach ($tracked in @($script:leaseCursors.Keys)) {
+        if (![IO.Directory]::Exists($tracked)) {
+            $script:leaseCursors.Remove($tracked)
+        }
+    }
+    $dirs = @(Get-ChildItem -LiteralPath $root -Directory -Filter 's-*' | Where-Object {
+        $_.Name -match '^s-[0-9a-f]{32}$' -and $_.FullName -ne $session -and
+        !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } | Sort-Object Name)
+    if ($dirs.Count -eq 0) {
+        $script:sweepCursor = $null
+        return $true
+    }
+    $startIdx = 0
+    if ($script:sweepCursor) {
+        for ($i = 0; $i -lt $dirs.Count; $i++) {
+            if ($dirs[$i].Name -cgt $script:sweepCursor) {
+                $startIdx = $i
+                break
+            }
+        }
+    }
+    for ($i = 0; $i -lt $dirs.Count; $i++) {
+        if (($budgetMs - $budget.ElapsedMilliseconds) -le 0) {
+            $allClean = $false
+            [Console]::Write("PENDING`n")
+            break
+        }
+        $dir = $dirs[($startIdx + $i) % $dirs.Count]
+        $script:sweepCursor = $dir.Name
+        try {
+            $old = @(Read-Record (Join-Path $dir.FullName 'owner'))
+            if ($old.Count -eq 3) {
+                $verified = Test-Identity $old
+                if ($verified -eq $false) {
+                    if (!(Reap-Session $dir.FullName $budget $budgetMs)) { $allClean = $false }
+                } elseif ($null -eq $verified) {
+                    $allClean = $false
+                    [Console]::Write("PENDING`n")
+                }
+            }
+        } catch {
+            $allClean = $false
+            [Console]::Write("PENDING`n")
+        }
+    }
+    return $allClean
 }
 
 function Start-Guardian {
@@ -160,25 +616,45 @@ function Start-Guardian {
     [IO.File]::WriteAllLines($stage, $identity, $utf8)
     [IO.File]::Move($stage, (Join-Path $session 'owner'))
 
-    foreach ($dir in Get-ChildItem -LiteralPath $root -Directory -Filter 's-*') {
-        if ($dir.Name -notmatch '^s-[0-9a-f]{32}$' -or $dir.FullName -eq $session -or
-            ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-        try {
-            $old = @(Read-Record (Join-Path $dir.FullName 'owner'))
-            if ($old.Count -eq 3) {
-                $verified = Test-Identity $old
-                if ($verified -eq $false) { Reap-Session $dir.FullName }
-                elseif ($null -eq $verified) { [Console]::Write("PENDING`n") }
-            }
-        } catch {
-            [Console]::Write("PENDING`n")
-        }
-    }
+    [void](Sweep-DeadSessions $root $session 8000)
     try {
+        if (!(Test-JobObjectSupport)) {
+            [Console]::Write("UNAVAILABLE job_object`n")
+            return
+        }
         [Console]::Write("READY`n")
-        [void][Console]::OpenStandardInput().ReadByte()
+        while ($null -ne ($cmd = [Console]::In.ReadLine())) {
+            if ($cmd -eq 'SWEEP') {
+                try {
+                    if (Sweep-DeadSessions $root $session 5000) {
+                        [Console]::Write("SWEPT`n")
+                    }
+                } catch {
+                    [Console]::Write("PENDING`n")
+                }
+            } elseif ($cmd -cmatch '^REAP ([0-9a-f]{32})$') {
+                $reapId = $Matches[1]
+                $shardedLease = Join-Path (Join-Path $session $reapId.Substring(0, 2)) "r-$reapId"
+                $flatLease = Join-Path $session "r-$reapId"
+                $reapBudget = [Diagnostics.Stopwatch]::StartNew()
+                $reaped = $false
+                try {
+                    $reaped = (Reap-SingleLease $shardedLease $reapBudget 4000) -and
+                        (Reap-SingleLease $flatLease $reapBudget 4000)
+                } catch {
+                    $reaped = $false
+                }
+                if ($reaped) {
+                    [Console]::Write("REAPED $reapId ok`n")
+                } else {
+                    [Console]::Write("REAPED $reapId pending`n")
+                }
+            } else {
+                break
+            }
+        }
     } finally {
-        Reap-Session $session
+        [void](Reap-Session $session)
     }
 }
 
@@ -217,40 +693,146 @@ function Format-Argument([AllowEmptyString()][string]$value) {
     return '"' + $value + '"'
 }
 
-function Stop-RemainingChildren($parent) {
-    # CIM retains the creating PID when the process has already exited.
-    # Refuse the sweep if that PID now belongs to a different process.
+function Test-CimRestricted($errorRecord) {
+    $cat = $errorRecord.CategoryInfo.Category
+    if ($cat -in @(
+        [Management.Automation.ErrorCategory]::PermissionDenied,
+        [Management.Automation.ErrorCategory]::NotImplemented,
+        [Management.Automation.ErrorCategory]::NotInstalled
+    )) { return $true }
+    $ex = $errorRecord.Exception
+    if ($ex -is [Management.Automation.CommandNotFoundException]) { return $true }
+    if ($ex -and $ex.PSObject.Properties['NativeErrorCode']) {
+        $code = $ex.NativeErrorCode.ToString()
+        if ($code -in @('AccessDenied', 'InvalidNamespace', 'InvalidClass', 'NotSupported')) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Stop-RemainingChildren($parent, [int]$budgetMs = 4000, [int]$depth = 0) {
+    # Require an open native process handle on $parent so the kernel pins
+    # $parent.Id against PID reuse across the CIM query and child kills.
+    if ($budgetMs -lt 1000 -or $null -eq $parent -or $depth -ge 8) { return $false }
+    try {
+        $handle = $parent.Handle
+        if ($null -eq $handle -or $handle -eq [IntPtr]::Zero) { return $false }
+    } catch {
+        return $false
+    }
+    $budget = [Diagnostics.Stopwatch]::StartNew()
     $creation = $parent.StartTime.ToUniversalTime()
-    $parentId = $parent.Id
+    $parentId = [int]$parent.Id
     $parentState = Get-ProcessState $parentId $creation.Ticks.ToString()
     if ($parentState -notin @('gone', 'same')) { return $false }
-    try {
-        $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parentId" -OperationTimeoutSec 3)
-    } catch {
-        # Some Windows environments restrict CIM. Live tree cancellation
-        # still uses taskkill, and the late descendant sweep is unavailable.
-        return $true
+    $children = $null
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+        if ($remMs -lt 1000) { return $false }
+        $opSec = [Math]::Min(3, [int][Math]::Floor($remMs / 1000.0))
+        try {
+            $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parentId" -OperationTimeoutSec $opSec -ErrorAction Stop)
+            break
+        } catch {
+            if (Test-CimRestricted $_) {
+                # Some Windows environments restrict CIM. Live tree cancellation
+                # still uses taskkill, and the late descendant sweep is unavailable.
+                return $true
+            }
+            if ($attempt -eq 1) { return $false }
+            Start-Sleep -Milliseconds 50
+        }
     }
     if ($children.Count -gt 256) { return $false }
     $clean = $true
-    foreach ($child in $children) {
-        if (!$child.CreationDate -or !$child.CommandLine -or
-            $child.CreationDate.ToUniversalTime() -lt $creation) { continue }
-        $childId = [int]$child.ProcessId
-        try {
-            if ((Test-CimIdentity $child) -and !(Stop-Tree $childId) -and
-                (Test-CimIdentity $child)) { $clean = $false }
-        } catch {
-            $clean = $false
+    $pinned = @()
+    try {
+        # Pin every candidate child handle immediately alongside the ParentProcessId
+        # query so an earlier sibling's kill cannot open a PID-reuse window on later ones.
+        foreach ($child in $children) {
+            if (!$child -or !$child.CreationDate -or !$child.CommandLine -or
+                $child.CreationDate.ToUniversalTime() -lt $creation) { continue }
+            $childId = [int]$child.ProcessId
+            $childProc = $null
+            try {
+                $childProc = Get-Process -Id $childId -ErrorAction Stop
+                $null = $childProc.Handle
+                if ($childProc.HasExited) {
+                    $childProc.Dispose()
+                    continue
+                }
+                try { $null = $childProc.StartTime } catch {}
+                $pinned += @{ Row = $child; Proc = $childProc; Id = $childId }
+            } catch {
+                if ($childProc) { $childProc.Dispose() }
+                if ($_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::ObjectNotFound) {
+                    continue
+                }
+                $clean = $false
+            }
+        }
+
+        foreach ($entry in $pinned) {
+            $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+            if ($remMs -lt 1000) { return $false }
+            $child = $entry.Row
+            $childProc = $entry.Proc
+            $childId = $entry.Id
+            try {
+                if ($childProc.HasExited) { continue }
+                $opSec = [Math]::Min(3, [int][Math]::Floor($remMs / 1000.0))
+                $idState = Get-CimIdentityState $child $parentId $opSec
+                if ($idState -eq 'match') {
+                    $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+                    if ($remMs -le 0) { return $false }
+                    $killMs = [Math]::Min(3000, $remMs)
+                    $killed = Stop-Tree $childId $killMs
+                    $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+                    $waitMs = [Math]::Max(0, [Math]::Min(500, $remMs))
+                    if (!$killed -and !($childProc.WaitForExit($waitMs))) {
+                        $clean = $false
+                        continue
+                    }
+                    if (!$childProc.HasExited -and !($childProc.WaitForExit($waitMs))) {
+                        $clean = $false
+                        continue
+                    }
+                    # Walk the verified, still-pinned child's own descendants before
+                    # certifying clean so deeper subprocesses cannot survive.
+                    $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+                    if (!(Stop-RemainingChildren $childProc $remMs ($depth + 1))) {
+                        $clean = $false
+                    }
+                } elseif ($idState -eq 'missing') {
+                    # Never fall back to a weaker tolerance check or kill an unverified
+                    # candidate, and never certify clean while it stays alive. Keep the
+                    # lease for retry and leave KILL_ON_JOB_CLOSE armed.
+                    if (!$childProc.HasExited) {
+                        $clean = $false
+                    }
+                }
+            } catch {
+                $clean = $false
+            }
+        }
+    } finally {
+        foreach ($entry in $pinned) {
+            if ($entry.Proc) { $entry.Proc.Dispose() }
         }
     }
     return $clean
 }
 
-function Test-CimIdentity($child) {
-    $current = Get-CimInstance Win32_Process -Filter "ProcessId = $($child.ProcessId)" -OperationTimeoutSec 3
-    return $current -and $current.CreationDate -eq $child.CreationDate -and
-        $current.CommandLine -ceq $child.CommandLine
+function Get-CimIdentityState($child, [int]$parentId, [int]$opSec = 3) {
+    $current = Get-CimInstance Win32_Process -Filter "ProcessId = $($child.ProcessId)" -OperationTimeoutSec $opSec -ErrorAction Stop
+    if (!$current) { return 'missing' }
+    if ([int]$current.ParentProcessId -eq $parentId -and
+        $current.CreationDate -eq $child.CreationDate -and
+        $current.CommandLine -ceq $child.CommandLine) {
+        return 'match'
+    }
+    return 'mismatch'
 }
 
 function Record-Cleanup([string]$lease, [string]$result) {
@@ -267,10 +849,22 @@ function Record-Cleanup([string]$lease, [string]$result) {
             $receipt.Dispose()
         }
         [IO.File]::Move($stage, $lease + '.done')
+        try { [IO.File]::Delete($lease + '.child') } catch {}
     } catch {
         # BEAM can still record the receipt after it reads the completion report.
     } finally {
         try { [IO.File]::Delete($stage) } catch {}
+    }
+}
+
+function Complete-WorkerCleanup([string]$lease, [string]$result) {
+    Record-Cleanup $lease $result
+    # Release KILL_ON_JOB_CLOSE only after .done is durable (or no lease exists),
+    # so clean exit honors detached descendants while any crash/kill reaps the job.
+    if ($script:activeLaunchJob -ne [IntPtr]::Zero -and
+        (!$lease -or ![IO.File]::Exists($lease) -or (Test-CleanupReceipt ($lease + '.done')))) {
+        Release-LaunchJob $script:activeLaunchJob
+        $script:activeLaunchJob = [IntPtr]::Zero
     }
 }
 
@@ -332,6 +926,18 @@ function Start-Worker {
     if ($controlRead.IsCompleted) {
         Record-Cleanup $lease 'not_launched'
         [Console]::Write("CLEAN`n")
+        $outputClient.Dispose()
+        $client.Dispose()
+        return
+    }
+    $script:activeLaunchJob = [IntPtr]::Zero
+    try {
+        $script:activeLaunchJob = Enter-LaunchJob
+    } catch {
+        Record-Cleanup $lease 'not_launched'
+        [Console]::Write("JOB_FAILED`n")
+        $outputClient.Dispose()
+        $client.Dispose()
         return
     }
     try {
@@ -343,27 +949,43 @@ function Start-Worker {
         }
         $child = [Diagnostics.Process]::Start($start)
     } catch [ComponentModel.Win32Exception] {
+        Release-LaunchJob $script:activeLaunchJob
+        $script:activeLaunchJob = [IntPtr]::Zero
         Record-Cleanup $lease 'spawn_failed'
         [Console]::Write("SPAWN`n")
+        $outputClient.Dispose()
+        $client.Dispose()
         return
     } catch [Management.Automation.MethodInvocationException] {
+        Release-LaunchJob $script:activeLaunchJob
+        $script:activeLaunchJob = [IntPtr]::Zero
         if ($_.Exception.InnerException -is [ComponentModel.Win32Exception]) {
             Record-Cleanup $lease 'spawn_failed'
             [Console]::Write("SPAWN`n")
+            $outputClient.Dispose()
+            $client.Dispose()
             return
         }
+        throw
+    } catch {
+        Release-LaunchJob $script:activeLaunchJob
+        $script:activeLaunchJob = [IntPtr]::Zero
         throw
     }
     try {
         [void]$child.StartTime
+        [void]$child.Handle
+        Write-ChildRecord $lease $child $start.FileName $start.Arguments
         [Console]::Write("INPUT`n")
         Pump-Child $child $client $inputStream $network $controlRead $lease
     } catch {
-        # A failed output write can arrive before the control pipe's EOF.
+        # A failed Write-ChildRecord or output write can arrive before the control pipe's EOF.
         if (Stop-OwnedChild $child) {
-            Record-Cleanup $lease 'clean'
+            Complete-WorkerCleanup $lease 'clean'
             [Console]::Write("CLEAN`n")
         } else {
+            # Leave $script:activeLaunchJob armed until process exit so KILL_ON_JOB_CLOSE
+            # terminates $child and all remaining descendants.
             exit 125
         }
     } finally {
@@ -378,9 +1000,14 @@ function Start-Worker {
 }
 
 function Stop-OwnedChild($child) {
-    if (!$child.HasExited) { [void](Stop-Tree $child.Id) }
-    # Even a failed taskkill can race a termination already in progress.
-    return $child.WaitForExit(1000) -and (Stop-RemainingChildren $child)
+    $budget = [Diagnostics.Stopwatch]::StartNew()
+    $budgetMs = 4500
+    if (!$child.HasExited) { [void](Stop-Tree $child.Id 3000) }
+    $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+    if ($remMs -le 0) { return $false }
+    if (!$child.WaitForExit([Math]::Min(1000, $remMs))) { return $false }
+    $remMs = [int]($budgetMs - $budget.ElapsedMilliseconds)
+    return Stop-RemainingChildren $child $remMs
 }
 
 function Read-InputPart($pump, [string]$phase, [int]$offset, [int]$count) {
@@ -442,6 +1069,12 @@ function Pump-Child($child, $client, $inputStream, $network, $controlRead, $leas
     }
 }
 
+function Test-PendingAck($pump) {
+    return $null -ne $pump -and (
+        $pump.Phase -eq 'ack' -or ($pump.Phase -eq 'write' -and $pump.Remaining -eq 0)
+    )
+}
+
 function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $controlRead, $lease) {
     $inputSocket = $client.GetStream()
     $pump = @{
@@ -455,11 +1088,12 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
     $write = $null
     $prefer = 0
     $swept = $false
+    $ackClock = $null
 
-    while (!$swept -or $reads[0] -or $reads[1] -or $write) {
+    while (!$swept -or $reads[0] -or $reads[1] -or $write -or (Test-PendingAck $pump)) {
         if ($controlRead.IsCompleted) {
             if (!$swept -and !(Stop-OwnedChild $child)) { exit 125 }
-            Record-Cleanup $lease 'clean'
+            Complete-WorkerCleanup $lease 'clean'
             [Console]::Write("CLEAN`n")
             return
         }
@@ -501,12 +1135,21 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
                 $prefer = 1 - $i
             }
         }
-        if (!$swept -or $reads[0] -or $reads[1] -or $write) {
-            [void](Wait-Pump $controlRead $pump.Pending $write $reads)
+        $outputActive = !$swept -or $reads[0] -or $reads[1] -or $write
+        if (!$outputActive -and (Test-PendingAck $pump)) {
+            if (!$ackClock) { $ackClock = [Diagnostics.Stopwatch]::StartNew() }
+            if ($ackClock.ElapsedMilliseconds -ge 2000) { break }
+        }
+        if ($outputActive -or (Test-PendingAck $pump)) {
+            $inputPending = if ($pump) { $pump.Pending } else { $null }
+            [void](Wait-Pump $controlRead $inputPending $write $reads)
         }
     }
+    if ($pump) {
+        try { $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send) } catch {}
+    }
     $status = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$child.ExitCode), 0)
-    Record-Cleanup $lease "exit $status"
+    Complete-WorkerCleanup $lease "exit $status"
     [Console]::Write("EXIT $status`n")
 }
 

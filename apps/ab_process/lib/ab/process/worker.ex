@@ -3,12 +3,14 @@ defmodule AB.Process.Worker do
   @behaviour :gen_statem
   require Logger
 
-  alias AB.Process.{Framer, Transport}
+  alias AB.Process.{Admissions, Framer, Guardian, Transport}
 
   @setup_timeout 14_000
   @cleanup_timeout 8_000
-  @receipt_timeout 4_000
+  @receipt_timeout 6_000
   @retention 15_000
+  # macOS can report :eprototype or :eshutdown during concurrent TCP teardown.
+  @stdin_closed [:closed, :econnreset, :econnaborted, :epipe, :enotconn, :eshutdown, :eprototype]
 
   def child_spec(args) do
     %{
@@ -29,15 +31,19 @@ defmodule AB.Process.Worker do
   def callback_mode, do: :handle_event_function
 
   @impl true
-  def init({id, {owner, session, spec, options}}) do
-    if Process.alive?(session.guardian) do
-      init_worker(id, owner, session, spec, options)
-    else
-      {:stop, :guardian_unavailable}
+  def init({id, {owner, token, session, admission_deadline}}) do
+    now = System.monotonic_time(:millisecond)
+
+    cond do
+      not Process.alive?(owner) -> :ignore
+      now > admission_deadline -> :ignore
+      not Process.alive?(session.guardian) -> {:stop, :guardian_unavailable}
+      not Admissions.claim(token) -> :ignore
+      true -> init_worker(id, owner, token, session, admission_deadline, now)
     end
   end
 
-  defp init_worker(id, owner, session, spec, options) do
+  defp init_worker(id, owner, token, session, admission_deadline, now) do
     Process.flag(:trap_exit, true)
     Process.flag(:message_queue_data, :off_heap)
     Process.flag(:max_heap_size, %{size: 8_000_000, kill: true, error_logger: false})
@@ -48,11 +54,14 @@ defmodule AB.Process.Worker do
       id: id,
       owner: owner,
       owner_monitor: Process.monitor(owner),
-      lease: Path.join(session.dir, "r-" <> id),
+      guardian: session.guardian,
+      lease: Transport.lease_path(session.dir, id),
       helper: session.helper,
-      spec: spec,
-      opts: options,
-      stdin: options.stdin,
+      admission_token: token,
+      admission_deadline: admission_deadline,
+      spec: nil,
+      opts: nil,
+      stdin: :close,
       listener: nil,
       input: nil,
       socket: nil,
@@ -71,24 +80,85 @@ defmodule AB.Process.Worker do
       tail: {:start, ""},
       bytes: 0,
       result: nil,
-      deadline: System.monotonic_time(:millisecond) + options.timeout,
+      deadline: nil,
       started: System.monotonic_time()
     }
 
-    {:ok, :starting, data,
-     [
-       {:next_event, :internal, :open},
-       {{:timeout, :setup}, @setup_timeout, :expired},
-       {{:timeout, :run}, options.timeout, :expired}
-     ]}
+    wait_ms = max(admission_deadline - now, 0) + 250
+    {:ok, :awaiting_ack, data, [{{:timeout, :admission}, wait_ms, :expired}]}
   end
 
   @impl true
+  def handle_event(
+        {:call, {owner, _} = from},
+        {:ack_admission, token, spec, options},
+        :awaiting_ack,
+        %{owner: owner, admission_token: token} = data
+      ) do
+    now = System.monotonic_time(:millisecond)
+
+    if now <= data.admission_deadline do
+      data = %{
+        data
+        | admission_token: nil,
+          spec: spec,
+          opts: options,
+          stdin: options.stdin,
+          deadline: now + options.timeout,
+          started: System.monotonic_time()
+      }
+
+      {:next_state, :starting, data,
+       [
+         {:reply, from, :ok},
+         {{:timeout, :admission}, :cancel},
+         {:next_event, :internal, :open},
+         {{:timeout, :setup}, @setup_timeout, :expired},
+         {{:timeout, :run}, options.timeout, :expired}
+       ]}
+    else
+      {:stop_and_reply, :normal, [{:reply, from, {:error, :admission_timeout}}], data}
+    end
+  end
+
+  def handle_event(
+        :info,
+        {:abort_admission, token},
+        :awaiting_ack,
+        %{admission_token: token} = data
+      ) do
+    {:stop, :normal, data}
+  end
+
+  def handle_event({:timeout, :admission}, :expired, :awaiting_ack, data) do
+    {:stop, :normal, data}
+  end
+
+  def handle_event(
+        :info,
+        {:DOWN, ref, :process, _, _},
+        :awaiting_ack,
+        %{owner_monitor: ref} = data
+      ) do
+    {:stop, :normal, data}
+  end
+
+  def handle_event({:call, {owner, _} = from}, :cancel, :awaiting_ack, %{owner: owner} = data) do
+    {:stop_and_reply, :normal, [{:reply, from, :ok}], data}
+  end
+
+  def handle_event({:call, {owner, _} = from}, _event, :awaiting_ack, %{owner: owner}) do
+    {:keep_state_and_data, [{:reply, from, {:error, :not_ready}}]}
+  end
+
   def handle_event(:internal, :open, :starting, data) do
     :telemetry.execute([:ab, :process, :start], %{count: 1}, %{job_id: data.id})
 
-    case Transport.listen() do
-      {:ok, listener} -> start_helper(%{data | listener: listener})
+    with :ok <- Guardian.track_worker(data.id, self(), data.guardian),
+         {:ok, listener} <- Transport.listen() do
+      start_helper(%{data | listener: listener})
+    else
+      {:error, :guardian_unavailable} -> finish(data, {:error, :guardian_unavailable})
       {:error, _} -> finish(data, {:error, :transport_failed})
     end
   end
@@ -235,6 +305,11 @@ defmodule AB.Process.Worker do
       _ ->
         stop(data, :helper_failed)
     end
+  end
+
+  def handle_event(:info, {port, {:data, {:eol, "JOB_FAILED"}}}, phase, %{port: port} = data)
+      when phase in [:starting, :running, :stopping] do
+    progress(phase, %{data | native_result: :job_object_failed, not_launched: true})
   end
 
   def handle_event(:info, {port, {:data, {:eol, message}}}, phase, %{port: port} = data)
@@ -420,9 +495,9 @@ defmodule AB.Process.Worker do
   defp input_result(:initial, :ok, data), do: progress(:running, data)
 
   # A program may exit without consuming every input byte.
-  defp input_result(:initial, {:error, reason}, data)
-       when reason in [:closed, :econnreset, :econnaborted, :epipe, :enotconn],
-       do: progress(:running, close_input(data))
+  defp input_result(:initial, {:error, reason}, data) when reason in @stdin_closed do
+    progress(:running, close_input(data))
+  end
 
   defp input_result(:initial, {:error, :timeout}, data), do: stop(data, :timeout)
   defp input_result(:initial, {:error, _}, data), do: stop(data, :stdin_failed)
@@ -430,9 +505,9 @@ defmodule AB.Process.Worker do
   defp input_result({:input, from}, :ok, data),
     do: progress(:running, data, [{:reply, from, :ok}])
 
-  defp input_result({:input, from}, {:error, reason}, data)
-       when reason in [:closed, :econnreset, :econnaborted, :epipe, :enotconn],
-       do: progress(:running, close_input(data), [{:reply, from, {:error, :stdin_closed}}])
+  defp input_result({:input, from}, {:error, reason}, data) when reason in @stdin_closed do
+    progress(:running, close_input(data), [{:reply, from, {:error, :stdin_closed}}])
+  end
 
   defp input_result({:input, from}, {:error, _}, data),
     do: stop(data, :stdin_failed, [{:reply, from, {:error, :stdin_failed}}])
@@ -468,6 +543,10 @@ defmodule AB.Process.Worker do
   defp progress(:starting, %{port_exit: true, task: {_, :register}} = data, actions),
     do: stop(data, :helper_failed, actions)
 
+  defp progress(phase, %{port_exit: true, native_result: :job_object_failed} = data, actions)
+       when phase in [:starting, :running],
+       do: finish(data, {:error, :job_object_failed}, actions)
+
   defp progress(:starting, %{port_exit: true} = data, actions),
     do: finish(data, {:error, :helper_failed}, actions)
 
@@ -477,10 +556,12 @@ defmodule AB.Process.Worker do
 
   defp progress(
          :running,
-         %{port_exit: true, socket: nil, native_result: {:exit, status}} = data,
+         %{port_exit: true, socket: nil, native_result: {:exit, status}, task: task} = data,
          actions
-       ),
-       do: finish(data, {:ok, {:exit, status}}, actions)
+       )
+       when not is_tuple(task) or not is_tuple(elem(task, 1)) do
+    finish(data, {:ok, {:exit, status}}, actions)
+  end
 
   defp progress(:running, %{port_exit: true, native_result: :spawn_failed} = data, actions),
     do: finish(data, {:error, :spawn_failed}, actions)
@@ -500,7 +581,14 @@ defmodule AB.Process.Worker do
 
   defp progress(
          :running,
-         %{events: [], waiter: from, socket: socket, armed: false} = data,
+         %{
+           events: [],
+           waiter: from,
+           socket: socket,
+           armed: false,
+           accepts_input: true,
+           spec: nil
+         } = data,
          actions
        )
        when not is_nil(from) and not is_nil(socket) do
@@ -582,15 +670,15 @@ defmodule AB.Process.Worker do
   defp receipt_value(_data), do: :recorded
 
   defp expected_port_status do
-    # The Unix wrapper waits for the group leader, which kills its own group.
+    # The Unix outer helper exits 137 after killing the group leader's tree.
     if AB.Platform.os_family() == :windows, do: 0, else: 137
   end
 
-  defp start_receipt(%{id: id, lease: lease} = data, actions) do
+  defp start_receipt(%{id: id, lease: lease, guardian: guardian} = data, actions) do
     value = receipt_value(data)
 
     case task(AB.Process.Receipts, {:ab_process_receipt, id}, fn ->
-           Transport.outcome(lease, value)
+           reconcile_lease(id, lease, value, guardian)
          end) do
       {:ok, ref} ->
         {:next_state, :reconciling, %{data | task: {ref, :receipt}},
@@ -601,18 +689,49 @@ defmodule AB.Process.Worker do
     end
   end
 
+  defp reconcile_lease(id, lease, :recorded, guardian) do
+    case Transport.outcome(lease, :recorded) do
+      :ok ->
+        :ok
+
+      {:error, _} = err ->
+        # When the worker helper dies without a verified cleanup receipt, ask the
+        # live guardian to reap the lease immediately before releasing the slot.
+        case Guardian.reap_lease(id, @receipt_timeout - 500, guardian) do
+          :ok -> :ok
+          _ -> err
+        end
+    end
+  end
+
+  defp reconcile_lease(_id, lease, value, _guardian), do: Transport.outcome(lease, value)
+
   defp finish_receipt(data, result, actions \\ []) do
+    if result != :ok and data.registered do
+      case Guardian.schedule_reap(data.id, 500, data.guardian) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          Logger.warning("Failed to schedule lease reap", job_id: data.id, reason: reason)
+      end
+    end
+
     event = if result == :ok, do: :receipt, else: :cleanup_pending
     :telemetry.execute([:ab, :process, event], %{count: 1}, %{job_id: data.id})
     terminal(%{data | task: nil}, actions ++ [{{:timeout, :receipt}, :cancel}])
   end
 
   defp terminal(%{owner: nil} = data, _actions) do
+    Guardian.untrack_worker(data.id, self(), data.guardian)
+    Registry.unregister(AB.Process.Registry, data.id)
     report(data, data.result)
     {:stop, :normal, data}
   end
 
   defp terminal(data, actions) do
+    Guardian.untrack_worker(data.id, self(), data.guardian)
+    Registry.unregister(AB.Process.Registry, data.id)
     report(data, data.result)
     progress(:finished, data, actions ++ [{{:timeout, :retain}, @retention, :expired}])
   end

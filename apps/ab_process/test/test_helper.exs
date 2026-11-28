@@ -5,6 +5,13 @@ defmodule AB.Process.TestFixture do
 
   alias AB.Platform.Executable
 
+  def unix_helper_shell do
+    case AB.Process.Transport.helper_config() do
+      {:ok, {bash_path, _args, _env}} -> Executable.resolve(bash_path)
+      _ -> Executable.resolve("bash")
+    end
+  end
+
   def elixir(code, args \\ [], input \\ "") do
     elixir_launch(["-e", code, "--" | args], input)
   end

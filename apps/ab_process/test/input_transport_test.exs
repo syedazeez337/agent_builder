@@ -33,7 +33,8 @@ defmodule AB.Process.InputTransportTest do
     :gen_tcp.close(helper)
 
     assert {:error, reason} = Task.await(task, 2_000)
-    assert reason in [:closed, :econnreset, :econnaborted, :epipe, :enotconn]
+    closed = [:closed, :econnreset, :econnaborted, :epipe, :enotconn, :eshutdown, :eprototype]
+    assert reason in closed
   end
 
   test "a peer that stops acknowledging hits the write deadline" do

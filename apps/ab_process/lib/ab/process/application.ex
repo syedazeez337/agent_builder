@@ -18,7 +18,8 @@ defmodule AB.Process.Application do
       {Task.Supervisor, name: AB.Process.Tasks, max_children: 64},
       {Task.Supervisor, name: AB.Process.Receipts, max_children: 32},
       {AB.Process.Guardian, root: root, helper: helper},
-      {DynamicSupervisor, name: AB.Process.Children, strategy: :one_for_one, max_children: 32}
+      {DynamicSupervisor, name: AB.Process.Children, strategy: :one_for_one, max_children: 32},
+      AB.Process.Admissions
     ]
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: AB.Process.Supervisor)
