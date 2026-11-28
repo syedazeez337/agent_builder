@@ -1,10 +1,10 @@
 # Run log
 
-The working log for agent_builder. Read this first in every new session, then `docs/status/2026-11-23-checklist.md` for the short status. Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
+The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
 ## Current state (2026-11-28 23:40, two build lanes)
 
-Main is green on all three OSes at `b6c43fb`. Working model: Neon (`gemini-4-neon-medium`) and Codex (`gpt-6.2-sol`, medium) both build, each reviews the other; rubric and a two-round cap in `scripts/review-rung.ps1` and `docs/plan/parallel.md`. Milestone 1 focus; lanes E and F frozen.
+Main head is `6c02892`; the integrator checks post-merge CI on `main` after every merge and stops merging while it is red. Working model: Neon (`gemini-4-neon-medium`) and Codex (`gpt-6.2-sol`, medium) both build, each reviews the other; rubric and a two-round cap in `scripts/review-rung.ps1` and `docs/plan/parallel.md`. Milestone 1 focus; lanes E and F frozen.
 
 ### Merged on `main` (head `6c02892`)
 
@@ -49,7 +49,7 @@ Also merged on 2026-11-28: #46 (two lanes, rubric, two-round cap), #47 (main CI 
 
 ## How to resume
 
-1. Read this file and `docs/plan/parallel.md` (working model and review rules). Two lanes run in parallel, one per engine; at most three rungs in flight. Order agreed on 2026-11-28: rung 2, rung 4 (interface merged, implementation next), rung 6 (narrowed). Rung 14 stays parked until milestone 1 lands.
+1. Read this file and `docs/plan/parallel.md` (working model and review rules). Two lanes run in parallel, one per engine; at most three rungs in flight. Rungs 2 and 4 are merged. In flight: rung 6 (Neon, last review round next) and rung 9 (Codex). Then rung 8 (Neon), rung 7 and rung 12 (after rung 6). Rung 14 stays parked until milestone 1 lands.
 2. Per change: builder round (`build-rung.ps1 -Engine neon|codex`, `-Continue` when the conversation is on the current account, else `-Task`), then integrator checks (Windows `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, app tests x3, and Linux x3 on `box-c40b62` with orphan checks), then a review by the other engine (`review-rung.ps1 -Engine <other>`; Codex gets the prompt on stdin, Neon gets it as an `agy -p` argument, so keep Neon's `-Context` short). Round 1 is a full review; after fixes, round 2 is `-Round 2 -PriorReview <round-1 file>`. If Blockers remain after round 2, stop and ask the owner.
 3. Merge: commit on the rung branch with `git commit -F <file>` (no `Co-Authored-By`), push with the token header, open or update the PR (`Closes #<rung+1>` only on the PR that completes the rung; an interface-only PR uses `Refs #<rung+1>`), wait for CI with a background `gh run watch <id> --interval 30 --exit-status`, then `gh pr merge N --squash --match-head-commit <sha>`. Pull `main`, delete the remote and local branch, remove the worktree.
 4. Update this runlog at the end of every session. After every merge, and whenever a rung starts, update the Timeline section in `README.md` (owner request, 2026-11-28): it tracks features and functionality in delivery order with a status for each step, not dates. Never run two `instabox` test runs at once. Never delete `box-c40b62`.
