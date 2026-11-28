@@ -16,42 +16,27 @@ Building. Not usable yet as an application: what exists today are libraries (pla
 
 ## Timeline
 
-Last updated: 2026-11-28. The integrator updates this table whenever a rung merges or an estimate moves.
+The order in which features and functionality arrive, and where each one stands. The integrator updates this list whenever a rung merges or starts. Status: **Done**, **In progress**, **Next** or **Planned**.
 
-Dates are estimates, not promises. They assume two build lanes (Neon and Codex) working every day, at most two review rounds per change, about one medium rung per lane per day, and two to three days for the large rungs (6, 10, 13). The main risks are builder quota running out (it has happened twice) and a large rung needing a redesign.
+The application becomes usable at step 7 (one agent from the command line) and does its main job at step 10 (milestone 1).
 
-### When you can use it
-
-| Date (estimate) | What you can do | Needs |
-| --- | --- | --- |
-| **2026-12-08** | **First functional use:** from the command line, run one agent on a small task in a local git worktree, against the live model API; it survives being killed mid-run. | Rungs 2, 4, 6, 7, 8, 10 |
-| **2026-12-12** | **Milestone 1:** put an issue in the ledger and get a reviewed, merged pull request, with the gate deciding and the owner asked only for tier C changes. Command line only. | Rungs 9, 11, 12, 13 |
-| 2026-12-23 | **Milestone 2:** watch runs in a local browser console; connect agents over MCP. | Rungs 14 to 17 |
-| 2026-12-30 | **Milestone 3:** agent teams with a frozen plan, a task graph and a typed verdict. | Rung 18 |
-| 2027-01-09 | **Milestone 4:** the native code explorer in the browser or a desktop window, also served to agents over MCP. | Rungs 20, 21, 23 to 27 |
-| 2027-01-13 | **Milestone 6:** installable releases that run in the background. | Rung 28 |
-| On demand | **Milestone 5:** factory growth features, each when a real need appears. | |
-
-The realistic range for milestone 1 is 2026-12-12 to 2026-12-19. Taking rung 11 (external harness plugins) out of milestone 1, as both reviewers proposed, would bring it about two days closer.
-
-### Rung schedule for milestone 1
-
-| Rung | Lane | Planned | Status |
+| Step | Functionality | Rungs | Status |
 | --- | --- | --- | --- |
-| 0 Skeleton, 1 Platform, 3 Data, 5 Observability | | | Merged |
-| 2 Process runner | Neon | 2026-11-29 | Final fixes |
-| 4 Journal | Codex | interface merged; implementation 2026-11-29 to 12-01 | Interface merged |
-| 6 HTTP client | Neon | 2026-11-30 to 12-02 | Being narrowed |
-| 7 Model provider | Codex | 2026-12-02 to 12-03 | Not started |
-| 8 Tools and security | Neon | 2026-12-02 to 12-04 | Not started |
-| 9 Workspace | Codex | 2026-12-03 to 12-04 | Not started |
-| 12 Forge adapter | Codex | 2026-12-04 to 12-05 | Not started |
-| 10 Native agent engine | Neon, Codex reviews | 2026-12-05 to 12-08 | Not started |
-| 11 Harness plugins | Codex | 2026-12-08 to 12-09 | Not started |
-| 13 Minimal factory | Both | 2026-12-09 to 12-12 | Not started |
-
-Explorer and UI work (milestones 2 and 4) is frozen until milestone 1 lands; rung 14 is parked on its branch.
-
+| 1 | **Foundations.** Cross-OS paths, files and executables; data contracts with JSON Schema validation; a content-addressed blob store; telemetry, structured logs and an all-weather test kit (fault injection, chaos, test clock). | 0, 1, 3, 5 | Done |
+| 2 | **Explorer groundwork.** Graph layout engine and the explorer benchmark with fixtures. | 19, 22 | Done |
+| 3 | **Run programs safely.** Start, stream and stop child processes with whole-tree cleanup on all three OSes, even after a crash. | 2 | In progress |
+| 4 | **Durable journal.** Every run and effect recorded; recovery after a crash without replaying an effect blindly; unclear effects held for the owner. | 4 | In progress (contract done, durable store being built) |
+| 5 | **Talk to models.** HTTPS client with verified TLS, streaming and per-host limits; provider adapters (Anthropic, then OpenAI-compatible) with token and cost accounting, plus a scripted mock provider. | 6, 7 | In progress (rung 6 being narrowed) |
+| 6 | **Safe tools and workspaces.** Tool registry with permissions and secret redaction; one private git worktree per issue, with verification bound to the exact commit. | 8, 9 | Next |
+| 7 | **First usable: run one agent.** From the command line, an agent completes a small task in a local worktree against the live model API and survives being killed mid-run. | 10 | Planned |
+| 8 | **Other agents as workers.** Claude Code, Codex and agy as optional worker plugins with typed results. | 11 | Planned |
+| 9 | **GitHub.** Pull requests, checks and comments; merge only at the reviewed head commit. | 12 | Planned |
+| 10 | **Milestone 1: one issue, end to end.** An issue in the ledger becomes a reviewed, merged pull request; the gate decides and the owner is asked only for tier C changes. Command line only. | 13 | Planned |
+| 11 | **Milestone 2: watch and connect.** A local browser console to watch and control runs; agents connect over MCP. | 14 to 17 | Planned (rung 14 parked) |
+| 12 | **Milestone 3: teams.** Agent teams with a frozen plan, write ownership, a task graph and a typed verdict. | 18 | Planned |
+| 13 | **Milestone 4: code explorer.** Code index, syntax highlighting, a browser and components viewer, visualizations, summaries, language-server plugins and a desktop window; also served to agents over MCP. | 20, 21, 23 to 27 | Planned (frozen until milestone 1) |
+| 14 | **Milestone 6: packaging.** Installable releases that run in the background. | 28 | Planned |
+| 15 | **Milestone 5: grow the factory.** Measurement, retrospectives, triage, routines and similar features, each when a real need appears. | | On demand |
 ## Rules
 
 - Pure Erlang/Elixir: the official OTP distribution and pure Erlang/Elixir Hex packages. No Rust, no C NIFs, no Go or Rust tool binaries.
