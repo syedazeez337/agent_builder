@@ -88,16 +88,30 @@ defmodule AB.HTTPC.ChaosTest do
 
     assert {:ok, %Response{status: 200}} = AB.HTTPC.get(info.url <> "/before", client: client)
 
-    finch_sup_name = :"#{config.finch}.Supervisor"
-    old_finch_sup = Process.whereis(finch_sup_name)
-    assert is_pid(old_finch_sup)
+    restarted_names = [
+      :"#{config.finch}.Supervisor",
+      config.host_limits_server,
+      config.breaker_sup,
+      config.stream_sup,
+      config.stream_reader_sup
+    ]
 
+    old_pids = Map.new(restarted_names, fn name -> {name, Process.whereis(name)} end)
+
+    for {_name, pid} <- old_pids do
+      assert is_pid(pid)
+    end
+
+    old_finch_sup = Map.fetch!(old_pids, :"#{config.finch}.Supervisor")
     mon = Process.monitor(old_finch_sup)
     Process.exit(old_finch_sup, :kill)
     assert_receive {:DOWN, ^mon, :process, ^old_finch_sup, :killed}, 2_000
 
-    new_finch_sup = await_restarted_name(finch_sup_name, old_finch_sup, 2_000)
-    assert is_pid(new_finch_sup) and new_finch_sup != old_finch_sup
+    for {name, old_pid} <- old_pids do
+      new_pid = await_restarted_name(name, old_pid, 2_000)
+      assert is_pid(new_pid) and new_pid != old_pid
+    end
+
     assert Process.alive?(sup)
 
     assert {:ok, %Response{status: 200, body: "ok"}} =
