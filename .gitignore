@@ -17,3 +17,5 @@ erl_crash.dump
 
 # ExUnit tmp_dir output.
 /apps/*/tmp/
+
+.claude/settings.local.json
