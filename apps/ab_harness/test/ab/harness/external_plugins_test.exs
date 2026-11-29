@@ -216,7 +216,8 @@ defmodule AB.Harness.ExternalPluginsTest do
       end
     end
 
-    test "External.run executes a real OS child process with timeout_ms > 60s", %{tmp_dir: wt} do
+    test "External.run executes a real OS child process with timeout_ms > 60s and survives quiet chunks",
+         %{tmp_dir: wt} do
       erl = System.find_executable("erl")
       assert is_binary(erl)
       {:ok, brief} = Harness.Brief.new(task: "Live probe", worktree: wt, timeout_ms: 120_000)
@@ -224,11 +225,13 @@ defmodule AB.Harness.ExternalPluginsTest do
       args = [
         "-noshell",
         "-eval",
-        "io:put_chars(\"{\\\"type\\\":\\\"turn.completed\\\"}\\n\"), halt(0)."
+        "timer:sleep(120), io:put_chars(\"{\\\"type\\\":\\\"turn.completed\\\"}\\n\"), halt(0)."
       ]
 
       assert {:ok, %Result{status: :completed, exit_code: 0} = res} =
-               Harness.External.run("codex", brief, erl, args, &Codex.parse_line/2)
+               Harness.External.run("codex", brief, erl, args, &Codex.parse_line/2,
+                 chunk_timeout_ms: 40
+               )
 
       assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
     end

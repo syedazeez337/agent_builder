@@ -117,6 +117,12 @@ defmodule AB.Harness.Runner do
     {:keep_state, %{data | cancel_fun: fun}}
   end
 
+  def handle_event(:info, {:ab_harness_register_cancel, fun}, {:cancelling, _}, _data)
+      when is_function(fun, 0) do
+    invoke_cancel(fun)
+    :keep_state_and_data
+  end
+
   def handle_event(:info, {ref, outcome}, :running, %{task: %Task{ref: ref}} = data) do
     Process.demonitor(ref, [:flush])
     finish(%{data | task: nil}, normalize_outcome(outcome, data))

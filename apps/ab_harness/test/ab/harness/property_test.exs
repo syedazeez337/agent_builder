@@ -20,21 +20,9 @@ defmodule AB.Harness.PropertyTest do
     ])
   end
 
-  property "external plugin parsers never raise, never leak atoms, and always yield schema-valid results",
+  property "external plugin parsers never raise and always yield schema-valid results",
            %{tmp_dir: wt} do
     {:ok, brief} = Brief.new(task: "Property test", worktree: wt)
-
-    # Warm up modules (success and error paths) before checking atom table stability.
-    for mod <- [ClaudeCode, Codex, Agy] do
-      {:ok, _} = External.replay(mod.id(), brief, ["{}"], &mod.parse_line/2, exit_code: 0)
-
-      {:ok, _} =
-        External.replay(mod.id(), brief, [~s({"type":"error","message":"x"})], &mod.parse_line/2,
-          exit_code: 1
-        )
-    end
-
-    before_atoms = :erlang.system_info(:atom_count)
 
     check all(
             plugin <- member_of([ClaudeCode, Codex, Agy]),
@@ -48,6 +36,31 @@ defmodule AB.Harness.PropertyTest do
                )
 
       assert {:ok, _validated} = Contracts.validate_plugin_result(res.contract)
+    end
+  end
+
+  test "external plugin parsers never create atoms from arbitrary JSON keys or values", %{
+    tmp_dir: wt
+  } do
+    {:ok, brief} = Brief.new(task: "Atom check", worktree: wt)
+
+    for mod <- [ClaudeCode, Codex, Agy] do
+      {:ok, _} = External.replay(mod.id(), brief, ["{}"], &mod.parse_line/2, exit_code: 0)
+    end
+
+    lines =
+      for i <- 1..20 do
+        u = "unseen_#{i}_#{System.unique_integer([:positive])}_#{:erlang.phash2(make_ref())}"
+        ~s({"type":"#{u}","#{u}":"#{u}"})
+      end
+
+    before_atoms = :erlang.system_info(:atom_count)
+
+    for mod <- [ClaudeCode, Codex, Agy] do
+      assert {:ok, res} =
+               External.replay(mod.id(), brief, lines, &mod.parse_line/2, exit_code: 0)
+
+      assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
     end
 
     assert :erlang.system_info(:atom_count) == before_atoms

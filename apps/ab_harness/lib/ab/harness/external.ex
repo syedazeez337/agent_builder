@@ -304,9 +304,10 @@ defmodule AB.Harness.External do
       emit_event(brief.on_event, Event.new(:started, plugin_id, brief.id))
       state = new_state(plugin_id, brief, plugin_version)
       deadline_ms = System.monotonic_time(:millisecond) + brief.timeout_ms
+      chunk_timeout_ms = min(Keyword.get(opts, :chunk_timeout_ms, @chunk_timeout_ms), 60_000)
 
       try do
-        drain_process(job, state, brief, parser_fun, deadline_ms)
+        drain_process(job, state, brief, parser_fun, deadline_ms, chunk_timeout_ms)
       after
         _ = AB.Process.cancel(job)
       end
@@ -328,7 +329,7 @@ defmodule AB.Harness.External do
     end
   end
 
-  defp drain_process(job, state, brief, parser_fun, deadline_ms) do
+  defp drain_process(job, state, brief, parser_fun, deadline_ms, chunk_timeout_ms) do
     remaining = max(deadline_ms - System.monotonic_time(:millisecond), 0)
 
     if remaining == 0 do
@@ -344,12 +345,12 @@ defmodule AB.Harness.External do
 
       finalize(state, nil)
     else
-      wait_ms = min(remaining, @chunk_timeout_ms)
+      wait_ms = min(remaining, chunk_timeout_ms)
 
       case AB.Process.next(job, wait_ms) do
         {:ok, {:line, line}} ->
           next_state = process_line(line, state, brief.on_event, parser_fun)
-          drain_process(job, next_state, brief, parser_fun, deadline_ms)
+          drain_process(job, next_state, brief, parser_fun, deadline_ms, chunk_timeout_ms)
 
         {:ok, {:exit, code}} ->
           finalize(state, code)
@@ -357,8 +358,8 @@ defmodule AB.Harness.External do
         {:error, :eof} ->
           finalize(state, nil)
 
-        {:error, :timeout} ->
-          drain_process(job, state, brief, parser_fun, deadline_ms)
+        {:error, reason} when reason in [:receive_timeout, :timeout] ->
+          drain_process(job, state, brief, parser_fun, deadline_ms, chunk_timeout_ms)
 
         {:error, reason} ->
           state = %{
