@@ -91,6 +91,31 @@ defmodule AB.Factory.IntegrationTest do
     assert_verification_removed(fixture, 1)
   end
 
+  @tag skip: match?({:win32, _}, :os.type())
+  test "recovers and merges from a factory root reached through a filesystem alias", ctx do
+    target = Path.join(ctx.tmp_dir, "physical")
+    aliased = Path.join(ctx.tmp_dir, "alias")
+    File.mkdir!(target)
+    File.ln_s!(target, aliased)
+    {fixture, id} = fixture(%{ctx | tmp_dir: aliased})
+
+    crash =
+      Fault.crash_at([:factory, :after_external], :kill,
+        scope: :global,
+        times: 1,
+        when: &(&1.step == :worktree)
+      )
+
+    on_exit(fn -> Fault.clear(crash) end)
+
+    assert {:ok, [%{id: ^id, phase: :merged, head: head, pr: 1}]} =
+             Factory.run(fixture.root, fixture.opts)
+
+    assert Fault.hits(crash) == 1
+    assert merge_requests(fixture.server) == [%{"sha" => head}]
+    assert_verification_removed(fixture, 1)
+  end
+
   @tag tier: "C"
   test "tier C stays local until an explicit decision, and rejection is terminal", ctx do
     {fixture, id} = fixture(ctx)
@@ -195,7 +220,10 @@ defmodule AB.Factory.IntegrationTest do
       on_exit(fn -> Enum.each([intents, kill], &Fault.clear/1) end)
 
       assert {:ok, [%{id: ^id} = result]} = Factory.run(fixture.root, fixture.opts)
-      assert Fault.hits(kill) == 1
+
+      assert Fault.hits(kill) == 1,
+             "expected #{step} to reach #{checkpoint}, got #{inspect(result)}"
+
       assert Fault.clear(kill) == :ok
       assert {:ok, ^result} = Factory.status(fixture.root, id)
       assert {:ok, []} = Factory.run(fixture.root, fixture.opts)

@@ -35,13 +35,36 @@ defmodule AB.Factory.Workflow do
           true ->
             with :ok <- Remote.direct(ctx.checkout),
                  :ok <- bare_local_remote(ctx),
-                 {:ok, workspace} <-
-                   Workspace.open(ctx.checkout, Path.join(ctx.root, "workspace")) do
+                 {:ok, workspace} <- open_workspace(ctx) do
               advance(journal, issue, Map.put(ctx, :workspace, workspace), report_phase)
             end
         end
       end
     end)
+  end
+
+  defp open_workspace(ctx) do
+    # Workspace compares paths lexically. Use Git's spelling of the existing
+    # parent before Workspace registers or compares any linked worktrees.
+    args = ["--work-tree=#{ctx.root}", "rev-parse", "--show-toplevel"]
+
+    with {:ok, output} <- Exec.git(ctx.checkout, args, max_output: 32_768),
+         {:ok, root} <- workspace_parent(output) do
+      Workspace.open(ctx.checkout, Path.join(root, "workspace"))
+    end
+  end
+
+  defp workspace_parent(output) do
+    line_ending =
+      if AB.Platform.os_family() == :windows and String.ends_with?(output, "\r\n"),
+        do: "\r\n",
+        else: "\n"
+
+    root = String.replace_suffix(output, line_ending, "")
+
+    if root != output and String.valid?(root) and Path.type(root) == :absolute,
+      do: {:ok, root},
+      else: {:error, :invalid_workspace_path}
   end
 
   defp advance(_journal, %{phase: phase} = issue, _ctx, _notify) when phase in @terminal,
