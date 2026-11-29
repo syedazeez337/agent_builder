@@ -1,5 +1,6 @@
 defmodule AB.Journal.Disk.Writer do
   @moduledoc false
+  @behaviour :gen_statem
 
   alias AB.Journal.{EffectIntent, EffectOutcome, OperatorHold, Record}
   alias AB.Journal.Disk.Log
@@ -11,46 +12,48 @@ defmodule AB.Journal.Disk.Writer do
   @max_bytes 32 * 1024 * 1024
   @idle_check_ms 1_000
 
+  @slot_free 0
+  @slot_busy 1
+  @slot_closed 2
+
   @doc false
   @spec start_link(map(), pid(), integer()) :: {:ok, pid()} | {:error, term()}
   def start_link(options, owner, deadline) do
     timeout = min(1_000, Clock.remaining(Clock.system(), deadline))
+    name = {:via, Registry, {@registry, options.key}}
 
-    :proc_lib.start_link(__MODULE__, :init, [options, owner, deadline], timeout,
-      max_heap_size: %{size: @heap_limit, kill: true, error_logger: false},
-      message_queue_data: :off_heap
+    :gen_statem.start_link(
+      name,
+      __MODULE__,
+      {options, owner, deadline},
+      timeout: timeout,
+      spawn_opt: [
+        max_heap_size: %{size: @heap_limit, kill: true, error_logger: false},
+        message_queue_data: :off_heap
+      ]
     )
   end
 
-  @doc false
-  @spec init(map(), pid(), integer()) :: no_return()
-  def init(options, owner, deadline) do
-    case Registry.register(@registry, options.key, nil) do
-      {:ok, _partition} ->
-        Label.set(:journal_writer, options.run.id)
-        Logger.metadata(run_id: options.run.id, rung: 4)
-        monitor = Process.monitor(owner)
-        :proc_lib.init_ack({:ok, self()})
-        await_open(options, owner, monitor, deadline)
+  @impl true
+  def callback_mode, do: :handle_event_function
 
-      {:error, {:already_registered, pid}} ->
-        :proc_lib.init_fail({:error, {:already_started, pid}}, {:exit, :normal})
-    end
+  @impl true
+  def init({options, owner, deadline}) do
+    Label.set(:journal_writer, options.run.id)
+    Logger.metadata(run_id: options.run.id, rung: 4)
+    monitor = Process.monitor(owner)
+    remaining = Clock.remaining(Clock.system(), deadline)
+    data = %{options: options, owner: owner, monitor: monitor, deadline: deadline}
+    {:ok, :awaiting_open, data, {:state_timeout, remaining, :open_timeout}}
   end
 
-  defp await_open(options, owner, monitor, deadline) do
-    receive do
-      {:"$gen_call", {^owner, _tag} = from, {:open, ^deadline}} ->
-        open(options, from, deadline, monitor)
-
-      {:DOWN, ^monitor, :process, ^owner, _reason} ->
-        exit(:normal)
-    after
-      Clock.remaining(Clock.system(), deadline) -> exit(:normal)
-    end
-  end
-
-  defp open(options, {owner, _tag} = from, deadline, monitor) do
+  @impl true
+  def handle_event(
+        {:call, {owner, _tag} = from},
+        {:open, deadline},
+        :awaiting_open,
+        %{options: options, owner: owner, monitor: monitor, deadline: deadline}
+      ) do
     started = System.monotonic_time()
     table = :ets.new(__MODULE__, [:ordered_set, :private])
     initial = %{table: table, sequence: 0, bytes: 0, pending: 0, blocked: 0}
@@ -64,44 +67,82 @@ defmodule AB.Journal.Disk.Writer do
 
     case result do
       {:ok, run, projection} ->
-        if not Process.alive?(owner), do: exit(:normal)
-        Process.demonitor(monitor, [:flush])
-        slot = :atomics.new(1, signed: false)
-        GenServer.reply(from, {:ok, {{self(), slot}, run}})
-        loop(Map.merge(projection, Map.merge(options, %{run: run, slot: slot})), false)
+        if not Process.alive?(owner) do
+          {:stop, :normal}
+        else
+          Process.demonitor(monitor, [:flush])
+          slot = :atomics.new(1, signed: false)
+          next_data = Map.merge(projection, Map.merge(options, %{run: run, slot: slot}))
+
+          {:next_state, :open, next_data,
+           [
+             {:reply, from, {:ok, {{self(), slot}, run}}},
+             {:state_timeout, @idle_check_ms, :idle_check}
+           ]}
+        end
 
       {:error, _reason} = error ->
         Registry.unregister(@registry, options.key)
-        GenServer.reply(from, error)
-        exit(:normal)
+        {:stop_and_reply, :normal, {:reply, from, error}}
     end
+  end
+
+  def handle_event(
+        :info,
+        {:DOWN, monitor, :process, owner, _reason},
+        :awaiting_open,
+        %{monitor: monitor, owner: owner}
+      ) do
+    {:stop, :normal}
+  end
+
+  def handle_event(:state_timeout, :open_timeout, :awaiting_open, _data) do
+    {:stop, :normal}
   end
 
   # The writer is the disk I/O worker and the log owner. Admission happens
   # before sending a call, so blocked filesystem work cannot queue requests.
-  defp loop(state, busy_at_last_check) do
-    receive do
-      {:"$gen_call", from, {operation, deadline}} ->
-        case execute_before_deadline(operation, deadline, state) do
-          {:reply, result, state} ->
-            :atomics.put(state.slot, 1, 0)
-            GenServer.reply(from, result)
-            loop(state, false)
+  def handle_event({:call, from}, {operation, deadline}, phase, state)
+      when phase in [:open, :busy_suspected] do
+    case execute_before_deadline(operation, deadline, state) do
+      {:reply, result, next_state} ->
+        :atomics.put(next_state.slot, 1, @slot_free)
 
-          {:stop, result} ->
-            :atomics.put(state.slot, 1, 2)
-            Registry.unregister(@registry, state.key)
-            GenServer.reply(from, result)
-            exit(:normal)
-        end
-    after
-      @idle_check_ms ->
-        # A caller can die between taking the slot and sending the call.
-        # Retire an abandoned writer so the next open can recover it.
-        busy = :atomics.get(state.slot, 1) == 1
-        if busy and busy_at_last_check, do: exit(:normal)
-        loop(state, busy)
+        {:next_state, :open, next_state,
+         [{:reply, from, result}, {:state_timeout, @idle_check_ms, :idle_check}]}
+
+      {:stop, result} ->
+        :atomics.put(state.slot, 1, @slot_closed)
+        Registry.unregister(@registry, state.key)
+        {:stop_and_reply, :normal, {:reply, from, result}}
     end
+  end
+
+  # A caller can die between taking the slot and sending the call.
+  # Retire an abandoned writer after two consecutive busy idle checks.
+  def handle_event(:state_timeout, :idle_check, :open, state) do
+    if :atomics.get(state.slot, 1) == @slot_busy do
+      {:next_state, :busy_suspected, state, {:state_timeout, @idle_check_ms, :idle_check}}
+    else
+      {:keep_state_and_data, {:state_timeout, @idle_check_ms, :idle_check}}
+    end
+  end
+
+  def handle_event(:state_timeout, :idle_check, :busy_suspected, state) do
+    if :atomics.get(state.slot, 1) == @slot_busy do
+      {:stop, :normal}
+    else
+      {:next_state, :open, state, {:state_timeout, @idle_check_ms, :idle_check}}
+    end
+  end
+
+  def handle_event(:info, _msg, _phase, _state) do
+    :keep_state_and_data
+  end
+
+  @impl true
+  def format_status(status) do
+    Map.merge(status, %{data: :redacted, log: []})
   end
 
   defp execute_before_deadline(operation, deadline, state) do

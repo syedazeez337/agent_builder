@@ -324,7 +324,26 @@ defmodule AB.Agent.Engine do
         snapshot["limits"]["context_tokens"]
   end
 
-  defp estimate(value), do: div(IO.iodata_length(JSON.encode_to_iodata!(value)) + 3, 4)
+  defp estimate(value), do: div(approx_json_bytes(value) + 3, 4)
+
+  defp approx_json_bytes(nil), do: 4
+  defp approx_json_bytes(true), do: 4
+  defp approx_json_bytes(false), do: 5
+  defp approx_json_bytes(v) when is_binary(v), do: byte_size(v) + 2
+  defp approx_json_bytes(v) when is_integer(v), do: byte_size(Integer.to_string(v))
+  defp approx_json_bytes(v) when is_float(v), do: 12
+
+  defp approx_json_bytes(list) when is_list(list) do
+    Enum.reduce(list, 2, fn item, acc -> acc + approx_json_bytes(item) + 1 end)
+  end
+
+  defp approx_json_bytes(map) when is_map(map) do
+    Enum.reduce(map, 2, fn {k, v}, acc ->
+      acc + approx_json_bytes(k) + approx_json_bytes(v) + 2
+    end)
+  end
+
+  defp approx_json_bytes(_other), do: 8
 
   defp messages(snapshot, :turn) do
     summary = if snapshot["summary"], do: [["system", snapshot["summary"]]], else: []
@@ -379,14 +398,26 @@ defmodule AB.Agent.Engine do
 
   defp register_tools do
     Enum.reduce_while(@tools, :ok, fn module, :ok ->
-      case Registry.register(module) do
-        :ok ->
+      case Registry.fetch(module.name()) do
+        {:ok, %{module: ^module}} ->
           {:cont, :ok}
 
-        {:error, :duplicate_tool} ->
-          case Registry.fetch(module.name()) do
-            {:ok, %{module: ^module}} -> {:cont, :ok}
-            _ -> {:halt, {:error, :tool_registration_failed}}
+        {:ok, _other} ->
+          {:halt, {:error, :tool_registration_failed}}
+
+        {:error, :not_found} ->
+          case Registry.register(module) do
+            :ok ->
+              {:cont, :ok}
+
+            {:error, :duplicate_tool} ->
+              case Registry.fetch(module.name()) do
+                {:ok, %{module: ^module}} -> {:cont, :ok}
+                _ -> {:halt, {:error, :tool_registration_failed}}
+              end
+
+            {:error, _} = error ->
+              {:halt, error}
           end
 
         {:error, _} = error ->

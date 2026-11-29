@@ -52,7 +52,7 @@ defmodule AB.Forge.Telemetry do
           {:error, reason} ->
             metadata
             |> Map.put(:outcome, :error)
-            |> Map.put(:error_type, error_tag(reason))
+            |> Map.put(:error_type, Telemetry.error_tag(reason))
         end
 
       Telemetry.execute([:ab, :forge, :request, :stop], %{duration: duration}, stop_meta)
@@ -77,8 +77,4 @@ defmodule AB.Forge.Telemetry do
       when is_list(event) and is_map(measurements) and is_map(metadata) do
     Telemetry.execute(event, measurements, metadata)
   end
-
-  defp error_tag(reason) when is_atom(reason), do: reason
-  defp error_tag({tag, _}) when is_atom(tag), do: tag
-  defp error_tag(_other), do: :error
 end

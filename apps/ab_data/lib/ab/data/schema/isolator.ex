@@ -248,28 +248,31 @@ defmodule AB.Data.Schema.Isolator do
   @impl GenServer
   def handle_info({:worker_ready, job_ref, worker_pid, task_sup}, state) do
     case Map.get(state.active, job_ref) do
-      %{status: :starting, from: from, deadline_ms: deadline_ms} = job ->
+      {:starting, %{from: from, deadline_ms: deadline_ms} = job} ->
         worker_mon = Process.monitor(worker_pid)
         Process.link(worker_pid)
 
-        updated_job = %{
-          job
-          | status: :running,
-            worker_pid: worker_pid,
-            worker_mon: worker_mon
-        }
+        running =
+          {:running,
+           %{
+             caller_mon: job.caller_mon,
+             starter: job.starter,
+             worker: {worker_pid, worker_mon},
+             timer_ref: job.timer_ref
+           }}
 
         state = %{
           state
-          | active: Map.put(state.active, job_ref, updated_job),
+          | active: Map.put(state.active, job_ref, running),
             monitors: Map.put(state.monitors, worker_mon, {:worker, job_ref})
         }
 
         if remaining_ms(deadline_ms) == 0 do
-          {:noreply, cancel_active_job(state, job_ref, :timeout)}
+          GenServer.reply(from, {:error, :timeout})
+          {:noreply, cancel_active_job(state, job_ref, nil)}
         else
           GenServer.reply(from, {:ok, worker_pid, {self(), task_sup}})
-          {:noreply, put_in(state.active[job_ref].from, nil)}
+          {:noreply, state}
         end
 
       _stale ->
@@ -280,8 +283,8 @@ defmodule AB.Data.Schema.Isolator do
 
   def handle_info({:starter_failed, job_ref, reason}, state) do
     case Map.get(state.active, job_ref) do
-      %{status: :starting} = job ->
-        if job.from, do: GenServer.reply(job.from, {:error, {:task_crashed, reason}})
+      {:starting, %{from: from}} ->
+        GenServer.reply(from, {:error, {:task_crashed, reason}})
         state = finish_active_job(state, job_ref)
         {:noreply, maybe_admit_next(state)}
 
@@ -292,7 +295,7 @@ defmodule AB.Data.Schema.Isolator do
 
   def handle_info({:job_timeout, job_ref}, state) do
     case Map.get(state.active, job_ref) do
-      %{status: status} when status in [:starting, :running] ->
+      {phase, _job} when phase in [:starting, :running] ->
         {:noreply, cancel_active_job(state, job_ref, :timeout)}
 
       _other ->
@@ -333,9 +336,16 @@ defmodule AB.Data.Schema.Isolator do
 
   @impl GenServer
   def terminate(_reason, state) do
-    for {_job_ref, job} <- state.active do
-      if is_pid(job.worker_pid), do: Process.exit(job.worker_pid, {:shutdown, :isolator_down})
-      if is_pid(job.starter_pid), do: Process.exit(job.starter_pid, :kill)
+    for {_job_ref, {_phase, job}} <- state.active do
+      case Map.get(job, :worker) do
+        {pid, _mon} -> Process.exit(pid, {:shutdown, :isolator_down})
+        nil -> :ok
+      end
+
+      case Map.get(job, :starter) do
+        {pid, _mon} -> Process.exit(pid, :kill)
+        nil -> :ok
+      end
     end
 
     :ok
@@ -388,18 +398,15 @@ defmodule AB.Data.Schema.Isolator do
       {starter_pid, starter_mon} = :proc_lib.spawn_opt(starter_fun, [:link, :monitor])
       timer_ref = Process.send_after(self(), {:job_timeout, job_ref}, remaining_ms(deadline_ms))
 
-      job = %{
-        job_ref: job_ref,
-        from: from,
-        caller_mon: caller_mon,
-        starter_pid: starter_pid,
-        starter_mon: starter_mon,
-        worker_pid: nil,
-        worker_mon: nil,
-        deadline_ms: deadline_ms,
-        timer_ref: timer_ref,
-        status: :starting
-      }
+      job =
+        {:starting,
+         %{
+           from: from,
+           caller_mon: caller_mon,
+           starter: {starter_pid, starter_mon},
+           deadline_ms: deadline_ms,
+           timer_ref: timer_ref
+         }}
 
       %{
         state
@@ -513,24 +520,29 @@ defmodule AB.Data.Schema.Isolator do
       nil ->
         state
 
-      job ->
+      {:starting, job} ->
         cancel_timer(job.timer_ref)
+        if notify_mode == :timeout, do: GenServer.reply(job.from, {:error, :timeout})
+        enter_terminating(state, job_ref, job.caller_mon, job.starter, nil)
 
-        if notify_mode == :timeout and job.from do
-          GenServer.reply(job.from, {:error, :timeout})
-        end
+      {:running, job} ->
+        cancel_timer(job.timer_ref)
+        {worker_pid, _worker_mon} = job.worker
+        Process.exit(worker_pid, :kill)
+        enter_terminating(state, job_ref, job.caller_mon, job.starter, job.worker)
 
-        if is_pid(job.worker_pid), do: Process.exit(job.worker_pid, :kill)
-
-        updated = %{job | status: :terminating, from: nil, timer_ref: nil}
-        state = %{state | active: Map.put(state.active, job_ref, updated)}
-
-        if is_nil(updated.starter_pid) and is_nil(updated.worker_pid) do
-          state |> finish_active_job(job_ref) |> maybe_admit_next()
-        else
-          state
-        end
+      {:terminating, _job} ->
+        state
     end
+  end
+
+  defp enter_terminating(state, job_ref, _caller_mon, nil, nil) do
+    state |> finish_active_job(job_ref) |> maybe_admit_next()
+  end
+
+  defp enter_terminating(state, job_ref, caller_mon, starter, worker) do
+    term_job = {:terminating, %{caller_mon: caller_mon, starter: starter, worker: worker}}
+    %{state | active: Map.put(state.active, job_ref, term_job)}
   end
 
   defp handle_caller_down(state, job_ref) do
@@ -538,15 +550,19 @@ defmodule AB.Data.Schema.Isolator do
       nil ->
         state
 
-      job ->
-        job = %{job | caller_mon: nil}
-        state = %{state | active: Map.put(state.active, job_ref, job)}
-
-        if job.status == :terminating do
+      {:terminating, job} ->
+        %{
           state
-        else
-          cancel_active_job(state, job_ref, nil)
-        end
+          | active: Map.put(state.active, job_ref, {:terminating, %{job | caller_mon: nil}})
+        }
+
+      {phase, job} ->
+        state = %{
+          state
+          | active: Map.put(state.active, job_ref, {phase, %{job | caller_mon: nil}})
+        }
+
+        cancel_active_job(state, job_ref, nil)
     end
   end
 
@@ -555,32 +571,29 @@ defmodule AB.Data.Schema.Isolator do
       nil ->
         state
 
-      job ->
-        job = %{job | starter_pid: nil, starter_mon: nil}
-        state = %{state | active: Map.put(state.active, job_ref, job)}
+      {:starting, job} ->
+        remaining = remaining_ms(job.deadline_ms)
 
-        cond do
-          job.status == :terminating and is_nil(job.worker_pid) ->
-            state |> finish_active_job(job_ref) |> maybe_admit_next()
+        error =
+          case reason do
+            {:shutdown, {:worker_exit, worker_reason, task_sup}} ->
+              worker_error(worker_reason, remaining, {self(), task_sup})
 
-          job.status == :starting ->
-            remaining = remaining_ms(job.deadline_ms)
+            _other ->
+              {:task_crashed, reason}
+          end
 
-            error =
-              case reason do
-                {:shutdown, {:worker_exit, worker_reason, task_sup}} ->
-                  worker_error(worker_reason, remaining, {self(), task_sup})
+        GenServer.reply(job.from, {:error, error})
+        state |> finish_active_job(job_ref) |> maybe_admit_next()
 
-                _other ->
-                  {:task_crashed, reason}
-              end
+      {:running, job} ->
+        %{state | active: Map.put(state.active, job_ref, {:running, %{job | starter: nil}})}
 
-            GenServer.reply(job.from, {:error, error})
-            state |> finish_active_job(job_ref) |> maybe_admit_next()
+      {:terminating, %{worker: nil}} ->
+        state |> finish_active_job(job_ref) |> maybe_admit_next()
 
-          true ->
-            state
-        end
+      {:terminating, job} ->
+        %{state | active: Map.put(state.active, job_ref, {:terminating, %{job | starter: nil}})}
     end
   end
 
@@ -589,18 +602,22 @@ defmodule AB.Data.Schema.Isolator do
       nil ->
         state
 
-      job ->
-        job = %{job | worker_pid: nil, worker_mon: nil}
-        state = %{state | active: Map.put(state.active, job_ref, job)}
+      {:running, %{starter: nil}} ->
+        state |> finish_active_job(job_ref) |> maybe_admit_next()
 
-        if is_nil(job.starter_pid) do
-          state |> finish_active_job(job_ref) |> maybe_admit_next()
-        else
-          cancel_timer(job.timer_ref)
-          state = demonitor_caller(state, job.caller_mon)
-          job = %{job | status: :terminating, from: nil, timer_ref: nil, caller_mon: nil}
-          %{state | active: Map.put(state.active, job_ref, job)}
-        end
+      {:running, job} ->
+        cancel_timer(job.timer_ref)
+        state = demonitor_caller(state, job.caller_mon)
+        enter_terminating(state, job_ref, nil, job.starter, nil)
+
+      {:terminating, %{starter: nil}} ->
+        state |> finish_active_job(job_ref) |> maybe_admit_next()
+
+      {:terminating, job} ->
+        %{state | active: Map.put(state.active, job_ref, {:terminating, %{job | worker: nil}})}
+
+      {:starting, _job} ->
+        state
     end
   end
 
@@ -609,15 +626,18 @@ defmodule AB.Data.Schema.Isolator do
       {nil, _active} ->
         state
 
-      {job, active} ->
-        cancel_timer(job.timer_ref)
+      {{_phase, job}, active} ->
+        cancel_timer(Map.get(job, :timer_ref))
         monitors = state.monitors
         monitors = demonitor_and_drop(monitors, job.caller_mon)
-        monitors = demonitor_and_drop(monitors, job.starter_mon)
-        monitors = demonitor_and_drop(monitors, job.worker_mon)
+        monitors = demonitor_and_drop(monitors, monitor_ref(Map.get(job, :starter)))
+        monitors = demonitor_and_drop(monitors, monitor_ref(Map.get(job, :worker)))
         %{state | active: active, monitors: monitors}
     end
   end
+
+  defp monitor_ref({_pid, mon}), do: mon
+  defp monitor_ref(nil), do: nil
 
   defp drop_waiter(state, job_ref, reply) do
     case Map.pop(state.waiter_map, job_ref) do

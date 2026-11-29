@@ -40,15 +40,7 @@ defmodule AB.Tools.Redact do
     "cookie"
   ]
 
-  @token_patterns [
-    ~r/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/,
-    ~r/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/,
-    ~r/\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
-    ~r/\bsk-ant-[A-Za-z0-9_-]{20,}\b/,
-    ~r/\bsk-[A-Za-z0-9_-]{20,}\b/,
-    ~r/\bAKIA[0-9A-Z]{16}\b/,
-    ~r/(?i)\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/
-  ]
+  @combined_token_regex ~r/(?:-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bsk-ant-[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9_-]{20,}\b|\bAKIA[0-9A-Z]{16}\b|(?i:\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}))/
 
   @typedoc "Source of literal secrets to redact."
   @type secret_source :: Context.t() | [String.t()]
@@ -86,8 +78,7 @@ defmodule AB.Tools.Redact do
     max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
     secrets = normalize_secrets(secrets_or_context)
 
-    redacted = redact_term(term, secrets)
-    {bounded, _bytes, _nodes} = bound_json(redacted, max_bytes, max_depth, max_nodes)
+    {bounded, _bytes, _nodes} = bound_and_redact(term, secrets, max_bytes, max_depth, max_nodes)
     bounded
   end
 
@@ -131,7 +122,7 @@ defmodule AB.Tools.Redact do
   end
 
   defp redact_term(value, secrets) when is_list(value) do
-    Enum.map(value, &redact_term(&1, secrets))
+    redact_list(value, secrets)
   end
 
   defp redact_term(value, secrets) when is_tuple(value) do
@@ -148,6 +139,14 @@ defmodule AB.Tools.Redact do
   end
 
   defp redact_term(value, _secrets), do: value
+
+  defp redact_list([], _secrets), do: []
+
+  defp redact_list([head | tail], secrets) do
+    [redact_term(head, secrets) | redact_list(tail, secrets)]
+  end
+
+  defp redact_list(improper_tail, secrets), do: redact_term(improper_tail, secrets)
 
   defp do_redact_string(text, secrets) do
     if String.valid?(text) do
@@ -168,9 +167,7 @@ defmodule AB.Tools.Redact do
   end
 
   defp replace_token_patterns(text) do
-    Enum.reduce(@token_patterns, text, fn pattern, acc ->
-      Regex.replace(pattern, acc, @replacement)
-    end)
+    Regex.replace(@combined_token_regex, text, @replacement)
   end
 
   defp sensitive_key?(key) when is_binary(key) do
@@ -181,14 +178,16 @@ defmodule AB.Tools.Redact do
   defp sensitive_key?(key) when is_atom(key), do: key |> Atom.to_string() |> sensitive_key?()
   defp sensitive_key?(_other), do: false
 
-  defp bound_json(_value, bytes, depth, nodes)
+  defp bound_and_redact(_value, _secrets, bytes, depth, nodes)
        when bytes <= 0 or depth < 0 or nodes <= 0 do
     {@truncated, 0, 0}
   end
 
-  defp bound_json(value, bytes, _depth, nodes) when is_binary(value) do
+  defp bound_and_redact(value, secrets, bytes, _depth, nodes) when is_binary(value) do
     if String.valid?(value) do
-      bounded = truncate_utf8(value, min(bytes, 512))
+      limit = min(bytes, 512)
+      redacted = redact_bounded_string(value, secrets, limit)
+      bounded = truncate_utf8(redacted, limit)
       {bounded, max(bytes - byte_size(bounded) - 1, 0), nodes - 1}
     else
       {@replacement, max(bytes - byte_size(@replacement) - 1, 0), nodes - 1}
@@ -197,42 +196,36 @@ defmodule AB.Tools.Redact do
 
   @max_journal_int 9_223_372_036_854_775_807
 
-  defp bound_json(value, bytes, _depth, nodes)
+  defp bound_and_redact(value, _secrets, bytes, _depth, nodes)
        when (is_integer(value) and value >= -@max_journal_int and value <= @max_journal_int) or
               is_float(value) or is_boolean(value) or is_nil(value) do
     {value, max(bytes - 1, 0), nodes - 1}
   end
 
-  defp bound_json(value, bytes, _depth, nodes) when is_atom(value) do
-    str = Atom.to_string(value)
+  defp bound_and_redact(value, secrets, bytes, _depth, nodes) when is_atom(value) do
+    str = value |> Atom.to_string() |> do_redact_string(secrets)
     bounded = truncate_utf8(str, min(bytes, 128))
     {bounded, max(bytes - byte_size(bounded) - 1, 0), nodes - 1}
   end
 
   @max_list_items 32
 
-  defp bound_json(value, bytes, depth, nodes) when is_list(value) do
+  defp bound_and_redact(value, secrets, bytes, depth, nodes) when is_list(value) do
     if depth == 0 do
       {@truncated, 0, nodes - 1}
     else
-      init = {[], bytes - 1, nodes - 1, @max_list_items}
-
-      {items, rem_bytes, rem_nodes, _left} =
-        Enum.reduce_while(value, init, fn
-          _item, {acc, b, n, left} when b <= 0 or n <= 0 or left <= 0 ->
-            next_b = max(b - byte_size(@truncated) - 1, 0)
-            {:halt, {[@truncated | acc], next_b, max(n - 1, 0), 0}}
-
-          item, {acc, b, n, left} ->
-            {bounded_item, nb, nn} = bound_json(item, b, depth - 1, n)
-            {:cont, {[bounded_item | acc], nb, nn, left - 1}}
-        end)
-
-      {Enum.reverse(items), rem_bytes, rem_nodes}
+      bound_list(value, secrets, bytes - 1, depth - 1, nodes - 1, @max_list_items, [])
     end
   end
 
-  defp bound_json(value, bytes, depth, nodes) when is_map(value) and not is_struct(value) do
+  defp bound_and_redact(%_{} = struct, secrets, bytes, depth, nodes) do
+    struct
+    |> Map.from_struct()
+    |> bound_and_redact(secrets, bytes, depth, nodes)
+  end
+
+  defp bound_and_redact(value, secrets, bytes, depth, nodes)
+       when is_map(value) and not is_struct(value) do
     if depth == 0 do
       {@truncated, 0, nodes - 1}
     else
@@ -243,19 +236,32 @@ defmodule AB.Tools.Redact do
         value
         |> Enum.flat_map(fn
           {k, v} when is_binary(k) ->
-            if String.valid?(k), do: [{truncate_utf8(k, 128), v}], else: []
+            if String.valid?(k) do
+              clean_k = k |> redact_bounded_string(secrets, 128) |> truncate_utf8(128)
+
+              if sensitive_key?(k) do
+                [{clean_k, {:redacted, @replacement}}]
+              else
+                [{clean_k, {:raw, v}}]
+              end
+            else
+              []
+            end
 
           _other ->
             []
         end)
-        |> Enum.sort_by(fn {k, v} -> {if(v == @replacement, do: 0, else: 1), k} end)
+        |> Enum.sort_by(fn {k, tagged} ->
+          priority = if match?({:redacted, _}, tagged), do: 0, else: 1
+          {priority, k}
+        end)
 
       {pairs, rem_bytes, rem_nodes} =
-        Enum.reduce_while(entries, {[], bytes - 1, nodes - 1}, fn {k, v}, {acc, b, n} ->
+        Enum.reduce_while(entries, {[], bytes - 1, nodes - 1}, fn {k, tagged}, {acc, b, n} ->
           key_cost = byte_size(k) + 1
 
           cond do
-            v == @replacement and b >= key_cost + byte_size(@replacement) and n > 0 ->
+            match?({:redacted, _}, tagged) and b >= key_cost + byte_size(@replacement) and n > 0 ->
               next_b = b - key_cost - byte_size(@replacement) - 1
               {:cont, {[{k, @replacement} | acc], max(next_b, 0), n - 1}}
 
@@ -263,7 +269,8 @@ defmodule AB.Tools.Redact do
               {:halt, {[{"_truncated", true} | acc], 0, 0}}
 
             true ->
-              {bounded_val, nb, nn} = bound_json(v, b - key_cost, depth - 1, n)
+              {:raw, v} = tagged
+              {bounded_val, nb, nn} = bound_and_redact(v, secrets, b - key_cost, depth - 1, n)
               {:cont, {[{k, bounded_val} | acc], nb, nn}}
           end
         end)
@@ -272,10 +279,75 @@ defmodule AB.Tools.Redact do
     end
   end
 
-  defp bound_json(value, bytes, _depth, nodes) do
-    rendered = inspect(value, limit: 20, printable_limit: 256)
+  defp bound_and_redact(value, secrets, bytes, _depth, nodes) do
+    rendered = value |> redact_term(secrets) |> inspect(limit: 20, printable_limit: 256)
     bounded = truncate_utf8(rendered, min(bytes, 256))
     {bounded, max(bytes - byte_size(bounded) - 1, 0), nodes - 1}
+  end
+
+  defp bound_list([], _secrets, bytes, _depth, nodes, _left, acc) do
+    {Enum.reverse(acc), bytes, nodes}
+  end
+
+  defp bound_list(_rest, _secrets, bytes, _depth, nodes, left, acc)
+       when bytes <= 0 or nodes <= 0 or left <= 0 do
+    next_b = max(bytes - byte_size(@truncated) - 1, 0)
+    {Enum.reverse([@truncated | acc]), next_b, max(nodes - 1, 0)}
+  end
+
+  defp bound_list([head | tail], secrets, bytes, depth, nodes, left, acc) do
+    {bounded_item, nb, nn} = bound_and_redact(head, secrets, bytes, depth, nodes)
+    bound_list(tail, secrets, nb, depth, nn, left - 1, [bounded_item | acc])
+  end
+
+  defp bound_list(improper_tail, secrets, bytes, depth, nodes, _left, acc) do
+    {bounded_tail, nb, nn} = bound_and_redact(improper_tail, secrets, bytes, depth, nodes)
+    {Enum.reverse([bounded_tail | acc]), nb, nn}
+  end
+
+  # Bound huge strings with a lookahead margin before running regex redaction so
+  # 1 MiB tool outputs do not get scanned in full when only 512 bytes are kept.
+  # If a PEM header appears near the prefix, redact the full string so the
+  # matching END block is replaced cleanly.
+  defp redact_bounded_string(text, secrets, limit) do
+    max_secret =
+      case secrets do
+        [longest | _] -> byte_size(longest)
+        [] -> 0
+      end
+
+    window = limit + max(max_secret, 256)
+
+    if byte_size(text) <= window do
+      do_redact_string(text, secrets)
+    else
+      prefix = take_utf8_prefix(text, window)
+
+      if :binary.match(prefix, "BEGIN ") != :nomatch do
+        do_redact_string(text, secrets)
+      else
+        do_redact_string(prefix, secrets)
+      end
+    end
+  end
+
+  defp take_utf8_prefix(text, limit) when byte_size(text) <= limit, do: text
+
+  defp take_utf8_prefix(text, limit) do
+    slice = binary_part(text, 0, limit)
+
+    if String.valid?(slice) do
+      slice
+    else
+      trim_partial_utf8(slice, limit - 1)
+    end
+  end
+
+  defp trim_partial_utf8(_slice, len) when len <= 0, do: ""
+
+  defp trim_partial_utf8(slice, len) do
+    candidate = binary_part(slice, 0, len)
+    if String.valid?(candidate), do: candidate, else: trim_partial_utf8(slice, len - 1)
   end
 
   defp truncate_utf8(text, limit) when byte_size(text) <= limit, do: text

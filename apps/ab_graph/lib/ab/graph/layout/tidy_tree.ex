@@ -10,7 +10,6 @@ defmodule AB.Graph.Layout.TidyTree do
   @behaviour AB.Graph.Layout
 
   alias AB.Graph
-  alias AB.Graph.Budget
   alias AB.Graph.Clustering
   alias AB.Graph.Geometry
   alias AB.Graph.Label
@@ -587,17 +586,9 @@ defmodule AB.Graph.Layout.TidyTree do
   defp validate_root_opt(r) when is_binary(r) and byte_size(r) > 0, do: {:ok, r}
   defp validate_root_opt(other), do: {:error, {:invalid_option, :root, other}}
 
-  defp validate_enum(key, value, allowed) do
-    if value in allowed, do: {:ok, value}, else: {:error, {:invalid_option, key, value}}
-  end
-
-  defp validate_pos_num(key, val) do
-    Budget.positive_float(val, @max_spacing, {:invalid_option, key, val})
-  end
-
-  defp validate_non_neg_num(key, val) do
-    Budget.bounded_float(val, 0, @max_spacing, {:invalid_option, key, val})
-  end
+  defp validate_enum(key, value, allowed), do: Layout.validate_enum(key, value, allowed)
+  defp validate_pos_num(key, val), do: Layout.validate_pos_num(key, val, @max_spacing)
+  defp validate_non_neg_num(key, val), do: Layout.validate_non_neg_num(key, val, @max_spacing)
 
   defp validate_bool(_key, val) when is_boolean(val), do: {:ok, val}
   defp validate_bool(key, val), do: {:error, {:invalid_option, key, val}}

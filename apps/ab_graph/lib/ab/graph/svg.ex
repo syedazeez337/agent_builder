@@ -579,14 +579,7 @@ defmodule AB.Graph.SVG do
   defp escape(text), do: Label.escape_xml(text)
 
   # Escapes XML delimiters without stripping characters (inputs are already validated).
-  defp escape_strict(text) when is_binary(text) do
-    text
-    |> String.replace("&", "&amp;")
-    |> String.replace("<", "&lt;")
-    |> String.replace(">", "&gt;")
-    |> String.replace("\"", "&quot;")
-    |> String.replace("'", "&#39;")
-  end
+  defp escape_strict(text) when is_binary(text), do: Label.escape_xml_bytes(text)
 
   defp fmt(num), do: Geometry.format_number(num)
 end
