@@ -2,11 +2,11 @@
 
 The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-11-28 23:40, two build lanes)
+## Current state (2026-11-29, two build lanes; repository made public by the owner)
 
-Main head is `6c02892`; the integrator checks post-merge CI on `main` after every merge and stops merging while it is red. Working model: Neon (`gemini-4-neon-medium`) and Codex (`gpt-6.2-sol`, medium) both build, each reviews the other; rubric and a two-round cap in `scripts/review-rung.ps1` and `docs/plan/parallel.md`. Milestone 1 focus; lanes E and F frozen.
+Main head `e12ef60`. The repository is public since 2026-11-29 (the owner chose this after GitHub Actions stopped for a billing limit on the private repository); a full-history scan found no real secrets (test fixtures use fake tokens).
 
-### Merged on `main` (head `6c02892`)
+### Merged on `main`
 
 | Rung | Issue | PR | App |
 | --- | --- | --- | --- |
@@ -14,27 +14,32 @@ Main head is `6c02892`; the integrator checks post-merge CI on `main` after ever
 | 1 Platform layer | #2 | #32 | `ab_platform` |
 | 2 Process runner | #3 | #40 | `ab_process` |
 | 3 Data and contracts | #4 | #38 | `ab_data` |
-| 4 Journal (interface #48, durable #51) | #5 | #48, #51 | `ab_journal` |
+| 4 Journal | #5 | #48, #51 | `ab_journal` |
 | 5 Observability and test harness | #6 | #36 | `ab_observe` |
+| 6 HTTP client | #7 | #55 | `ab_httpc` |
+| 7 Model provider (numes.ai, crowllm, failover) | #8 (open: owner live smoke) | #59 | `ab_provider` |
+| 8 Tools and security, interface only | #9 (open) | #61 | `ab_tools` |
+| 9 Workspace | #10 | #54 | `ab_workspace` |
+| 10 Native agent engine | #11 | #62 | `ab_agent` |
+| 12 Forge adapter | #13 | #64 | `ab_forge` |
 | 19 Explorer benchmark | #20 | #43 | `ab_bench` |
 | 22 Graph layout engine | #23 | #37 | `ab_graph` |
 
-Also merged on 2026-11-28: #46 (two lanes, rubric, two-round cap), #47 (main CI fix; closed #44, #45), #49 (functionality timeline). Open follow-ups: #42 (rung 19), #50 (rung 2).
+Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (ADR 0003, proposed). Open follow-ups: #42, #50, #53 (Windows launch cost, ADR 0003), #56 (ab_process Windows flake), #57 (ab_bench CI timing), #63 (release smoke readiness, ab_tools overload test).
 
-### In flight
+### Next
 
-**Rung 6, HTTP client** (`.worktrees/06-httpc`, not pushed, backups `refs/backup/06-httpc-20261128-*`). Narrowed to the owner-approved contract (stock Req on Finch, custom pool deleted). Natively green 96/96 on Windows and Linux. Codex round 1 (`06-httpc-review-codex-20261128-232240.md`): 12 Blockers, 2 Should-fixes; Neon is fixing them. Next: native checks, Codex round 2 (the last).
+- Rung 11 (harness plugins) and the rung 8 implementation (native tools), then rung 13 (minimal factory) for milestone 1.
+- Owner: run the provider live tests (numes.ai works; crowllm free tier was rate-limited) and a first `mix ab.agent run` on a scratch worktree.
+- Rung 14 parked on `origin/rung/14-http`.
 
-**Rung 9, workspace** (Codex building, `.worktrees/09-workspace`). Neon reviews.
+### Provider setup (owner)
 
-**Next:** rung 8 (Neon, after rung 6), rung 7 (after rung 6 merges), rung 12 (after rung 6).
+Keys live in the owner's local PowerShell SecretStore (`NUMES_API_KEY`, `CROWLLM_API_KEY`) and are loaded into env vars for one window only. Models: numes.ai `deepseek/deepseek-v4.1-flash:free` (works), crowllm `deepseek-v4-flash-0731:free` (valid id; 429 and slow at the time). crowllm returns 503 for an unknown model id.
 
-**Rung 14** parked on `origin/rung/14-http` (no PR).
 ### Known issues
 
 - `docs/architecture/` (overview PNG and SVG) is untracked and of unknown origin. Ask the owner.
-- `.worktrees/04-journal` folder may be left on disk (locked); delete it when free.
-- Deferred Should-fix: `build-rung.ps1 -Continue` passes the Codex follow-up as an argument, not stdin.
 ## Roles and rules (owner decisions)
 
 - **Claude** (Claude Code) is the orchestrator and integrator, and the only one who pushes and merges. Since 2026-11-23 evening (owner): Claude edits no product code at all, not even format fixes. It runs every native check and Linux run, routes exact failures to Neon, sends reviews to Codex, takes backup refs and keeps this runlog.
