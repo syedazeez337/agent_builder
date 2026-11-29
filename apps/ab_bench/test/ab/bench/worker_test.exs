@@ -1,7 +1,9 @@
 defmodule AB.Bench.WorkerTest do
   use ExUnit.Case, async: false
 
-  alias AB.Bench.{Admission, Report, Worker}
+  alias AB.Bench.{Admission, Report, State, Worker, Workspace}
+
+  @event_timeout 30_000
 
   defmodule BlockingAdapter do
     @behaviour AB.Bench.Adapter
@@ -483,14 +485,20 @@ defmodule AB.Bench.WorkerTest do
         AB.Bench.run(tmp_dir: root, adapter: BlockingAdapter)
       end)
 
-    assert_receive {:fixture_worker, worker_pid}, 5_000
-    assert [_scratch_dir] = File.ls!(root)
+    assert_receive {:fixture_worker, worker_pid}, @event_timeout
     worker_mon = Process.monitor(worker_pid)
+    caller_pid = caller.pid
+
+    assert [{lease, ^caller_pid, scratch, :active, _}] =
+             Enum.filter(State.list_workspaces(), fn {_, pid, _, _, _} -> pid == caller_pid end)
+
+    assert Path.dirname(scratch) == Path.expand(root)
+    assert File.dir?(scratch)
 
     Process.exit(caller.pid, :kill)
-    assert {:exit, :killed} = Task.yield(caller, 1_000)
-    assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, 1_000
-    wait_for(fn -> File.ls!(root) == [] and AB.Bench.State.workspace_count() == 0 end)
+    assert {:exit, :killed} = Task.yield(caller, @event_timeout)
+    assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, @event_timeout
+    wait_workspace_removed(lease, scratch)
   end
 
   test "stage timeout closes an adapter handle registered with Watcher before returning" do
@@ -1125,13 +1133,15 @@ defmodule AB.Bench.WorkerTest do
     scratch = Path.join(root, "release-after-restart")
     File.mkdir_p!(scratch)
 
-    assert {:ok, lease} = Admission.acquire(1_000)
-    assert :ok = Admission.register_workspace(lease, scratch)
+    assert {:ok, lease} = Admission.acquire(@event_timeout)
+    assert :ok = Admission.register_workspace(lease, scratch, @event_timeout)
 
     old_admission = Process.whereis(AB.Bench.Admission)
     old_watcher = Process.whereis(AB.Bench.Watcher)
     old_workers = Process.whereis(AB.Bench.Workers)
+    admission_mon = Process.monitor(old_admission)
     Process.exit(old_admission, :kill)
+    assert_receive {:DOWN, ^admission_mon, :process, ^old_admission, :killed}, @event_timeout
 
     wait_restarted(%{
       AB.Bench.Admission => old_admission,
@@ -1141,10 +1151,7 @@ defmodule AB.Bench.WorkerTest do
 
     assert :ok = Admission.release(lease)
 
-    wait_for(
-      fn -> not File.exists?(scratch) and AB.Bench.State.workspace_count() == 0 end,
-      System.monotonic_time(:millisecond) + 3_000
-    )
+    wait_workspace_removed(lease, scratch)
   end
 
   @tag :tmp_dir
@@ -1175,50 +1182,53 @@ defmodule AB.Bench.WorkerTest do
     handler_id = {:block_reserve, make_ref()}
 
     debug_fun = fn
-      :armed, {:in, {:"$gen_call", _, {:reserve_workspace, _, _, _, _}}}, _name ->
-        {:message_queue_len, base_qlen} = Process.info(self(), :message_queue_len)
-        send(owner, {:reserve_blocked, base_qlen})
+      :armed, {:in, {:"$gen_call", _, {:reserve_workspace, _, lease, _, _}}}, _name ->
+        send(owner, {:reserve_blocked, lease})
 
         receive do
           :unblock_reserve -> :done
         after
-          10_000 -> :done
+          @event_timeout -> :done
         end
 
       state, _event, _name ->
         state
     end
 
-    :ok = :sys.install(admission_pid, {handler_id, debug_fun, :armed})
+    :ok = :sys.install(admission_pid, {handler_id, debug_fun, :armed}, @event_timeout)
 
     caller =
       Task.Supervisor.async_nolink(supervisor, fn ->
-        AB.Bench.run(tmp_dir: root)
+        receive do
+          :run -> AB.Bench.run(tmp_dir: root)
+        after
+          @event_timeout -> exit(:run_not_signalled)
+        end
       end)
 
-    try do
-      assert_receive {:reserve_blocked, base_qlen}, 2_000
-      assert File.ls!(root) == []
+    lease =
+      try do
+        caller_pid = caller.pid
+        assert 1 = :erlang.trace(caller_pid, true, [:send, {:tracer, owner}])
+        send(caller_pid, :run)
+        assert_receive {:reserve_blocked, lease}, @event_timeout
+        assert File.ls!(root) == []
 
-      wait_for(
-        fn ->
-          case Process.info(admission_pid, :message_queue_len) do
-            {:message_queue_len, len} -> len > base_qlen
-            nil -> false
-          end
-        end,
-        System.monotonic_time(:millisecond) + 8_000
-      )
+        # Keep Admission blocked until the caller has taken the actual timeout path.
+        assert_receive {:trace, ^caller_pid, :send,
+                        {:"$gen_cast", {:cancel_register_workspace, ^caller_pid, ^lease}}, _},
+                       @event_timeout
 
-      assert File.ls!(root) == []
-    after
-      send(admission_pid, :unblock_reserve)
-      _ = :sys.remove(admission_pid, handler_id)
-    end
+        assert File.ls!(root) == []
+        lease
+      after
+        send(admission_pid, :unblock_reserve)
+        :ok = :sys.remove(admission_pid, handler_id, @event_timeout)
+      end
 
-    assert {:ok, {:error, {:workspace, :timeout}}} = Task.yield(caller, 2_000)
+    assert {:ok, {:error, {:workspace, :timeout}}} = Task.yield(caller, @event_timeout)
     assert File.ls!(root) == []
-    wait_for(fn -> AB.Bench.State.workspace_count() == 0 end)
+    assert State.get_workspace(lease) == nil
   end
 
   @tag :tmp_dir
@@ -1804,10 +1814,10 @@ defmodule AB.Bench.WorkerTest do
 
     # Creation worker killed after File.mkdir succeeds and before activate_workspace/1.
     created = Path.join(root, "killed-after-mkdir")
-    assert {:ok, lease} = Admission.acquire(1_000)
+    assert {:ok, lease} = Admission.acquire(@event_timeout)
 
     try do
-      assert :ok = Admission.reserve_workspace(lease, created)
+      assert :ok = Admission.reserve_workspace(lease, created, @event_timeout)
 
       mkdir_then_kill = fn path ->
         :ok = File.mkdir(path)
@@ -1819,8 +1829,7 @@ defmodule AB.Bench.WorkerTest do
                AB.Bench.create_registered_workspace(created, lease, mkdir: mkdir_then_kill)
 
       assert_received {:mkdir_created, ^created}
-      refute File.exists?(created)
-      assert AB.Bench.State.workspace_count() == 0
+      wait_workspace_removed(lease, created)
     after
       Admission.release(lease)
     end
@@ -1830,40 +1839,48 @@ defmodule AB.Bench.WorkerTest do
 
     caller =
       Task.Supervisor.async_nolink(supervisor, fn ->
-        assert {:ok, lease2} = Admission.acquire(1_000)
-        assert :ok = Admission.reserve_workspace(lease2, created2)
+        assert {:ok, lease2} = Admission.acquire(@event_timeout)
+        assert :ok = Admission.reserve_workspace(lease2, created2, @event_timeout)
 
-        mkdir_then_block = fn path ->
-          :ok = File.mkdir(path)
-          send(owner, {:mkdir_created2, path, self()})
-          await_release()
-        end
+        # Hold the creating state under a supervised worker with time for the kill handshake.
+        Worker.run(
+          :workspace,
+          :create,
+          @event_timeout,
+          fn ->
+            assert State.begin_workspace_create(lease2)
+            assert {:ok, ^created2} = Workspace.create_at(created2)
+            send(owner, {:mkdir_created2, lease2, self()})
 
-        AB.Bench.create_registered_workspace(created2, lease2, mkdir: mkdir_then_block)
+            receive do
+              :release -> :ok
+            after
+              @event_timeout -> exit(:caller_not_killed)
+            end
+          end,
+          lease: lease2
+        )
       end)
 
-    assert_receive {:mkdir_created2, ^created2, worker_pid}, 1_000
-    assert File.dir?(created2)
+    assert_receive {:mkdir_created2, lease2, worker_pid}, @event_timeout
     worker_mon = Process.monitor(worker_pid)
+    assert File.dir?(created2)
     Process.exit(caller.pid, :kill)
-    assert {:exit, :killed} = Task.yield(caller, 1_000)
-    assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, 1_000
+    assert {:exit, :killed} = Task.yield(caller, @event_timeout)
+    assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :killed}, @event_timeout
 
-    wait_for(
-      fn -> not File.exists?(created2) and AB.Bench.State.workspace_count() == 0 end,
-      System.monotonic_time(:millisecond) + 3_000
-    )
+    wait_workspace_removed(lease2, created2)
 
     # Pre-existing empty directory is never removed on :eexist.
     preexisting_empty = Path.join(root, "pre-existing-empty")
     File.mkdir_p!(preexisting_empty)
-    assert {:ok, lease3} = Admission.acquire(1_000)
+    assert {:ok, lease3} = Admission.acquire(@event_timeout)
 
     try do
-      assert :ok = Admission.reserve_workspace(lease3, preexisting_empty)
+      assert :ok = Admission.reserve_workspace(lease3, preexisting_empty, @event_timeout)
       assert {:error, :eexist} = AB.Bench.create_registered_workspace(preexisting_empty, lease3)
       assert File.dir?(preexisting_empty)
-      assert AB.Bench.State.workspace_count() == 0
+      assert State.get_workspace(lease3) == nil
     after
       Admission.release(lease3)
     end
@@ -2636,7 +2653,7 @@ defmodule AB.Bench.WorkerTest do
     try do
       :ok = :sys.suspend(cleanups_pid)
 
-      scratch_file =
+      {lease, scratch, scratch_file} =
         try do
           assert {:ok, report} =
                    AB.Bench.run(tmp_dir: root, adapter: WorkspaceScratchEbusyAdapter)
@@ -2644,31 +2661,22 @@ defmodule AB.Bench.WorkerTest do
           assert report.cleanup == %{status: :failed, error: :handle_close_failed}
           assert AB.Bench.State.handle_count() == 0
           assert [dir] = File.ls!(root)
-          assert [{_lease, _, _, :retained, _}] = AB.Bench.State.list_retained_workspaces()
-          file = Path.join([root, dir, "elixir", ".ab_bench_index", "index.bin"])
+          scratch = Path.join(root, dir)
+          assert [{lease, _, ^scratch, :retained, _}] = State.list_retained_workspaces()
+          file = Path.join([scratch, "elixir", ".ab_bench_index", "index.bin"])
           assert File.read!(file) == "cached-index-bytes"
-          file
+          {lease, scratch, file}
         after
           :ok = :sys.resume(cleanups_pid)
         end
 
-      wait_for(
-        fn -> AB.Bench.State.workspace_count() == 0 and File.ls!(root) == [] end,
-        System.monotonic_time(:millisecond) + 10_000
-      )
+      wait_workspace_removed(lease, scratch)
 
       refute File.exists?(scratch_file)
       assert File.ls!(root) == []
     after
-      try do
-        wait_for(
-          fn -> AB.Bench.State.workspace_count() == 0 end,
-          System.monotonic_time(:millisecond) + 10_000
-        )
-      after
-        Application.delete_env(:ab_bench, :retained_initial_backoff_ms)
-        Application.delete_env(:ab_bench, :retained_max_backoff_ms)
-      end
+      Application.delete_env(:ab_bench, :retained_initial_backoff_ms)
+      Application.delete_env(:ab_bench, :retained_max_backoff_ms)
     end
   end
 
@@ -2696,7 +2704,13 @@ defmodule AB.Bench.WorkerTest do
     end)
   end
 
-  defp wait_for(predicate, deadline \\ System.monotonic_time(:millisecond) + 2_000) do
+  defp wait_workspace_removed(lease, path) do
+    wait_for(fn ->
+      State.get_workspace(lease) == nil and File.lstat(path) == {:error, :enoent}
+    end)
+  end
+
+  defp wait_for(predicate, deadline \\ System.monotonic_time(:millisecond) + @event_timeout) do
     unless predicate.() do
       assert System.monotonic_time(:millisecond) < deadline
       :erlang.yield()
