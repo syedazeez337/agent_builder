@@ -1,0 +1,4 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Partial"},"finish_reason":null}]}
+
+data: {"error":{"type":"invalid_request_error","message":"a remote message that must never reach telemetry"}}
+

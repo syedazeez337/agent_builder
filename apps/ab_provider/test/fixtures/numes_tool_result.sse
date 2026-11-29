@@ -1,0 +1,10 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Berlin is "},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"18 C."},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":4,"cost":0.000021,"cost_details":{"upstream_inference_cost":0.00002}}}
+
+data: [DONE]
+
