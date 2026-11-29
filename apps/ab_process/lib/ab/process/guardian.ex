@@ -117,7 +117,7 @@ defmodule AB.Process.Guardian do
 
   defp invalid_configuration(state, reason) do
     report(reason)
-    {:noreply, %{state | phase: :configuration_error}}
+    {:noreply, %{state | phase: :configuration_error, config_error: reason}}
   end
 
   defp start_attempt(state) do

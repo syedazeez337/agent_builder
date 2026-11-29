@@ -102,25 +102,29 @@ defmodule AB.Tools.Policy do
   """
   @spec new_role(keyword()) :: {:ok, Role.t()} | {:error, term()}
   def new_role(opts) when is_list(opts) do
-    name = Keyword.get(opts, :name)
-    allowed_tools = Keyword.get(opts, :allowed_tools, [])
-    allowed_effects = Keyword.get(opts, :allowed_effects, [])
-    path_scopes = Keyword.get(opts, :path_scopes, [])
-    allowed_credentials = Keyword.get(opts, :allowed_credentials, [])
+    if not Keyword.keyword?(opts) do
+      {:error, {:invalid_role, :expected_keyword_list}}
+    else
+      name = Keyword.get(opts, :name)
+      allowed_tools = Keyword.get(opts, :allowed_tools, [])
+      allowed_effects = Keyword.get(opts, :allowed_effects, [])
+      path_scopes = Keyword.get(opts, :path_scopes, [])
+      allowed_credentials = Keyword.get(opts, :allowed_credentials, [])
 
-    with :ok <- validate_role_name(name),
-         {:ok, tools} <- normalize_tools(allowed_tools),
-         {:ok, effects} <- normalize_effects(allowed_effects),
-         {:ok, scopes} <- normalize_path_scopes(path_scopes),
-         {:ok, creds} <- normalize_credentials(allowed_credentials) do
-      {:ok,
-       %Role{
-         name: name,
-         allowed_tools: tools,
-         allowed_effects: effects,
-         path_scopes: scopes,
-         allowed_credentials: creds
-       }}
+      with :ok <- validate_role_name(name),
+           {:ok, tools} <- normalize_tools(allowed_tools),
+           {:ok, effects} <- normalize_effects(allowed_effects),
+           {:ok, scopes} <- normalize_path_scopes(path_scopes),
+           {:ok, creds} <- normalize_credentials(allowed_credentials) do
+        {:ok,
+         %Role{
+           name: name,
+           allowed_tools: tools,
+           allowed_effects: effects,
+           path_scopes: scopes,
+           allowed_credentials: creds
+         }}
+      end
     end
   end
 
@@ -136,13 +140,17 @@ defmodule AB.Tools.Policy do
   """
   @spec role(role_name(), keyword()) :: {:ok, Role.t()} | {:error, term()}
   def role(name, opts \\ []) when is_atom(name) and is_list(opts) do
-    case preset_defaults(name) do
-      {:ok, defaults} ->
-        merged = defaults |> Keyword.merge(opts) |> Keyword.put(:name, name)
-        new_role(merged)
+    if not Keyword.keyword?(opts) do
+      {:error, {:invalid_role, :expected_keyword_list}}
+    else
+      case preset_defaults(name) do
+        {:ok, defaults} ->
+          merged = defaults |> Keyword.merge(opts) |> Keyword.put(:name, name)
+          new_role(merged)
 
-      {:error, _reason} = error ->
-        error
+        {:error, _reason} = error ->
+          error
+      end
     end
   end
 
@@ -291,9 +299,13 @@ defmodule AB.Tools.Policy do
 
   defp normalize_path_scopes(scopes) when is_list(scopes) do
     Enum.reduce_while(scopes, {:ok, []}, fn scope, {:ok, acc} ->
-      case ABPath.normalize(scope) do
-        {:ok, normalized} -> {:cont, {:ok, [normalized | acc]}}
-        {:error, reason} -> {:halt, {:error, {:invalid_role, {:invalid_path_scope, reason}}}}
+      if is_binary(scope) and Path.type(scope) == :absolute do
+        case ABPath.normalize(scope) do
+          {:ok, normalized} -> {:cont, {:ok, [normalized | acc]}}
+          {:error, reason} -> {:halt, {:error, {:invalid_role, {:invalid_path_scope, reason}}}}
+        end
+      else
+        {:halt, {:error, {:invalid_role, {:invalid_path_scope, :not_absolute}}}}
       end
     end)
     |> case do
@@ -396,7 +408,11 @@ defmodule AB.Tools.Policy do
         {:error, :outside_root}
 
       :absolute ->
-        ABPath.normalize(path)
+        if has_parent_segment?(path) do
+          {:error, :outside_root}
+        else
+          ABPath.normalize(path)
+        end
 
       :volumerelative ->
         {:error, :invalid_path}
@@ -410,5 +426,11 @@ defmodule AB.Tools.Policy do
         _other -> false
       end
     end)
+  end
+
+  defp has_parent_segment?(path) do
+    path
+    |> String.split(["/", "\\"])
+    |> Enum.any?(&(&1 == ".."))
   end
 end
