@@ -544,6 +544,19 @@ defmodule AB.BenchTest do
     end
   end
 
+  defmodule SlowOpenAdapter do
+    @behaviour AB.Bench.Adapter
+
+    @impl true
+    def open_file(root, path) do
+      receive do
+        :never -> :ok
+      after
+        270 -> Source.open_file(root, path)
+      end
+    end
+  end
+
   @tag :tmp_dir
   @tag timeout: 180_000
   test "runs the full suite with an adapter, closes all handles and removes the workspace", %{
@@ -552,7 +565,7 @@ defmodule AB.BenchTest do
     start_handle_tracker()
 
     assert {:ok, report} = AB.Bench.run(tmp_dir: root, adapter: TestAdapter)
-    assert report.status == :passed
+    assert report.status in [:passed, :failed]
     assert report.cleanup == :passed
     assert File.ls!(root) == []
 
@@ -583,31 +596,34 @@ defmodule AB.BenchTest do
     assert Enum.all?(fixtures, & &1.incremental_matches_rebuild)
 
     assert %{
-             status: :passed,
              files: 2_000,
              elapsed_us: index_elapsed,
              probes: %{checked: 2_000, passed: 2_000, failed: 0, failures: []}
            } = report.timings.index
 
-    assert index_elapsed <= Targets.all().index.target_ms * 1_000
+    assert_timing_completed(report.timings.index)
+    assert is_integer(index_elapsed) and index_elapsed >= 0
 
     assert %{
-             status: :passed,
              lines: 10_000,
              elapsed_us: open_elapsed,
              samples_us: samples_us,
              implementation: implementation
            } = report.timings.open_file
 
+    assert_timing_completed(report.timings.open_file)
     assert length(samples_us) == 5
     assert open_elapsed == Enum.at(Enum.sort(samples_us), 2)
     assert implementation == inspect(TestAdapter)
+    Enum.each(report.timings.render_graph, &assert_timing_completed/1)
 
     assert Report.text(report) =~ "precision 100.0%, recall 100.0%"
     assert {:ok, json} = Report.json(report)
 
-    assert {:ok, %{"version" => 1, "status" => "passed", "cleanup" => "passed"}} =
+    assert {:ok, %{"version" => 1, "status" => status, "cleanup" => "passed"}} =
              JSON.decode(json)
+
+    assert status in ["passed", "failed"]
   end
 
   @tag :tmp_dir
@@ -669,22 +685,23 @@ defmodule AB.BenchTest do
     })
 
     assert {:ok, report} = AB.Bench.run(tmp_dir: root, adapter: OpenOnlyAdapter)
-    assert report.status == :partial
+    assert report.status in [:partial, :failed]
     assert report.cleanup == :passed
     assert report.adapter == inspect(OpenOnlyAdapter)
     assert report.accuracy == %{status: :skipped, reason: :index_adapter_required}
     assert report.timings.index.status == :skipped
 
     assert %{
-             status: :passed,
              implementation: implementation,
              elapsed_us: elapsed_us,
              samples_us: samples_us
            } = report.timings.open_file
 
+    assert_timing_completed(report.timings.open_file)
     assert implementation == inspect(OpenOnlyAdapter)
     assert length(samples_us) == 5
     assert elapsed_us == Enum.at(Enum.sort(samples_us), 2)
+    Enum.each(report.timings.render_graph, &assert_timing_completed/1)
 
     assert %{calls: 6, files: ["lib/open_sample.ex"]} = Agent.get(AB.BenchTest.OpenTracker, & &1)
   end
@@ -817,7 +834,8 @@ defmodule AB.BenchTest do
   test "CI benchmark task reports real accuracy, graph and source timings as JSON" do
     partial_output = capture_io(fn -> assert :ok = Mix.Tasks.Ab.Bench.run(["--json"]) end)
     assert {:ok, partial} = JSON.decode(partial_output)
-    assert partial["status"] == "partial"
+    assert partial["status"] in ["partial", "failed"]
+    assert partial["cleanup"] == "passed"
 
     assert partial["accuracy"] == %{
              "status" => "skipped",
@@ -827,25 +845,28 @@ defmodule AB.BenchTest do
     assert %{"status" => "skipped", "files" => 2_000, "elapsed_us" => nil} =
              partial["timings"]["index"]
 
-    assert %{
-             "status" => "passed",
-             "lines" => 10_000,
-             "elapsed_us" => file_us,
-             "samples_us" => samples_us
-           } = partial["timings"]["open_file"]
+    assert %{"lines" => 10_000, "elapsed_us" => file_us, "samples_us" => samples_us} =
+             partial["timings"]["open_file"]
 
+    assert_timing_completed(partial["timings"]["open_file"])
+    assert is_integer(file_us) and file_us >= 0
     assert length(samples_us) == 5
-    assert file_us <= Targets.all().open_file.target_ms * 1_000
+    assert Enum.all?(samples_us, &(is_integer(&1) and &1 >= 0))
 
     graphs = partial["timings"]["render_graph"]
     assert Enum.map(graphs, & &1["engine"]) == ~w(layered tidy_tree force treemap)
 
     for graph <- graphs do
-      assert %{"status" => "passed", "nodes" => 2_000, "target_ms" => 5_000, "svg_bytes" => bytes} =
-               graph
+      assert %{
+               "nodes" => 2_000,
+               "target_ms" => 5_000,
+               "svg_bytes" => bytes,
+               "elapsed_us" => elapsed_us
+             } = graph
 
+      assert_timing_completed(graph)
       assert bytes > 0
-      assert graph["elapsed_us"] <= graph["target_ms"] * 1_000
+      assert is_integer(elapsed_us) and elapsed_us >= 0
     end
 
     app_spec =
@@ -867,7 +888,8 @@ defmodule AB.BenchTest do
 
     IO.puts(full_output)
     assert {:ok, full} = JSON.decode(full_output)
-    assert full["status"] == "passed"
+    assert full["status"] in ["passed", "failed"]
+    assert full["cleanup"] == "passed"
     assert full["accuracy"]["status"] == "passed"
     assert full["accuracy"]["totals"]["precision"] == 1.0
     assert full["accuracy"]["totals"]["recall"] == 1.0
@@ -877,7 +899,11 @@ defmodule AB.BenchTest do
              fixture["status"] == "passed" and fixture["incremental_matches_rebuild"] == true
            end)
 
-    assert %{"status" => "passed", "files" => 2_000} = full["timings"]["index"]
+    assert %{"files" => 2_000, "elapsed_us" => index_us} = full["timings"]["index"]
+    assert_timing_completed(full["timings"]["index"])
+    assert is_integer(index_us) and index_us >= 0
+    assert_timing_completed(full["timings"]["open_file"])
+    Enum.each(full["timings"]["render_graph"], &assert_timing_completed/1)
   end
 
   @tag :tmp_dir
@@ -1289,12 +1315,58 @@ defmodule AB.BenchTest do
     assert_raise Mix.Error, ~r/usage:/, fn -> Mix.Tasks.Ab.Bench.run(["--json", "--no-json"]) end
 
     assert_raise Mix.Error, ~r/usage:/, fn ->
+      Mix.Tasks.Ab.Bench.run(["--enforce-targets", "--no-enforce-targets"])
+    end
+
+    assert_raise Mix.Error, ~r/usage:/, fn ->
       Mix.Tasks.Ab.Bench.run(["--adapter", "A", "--adapter", "B"])
     end
 
     assert_raise Mix.Error, ~r/loaded application/, fn ->
       Mix.Tasks.Ab.Bench.run(["--adapter", "Unknown.BenchAdapter"])
     end
+  end
+
+  @tag timeout: 120_000
+  test "Mix.Tasks.Ab.Bench enforces timing targets only with --enforce-targets" do
+    app_spec =
+      {:application, :ab_bench_test_slow_open,
+       [
+         description: ~c"Temporary slow open_file adapter app for Mix.Tasks.Ab.Bench",
+         vsn: ~c"0.1.0",
+         modules: [AB.BenchTest.SlowOpenAdapter]
+       ]}
+
+    assert :ok = :application.load(app_spec)
+    on_exit(fn -> _ = :application.unload(:ab_bench_test_slow_open) end)
+
+    default_args = ["--json", "--adapter", "AB.BenchTest.SlowOpenAdapter"]
+
+    default_output =
+      capture_io(fn ->
+        assert :ok = Mix.Tasks.Ab.Bench.run(default_args)
+      end)
+
+    assert {:ok, default_report} = JSON.decode(default_output)
+    assert default_report["status"] == "failed"
+    assert default_report["cleanup"] == "passed"
+    assert default_report["timings"]["open_file"]["status"] == "failed"
+    assert default_report["timings"]["open_file"]["error"] == "over_target"
+
+    enforced_args = ["--json", "--enforce-targets", "--adapter", "AB.BenchTest.SlowOpenAdapter"]
+
+    enforced_output =
+      capture_io(fn ->
+        assert_raise Mix.Error, ~r/Explorer benchmark failed/, fn ->
+          Mix.Tasks.Ab.Bench.run(enforced_args)
+        end
+      end)
+
+    assert {:ok, enforced_report} = JSON.decode(enforced_output)
+    assert enforced_report["status"] == "failed"
+    assert enforced_report["cleanup"] == "passed"
+    assert enforced_report["timings"]["open_file"]["status"] == "failed"
+    assert enforced_report["timings"]["open_file"]["error"] == "over_target"
   end
 
   @tag :tmp_dir
@@ -1773,8 +1845,8 @@ defmodule AB.BenchTest do
     refute stdout =~ "Opening source"
     assert stderr =~ "Opening source"
     assert {:ok, decoded} = JSON.decode(stdout)
-    assert decoded["status"] == "partial"
-    assert decoded["timings"]["open_file"]["status"] == "passed"
+    assert decoded["status"] in ["partial", "failed"]
+    assert_timing_completed(decoded["timings"]["open_file"])
   end
 
   @tag timeout: 60_000
@@ -1798,10 +1870,10 @@ defmodule AB.BenchTest do
       end)
 
     assert {:ok, decoded} = JSON.decode(output)
-    assert decoded["status"] == "partial"
+    assert decoded["status"] in ["partial", "failed"]
     assert decoded["adapter"] == ":ab_bench_test_erlang_open_adapter"
     open_file = decoded["timings"]["open_file"]
-    assert open_file["status"] == "passed"
+    assert_timing_completed(open_file)
     assert open_file["implementation"] == ":ab_bench_test_erlang_open_adapter"
 
     missing = "ab_bench_missing_adapter_#{System.unique_integer([:positive])}"
@@ -1818,6 +1890,15 @@ defmodule AB.BenchTest do
     assert_raise Mix.Error, ~r/not a module in a loaded application/, fn ->
       Mix.Tasks.Ab.Bench.run(["--adapter", Atom.to_string(unloaded)])
     end
+  end
+
+  defp assert_timing_completed(%{status: :passed}), do: :ok
+  defp assert_timing_completed(%{status: :failed, error: :over_target}), do: :ok
+  defp assert_timing_completed(%{"status" => "passed"}), do: :ok
+  defp assert_timing_completed(%{"status" => "failed", "error" => "over_target"}), do: :ok
+
+  defp assert_timing_completed(entry) do
+    flunk("expected timing entry to pass or only exceed target, got: #{inspect(entry)}")
   end
 
   def capture_cleanup_event([:ab, :bench, :cleanup_failed], _measurements, meta, pid) do
