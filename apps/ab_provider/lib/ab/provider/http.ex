@@ -3,9 +3,20 @@ defmodule AB.Provider.HTTP do
 
   alias AB.HTTPC
   alias AB.HTTPC.{Error, SSE.Event, Stream}
+  alias AB.Data.JSON
   alias AB.Observe.{Clock, Telemetry}
   alias AB.Provider.{Input, Request, Turn}
   alias AB.Provider.Error, as: ProviderError
+
+  @tls_verification_reasons [
+    :unknown_ca,
+    :bad_certificate,
+    :certificate_expired,
+    :certificate_unknown,
+    :unsupported_certificate,
+    :certificate_revoked,
+    :hostname_check_failed
+  ]
 
   @type decoder ::
           (Event.t(), term() ->
@@ -34,7 +45,7 @@ defmodule AB.Provider.HTTP do
 
         with {:ok, stream} <- open(request_opts, config, config.retries) do
           try do
-            consume(stream, config, turn, decode, protocol, 0, 0)
+            stream_outcome(consume(stream, config, turn, decode, protocol, 0, 0))
           after
             Stream.close(stream)
           end
@@ -69,7 +80,7 @@ defmodule AB.Provider.HTTP do
         "authentication_error" -> :authentication
         "invalid_request_error" -> :invalid_request
         "permission_error" -> :authentication
-        _ -> :server_error
+        _ -> in_band_status(error)
       end
 
     {:error,
@@ -77,9 +88,30 @@ defmodule AB.Provider.HTTP do
        type: type,
        reason: :provider_stream_error,
        status: 200,
-       retry_after_ms: retry
+       retry_after_ms: retry,
+       outcome: if(marked?(error, ["provider_unavailable"]), do: :not_processed)
      }}
   end
+
+  defp marked?(error, markers) do
+    nested =
+      case Map.get(error, "metadata") do
+        %{"error_type" => type} -> type
+        _ -> nil
+      end
+
+    Enum.any?([nested, Map.get(error, "code"), Map.get(error, "type")], &(&1 in markers))
+  end
+
+  defp in_band_status(%{"metadata" => %{"error_type" => type}})
+       when type in ["provider_overloaded", "account_capacity"], do: :overloaded
+
+  defp in_band_status(%{"code" => code}) when code in [408, 504], do: :timeout_unknown_outcome
+  defp in_band_status(%{"code" => code}) when code in [401, 403], do: :authentication
+  defp in_band_status(%{"code" => 429}), do: :rate_limited
+  defp in_band_status(%{"code" => 529}), do: :overloaded
+  defp in_band_status(%{"code" => code}) when code in 400..499, do: :invalid_request
+  defp in_band_status(_), do: :server_error
 
   defp options(opts) do
     timeout = Keyword.get(opts, :timeout_ms, 60_000)
@@ -197,6 +229,10 @@ defmodule AB.Provider.HTTP do
                     consume(stream, config, turn, decode, :finished, bytes, count)
                   end
 
+                {:error, %ProviderError{outcome: :not_processed} = error}
+                when turn.content != [] or not is_nil(turn.usage) ->
+                  {:error, %{error | outcome: :unknown}}
+
                 {:error, _} = error ->
                   error
               end
@@ -219,18 +255,44 @@ defmodule AB.Provider.HTTP do
     end
   end
 
-  defp map_open_error(%Error{type: :http_status, status: status, retry_after_ms: delay}) do
+  defp stream_outcome({:error, %ProviderError{outcome: nil} = error}),
+    do: {:error, %{error | outcome: :unknown}}
+
+  defp stream_outcome(result), do: result
+
+  defp map_open_error(%Error{
+         type: :http_status,
+         status: status,
+         retry_after_ms: delay,
+         body: body
+       }) do
+    rejection = gateway_rejection(status, body)
+
     type =
       case status do
         429 -> :rate_limited
         529 -> :overloaded
+        code when code in [408, 504] -> :timeout_unknown_outcome
         code when code in [401, 403] -> :authentication
         code when code in 400..499 -> :invalid_request
-        _ -> :server_error
+        _ -> rejection || :server_error
+      end
+
+    outcome =
+      cond do
+        type == :timeout_unknown_outcome -> :unknown
+        status in [401, 403, 404, 429, 503, 529] or not is_nil(rejection) -> :not_processed
+        true -> nil
       end
 
     {:error,
-     %ProviderError{type: type, reason: :http_status, status: status, retry_after_ms: delay}}
+     %ProviderError{
+       type: type,
+       reason: :http_status,
+       status: status,
+       retry_after_ms: delay,
+       outcome: outcome
+     }}
   end
 
   defp map_open_error(%Error{type: :invalid_request}), do: invalid(:http_request)
@@ -238,19 +300,51 @@ defmodule AB.Provider.HTTP do
   defp map_open_error(%Error{type: type, retry_after_ms: delay})
        when type in [:circuit_open, :overload, :rate_limited] do
     kind = if type == :rate_limited, do: :rate_limited, else: :overloaded
-    {:error, %ProviderError{type: kind, reason: type, retry_after_ms: delay}}
+
+    {:error,
+     %ProviderError{type: kind, reason: type, retry_after_ms: delay, outcome: :not_processed}}
   end
 
-  defp map_open_error(%Error{type: :tls}),
-    do: {:error, %ProviderError{type: :transport, reason: :tls}}
+  defp map_open_error(%Error{type: :tls, reason: reason}) do
+    if tls_verification_error?(reason) do
+      {:error, %ProviderError{type: :transport, reason: :tls, outcome: :not_processed}}
+    else
+      unknown(:tls_outcome_unknown)
+    end
+  end
 
   defp map_open_error(%Error{type: :transport, reason: reason})
-       when reason in [:econnrefused, :nxdomain, :ehostunreach, :enetunreach],
-       do: {:error, %ProviderError{type: :transport, reason: reason}}
+       when reason in [:econnrefused, :nxdomain],
+       do: {:error, %ProviderError{type: :transport, reason: reason, outcome: :not_processed}}
 
   defp map_open_error(%Error{type: :timeout}), do: unknown(:request_timeout)
   defp map_open_error(%Error{}), do: unknown(:response_unavailable)
 
+  defp gateway_rejection(status, body) when status in 500..599 and status != 504 do
+    case JSON.decode_object(body) do
+      {:ok, %{"error" => %{} = error}} ->
+        cond do
+          marked?(error, ["overloaded_error", "provider_overloaded"]) -> :overloaded
+          marked?(error, ["provider_unavailable"]) -> :server_error
+          true -> nil
+        end
+
+      _ ->
+        nil
+    end
+  end
+
+  defp gateway_rejection(_, _), do: nil
+
+  defp tls_verification_error?({:bad_cert, _}), do: true
+
+  # The HTTP client does not preserve Finch's connect/send phase for alerts.
+  defp tls_verification_error?({:tls_alert, _}), do: false
+
+  defp tls_verification_error?(reason),
+    do: reason in [:handshake_failure | @tls_verification_reasons]
+
   defp unknown(reason),
-    do: {:error, %ProviderError{type: :timeout_unknown_outcome, reason: reason}}
+    do:
+      {:error, %ProviderError{type: :timeout_unknown_outcome, reason: reason, outcome: :unknown}}
 end

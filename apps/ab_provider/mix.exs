@@ -16,12 +16,13 @@ defmodule AB.Provider.MixProject do
         {:ab_observe, in_umbrella: true},
         {:ab_httpc, in_umbrella: true},
         {:ab_platform, in_umbrella: true},
+        {:telemetry, "~> 1.3", manager: :mix, override: true},
         {:stream_data, "~> 1.2", only: :test}
       ]
     ]
   end
 
   def application do
-    [extra_applications: [:logger]]
+    [extra_applications: [:logger, :crypto], mod: {AB.Provider.Application, []}]
   end
 end

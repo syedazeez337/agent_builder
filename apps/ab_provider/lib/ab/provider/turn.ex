@@ -66,6 +66,7 @@ defmodule AB.Provider.Turn do
             measurements =
               usage
               |> Map.from_struct()
+              |> Map.delete(:provider_reported_cost)
               |> Map.reject(fn {_key, value} -> is_nil(value) end)
 
             Telemetry.execute([:ab, :provider, :turn, :usage], measurements, %{provider: provider})

@@ -11,14 +11,37 @@ defmodule AB.Provider.OpenAICompatible do
   @impl AB.Provider
   @spec turn(Request.t(), keyword()) :: AB.Provider.outcome()
   def turn(request, opts \\ []) do
+    # A call that selects a destination must also override the other inherited URL option.
+    opts =
+      if Keyword.has_key?(opts, :endpoint) or Keyword.has_key?(opts, :base_url) do
+        Keyword.merge([endpoint: nil, base_url: nil], opts)
+      else
+        opts
+      end
+
     HTTP.run(__MODULE__, request, opts, &build/2, &decode/2, {:choices, MapSet.new(), false})
+  end
+
+  @doc "Returns a CrowLLM failover target for the supplied model ID."
+  @spec crowllm_target(String.t()) :: AB.Provider.Failover.target()
+  def crowllm_target(model) do
+    {__MODULE__,
+     [
+       name: :crowllm,
+       base_url: "https://crowllm.com/v1",
+       api_key_env: "CROWLLM_API_KEY",
+       model: model,
+       max_tokens_field: "max_tokens",
+       include_usage: false
+     ]}
   end
 
   defp build(request, opts) do
     key = Keyword.get(opts, :api_key)
 
     if is_nil(key) or HTTP.valid_key?(key) do
-      with {:ok, effort} <- effort(request, opts),
+      with {:ok, endpoint} <- endpoint(opts),
+           {:ok, effort} <- effort(request, opts),
            include_usage when is_boolean(include_usage) <- Keyword.get(opts, :include_usage, true),
            max_tokens_field when max_tokens_field in ["max_tokens", "max_completion_tokens"] <-
              Keyword.get(opts, :max_tokens_field, "max_completion_tokens") do
@@ -42,7 +65,7 @@ defmodule AB.Provider.OpenAICompatible do
         headers = [{"content-type", "application/json"}, {"accept", "text/event-stream"}]
         headers = if key, do: [{"authorization", "Bearer " <> key} | headers], else: headers
 
-        {:ok, [url: Keyword.get(opts, :endpoint), headers: headers], Map.merge(payload, effort)}
+        {:ok, [url: endpoint, headers: headers], Map.merge(payload, effort)}
       else
         {:error, _} = error -> error
         _ -> HTTP.invalid(:invalid_chat_options)
@@ -51,6 +74,26 @@ defmodule AB.Provider.OpenAICompatible do
       HTTP.auth_error()
     end
   end
+
+  defp endpoint(opts) do
+    case Keyword.get(opts, :endpoint) do
+      nil -> chat_url(Keyword.get(opts, :base_url))
+      endpoint -> {:ok, endpoint}
+    end
+  end
+
+  defp chat_url(base_url) when is_binary(base_url) do
+    case URI.new(base_url) do
+      {:ok, %URI{query: nil, fragment: nil} = uri} ->
+        path = String.trim_trailing(uri.path || "", "/") <> "/chat/completions"
+        {:ok, URI.to_string(%{uri | path: path})}
+
+      _ ->
+        HTTP.invalid(:invalid_endpoint)
+    end
+  end
+
+  defp chat_url(_), do: HTTP.invalid(:invalid_endpoint)
 
   defp effort(%{reasoning_effort: nil}, _opts), do: {:ok, %{}}
 
@@ -102,9 +145,14 @@ defmodule AB.Provider.OpenAICompatible do
     cond do
       event.event == "error" ->
         case Event.decode_json_object(event) do
-          {:ok, %{"error" => error}} when is_map(error) -> HTTP.provider_error(error, event.retry)
-          {:ok, error} -> HTTP.provider_error(error, event.retry)
-          _ -> Turn.malformed()
+          {:ok, %{"error" => error} = payload} when is_map(error) ->
+            stream_error(error, payload, event.retry)
+
+          {:ok, error} ->
+            stream_error(error, error, event.retry)
+
+          _ ->
+            Turn.malformed()
         end
 
       Event.done_sentinel?(event) ->
@@ -122,8 +170,8 @@ defmodule AB.Provider.OpenAICompatible do
     end
   end
 
-  defp dispatch(%{"error" => error}, _, retry) when is_map(error),
-    do: HTTP.provider_error(error, retry)
+  defp dispatch(%{"error" => error} = payload, _, retry) when is_map(error),
+    do: stream_error(error, payload, retry)
 
   defp dispatch(%{"choices" => []} = payload, phase, _retry) do
     with {:ok, events} <- usage(Map.get(payload, "usage")), do: {:next, events, phase}
@@ -142,6 +190,9 @@ defmodule AB.Provider.OpenAICompatible do
       refused? = refused? or refusal_delta?
 
       case Map.get(choice, "finish_reason") do
+        "error" ->
+          HTTP.provider_error(%{}, nil)
+
         nil ->
           {:next, events, {:choices, next_seen, refused?}}
 
@@ -157,6 +208,31 @@ defmodule AB.Provider.OpenAICompatible do
   end
 
   defp dispatch(_, _, _), do: Turn.malformed()
+
+  defp stream_error(error, payload, retry) do
+    {:error, translated} = HTTP.provider_error(error, retry)
+
+    if translated.outcome == :not_processed and error_frame_has_output?(payload) do
+      {:error, %{translated | outcome: :unknown}}
+    else
+      {:error, translated}
+    end
+  end
+
+  defp error_frame_has_output?(%{"choices" => choices}) when is_list(choices) do
+    Enum.any?(choices, fn
+      %{"delta" => %{} = delta} ->
+        Enum.any?(["content", "refusal", "tool_calls", "function_call"], fn key ->
+          Map.get(delta, key) not in [nil, "", []]
+        end)
+
+      _ ->
+        true
+    end)
+  end
+
+  defp error_frame_has_output?(%{"choices" => _}), do: true
+  defp error_frame_has_output?(_), do: false
 
   defp text_events(delta) do
     case {Map.get(delta, "content"), Map.get(delta, "refusal")} do
@@ -239,16 +315,20 @@ defmodule AB.Provider.OpenAICompatible do
          true <-
            is_integer(written) and read >= 0 and written >= 0 and prompt >= read + written and
              completion >= 0 do
-      {:ok,
-       [
-         {:usage,
-          %{
-            input_tokens: prompt - read - written,
-            output_tokens: completion,
-            cache_read_tokens: read,
-            cache_write_tokens: written
-          }}
-       ]}
+      usage = %{
+        input_tokens: prompt - read - written,
+        output_tokens: completion,
+        cache_read_tokens: read,
+        cache_write_tokens: written
+      }
+
+      usage =
+        case Map.get(counts, "cost") do
+          cost when is_number(cost) and cost >= 0 -> Map.put(usage, :provider_reported_cost, cost)
+          _ -> usage
+        end
+
+      {:ok, [{:usage, usage}]}
     else
       _ -> Turn.malformed()
     end

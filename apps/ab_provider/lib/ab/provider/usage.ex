@@ -2,18 +2,20 @@ defmodule AB.Provider.Usage do
   @moduledoc """
   Cumulative mutually exclusive token counts. Cost is in integer nano-US dollars.
   A price table maps a model ID to a rate for each category in nano-US dollars
-  per token. Missing model prices leave cost unknown.
+  per token. Missing model prices leave cost unknown. Provider-reported cost
+  is an optional diagnostic in the provider's billing currency.
   """
 
   @fields [:input_tokens, :output_tokens, :cache_read_tokens, :cache_write_tokens]
-  defstruct Enum.map(@fields, &{&1, 0}) ++ [cost_nano_usd: nil]
+  defstruct Enum.map(@fields, &{&1, 0}) ++ [cost_nano_usd: nil, provider_reported_cost: nil]
 
   @type t :: %__MODULE__{
           input_tokens: non_neg_integer(),
           output_tokens: non_neg_integer(),
           cache_read_tokens: non_neg_integer(),
           cache_write_tokens: non_neg_integer(),
-          cost_nano_usd: non_neg_integer() | nil
+          cost_nano_usd: non_neg_integer() | nil,
+          provider_reported_cost: non_neg_integer() | float() | nil
         }
 
   @type rates :: %{
@@ -45,7 +47,7 @@ defmodule AB.Provider.Usage do
   @doc "Applies a partial cumulative usage update and calculates the cost."
   @spec update(t() | nil, map(), rates() | nil) :: {:ok, t()} | :error
   def update(previous, counts, rates) do
-    if Enum.all?(counts, fn {key, value} -> key in @fields and count?(value) end) do
+    if Enum.all?(counts, &valid_update?/1) do
       usage = struct!(previous || %__MODULE__{}, counts)
       cost = rates && Enum.sum_by(@fields, &(Map.fetch!(usage, &1) * Map.fetch!(rates, &1)))
       {:ok, %{usage | cost_nano_usd: cost}}
@@ -53,6 +55,9 @@ defmodule AB.Provider.Usage do
       :error
     end
   end
+
+  defp valid_update?({:provider_reported_cost, cost}), do: is_number(cost) and cost >= 0
+  defp valid_update?({key, value}), do: key in @fields and count?(value)
 
   defp count?(value), do: is_integer(value) and value >= 0
 end
