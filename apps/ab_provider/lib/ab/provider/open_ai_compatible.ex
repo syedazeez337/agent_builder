@@ -1,0 +1,267 @@
+defmodule AB.Provider.OpenAICompatible do
+  @moduledoc "Chat Completions adapter for streaming one text and function-tool choice."
+
+  @behaviour AB.Provider
+
+  alias AB.Data.JSON
+  alias AB.HTTPC.SSE.Event
+  alias AB.Provider.{HTTP, Request, Turn}
+
+  @doc "Streams one Chat Completions turn. Runtime options are described in the app README."
+  @impl AB.Provider
+  @spec turn(Request.t(), keyword()) :: AB.Provider.outcome()
+  def turn(request, opts \\ []) do
+    HTTP.run(__MODULE__, request, opts, &build/2, &decode/2, {:choices, MapSet.new(), false})
+  end
+
+  defp build(request, opts) do
+    key = Keyword.get(opts, :api_key)
+
+    if is_nil(key) or HTTP.valid_key?(key) do
+      with {:ok, effort} <- effort(request, opts),
+           include_usage when is_boolean(include_usage) <- Keyword.get(opts, :include_usage, true),
+           max_tokens_field when max_tokens_field in ["max_tokens", "max_completion_tokens"] <-
+             Keyword.get(opts, :max_tokens_field, "max_completion_tokens") do
+        payload = %{
+          "model" => request.model,
+          max_tokens_field => request.max_tokens,
+          "stream" => true,
+          "messages" => Enum.map(request.messages, &message/1)
+        }
+
+        payload =
+          if include_usage,
+            do: Map.put(payload, "stream_options", %{"include_usage" => true}),
+            else: payload
+
+        payload =
+          if request.tools == [],
+            do: payload,
+            else: Map.put(payload, "tools", Enum.map(request.tools, &tool/1))
+
+        headers = [{"content-type", "application/json"}, {"accept", "text/event-stream"}]
+        headers = if key, do: [{"authorization", "Bearer " <> key} | headers], else: headers
+
+        {:ok, [url: Keyword.get(opts, :endpoint), headers: headers], Map.merge(payload, effort)}
+      else
+        {:error, _} = error -> error
+        _ -> HTTP.invalid(:invalid_chat_options)
+      end
+    else
+      HTTP.auth_error()
+    end
+  end
+
+  defp effort(%{reasoning_effort: nil}, _opts), do: {:ok, %{}}
+
+  defp effort(request, opts) do
+    if request.model in Keyword.get(opts, :reasoning_models, []) and
+         request.reasoning_effort != :max do
+      {:ok, %{"reasoning_effort" => Atom.to_string(request.reasoning_effort)}}
+    else
+      HTTP.invalid(:unsupported_reasoning_effort)
+    end
+  end
+
+  defp message({:assistant, content}) do
+    {text, calls} = Enum.split_with(content, &is_binary/1)
+
+    message = %{
+      "role" => "assistant",
+      "content" => if(text == [], do: nil, else: Enum.join(text))
+    }
+
+    if calls == [] do
+      message
+    else
+      Map.put(message, "tool_calls", Enum.map(calls, &call/1))
+    end
+  end
+
+  defp message({:tool_result, id, text}),
+    do: %{"role" => "tool", "tool_call_id" => id, "content" => text}
+
+  defp message({role, text}), do: %{"role" => Atom.to_string(role), "content" => text}
+
+  defp call(%{"id" => id, "tool" => name, "arguments" => arguments}) do
+    %{
+      "id" => id,
+      "type" => "function",
+      "function" => %{"name" => name, "arguments" => JSON.encode!(arguments)}
+    }
+  end
+
+  defp tool(%{"name" => name, "description" => description, "input_schema" => schema}) do
+    %{
+      "type" => "function",
+      "function" => %{"name" => name, "description" => description, "parameters" => schema}
+    }
+  end
+
+  defp decode(event, phase) do
+    cond do
+      event.event == "error" ->
+        case Event.decode_json_object(event) do
+          {:ok, %{"error" => error}} when is_map(error) -> HTTP.provider_error(error, event.retry)
+          {:ok, error} -> HTTP.provider_error(error, event.retry)
+          _ -> Turn.malformed()
+        end
+
+      Event.done_sentinel?(event) ->
+        case phase do
+          {:await_done, stop} -> {:stop, [{:message_stop, stop}], :done}
+          _ -> Turn.malformed()
+        end
+
+      true ->
+        with {:ok, payload} <- Event.decode_json_object(event) do
+          dispatch(payload, phase, event.retry)
+        else
+          _ -> Turn.malformed()
+        end
+    end
+  end
+
+  defp dispatch(%{"error" => error}, _, retry) when is_map(error),
+    do: HTTP.provider_error(error, retry)
+
+  defp dispatch(%{"choices" => []} = payload, phase, _retry) do
+    with {:ok, events} <- usage(Map.get(payload, "usage")), do: {:next, events, phase}
+  end
+
+  defp dispatch(
+         %{"choices" => [%{"index" => 0, "delta" => delta} = choice]} = payload,
+         {:choices, seen, refused?},
+         _retry
+       )
+       when is_map(delta) do
+    with {:ok, text, refusal_delta?} <- text_events(delta),
+         {:ok, tools, next_seen} <- tool_events(Map.get(delta, "tool_calls"), seen),
+         {:ok, usage} <- usage(Map.get(payload, "usage")) do
+      events = text ++ tools ++ usage
+      refused? = refused? or refusal_delta?
+
+      case Map.get(choice, "finish_reason") do
+        nil ->
+          {:next, events, {:choices, next_seen, refused?}}
+
+        reason when is_binary(reason) ->
+          stops = next_seen |> Enum.sort() |> Enum.map(&{:tool_use_stop, &1})
+          stop = if refused? and reason == "stop", do: :refusal, else: stop_reason(reason)
+          {:next, events ++ stops, {:await_done, stop}}
+
+        _ ->
+          Turn.malformed()
+      end
+    end
+  end
+
+  defp dispatch(_, _, _), do: Turn.malformed()
+
+  defp text_events(delta) do
+    case {Map.get(delta, "content"), Map.get(delta, "refusal")} do
+      {text, refusal} when text in [nil, ""] and refusal in [nil, ""] ->
+        {:ok, [], false}
+
+      {text, refusal} when is_binary(text) and refusal in [nil, ""] ->
+        {:ok, [{:text_delta, text}], false}
+
+      {text, refusal} when text in [nil, ""] and is_binary(refusal) ->
+        {:ok, [{:text_delta, refusal}], true}
+
+      _ ->
+        Turn.malformed()
+    end
+  end
+
+  defp tool_events(nil, seen), do: {:ok, [], seen}
+
+  defp tool_events(calls, seen) when is_list(calls) do
+    Enum.reduce_while(calls, {:ok, [], seen}, fn call, {:ok, events, acc} ->
+      case tool_events_for_call(call, acc) do
+        {:ok, next_events, next_seen} ->
+          {:cont, {:ok, Enum.reverse(next_events, events), next_seen}}
+
+        {:error, _} = error ->
+          {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, events, next_seen} -> {:ok, Enum.reverse(events), next_seen}
+      error -> error
+    end
+  end
+
+  defp tool_events(_, _), do: Turn.malformed()
+
+  defp tool_events_for_call(%{"index" => index, "function" => function} = call, seen)
+       when is_integer(index) and index >= 0 and is_map(function) do
+    with true <- Map.get(call, "type", "function") in ["function", nil],
+         {:ok, args} <- argument_events(index, Map.get(function, "arguments")) do
+      if MapSet.member?(seen, index) do
+        if is_nil(Map.get(call, "id")) and is_nil(Map.get(function, "name")) do
+          {:ok, args, seen}
+        else
+          Turn.malformed()
+        end
+      else
+        {:ok,
+         [{:tool_use_start, index, Map.get(call, "id"), Map.get(function, "name"), nil} | args],
+         MapSet.put(seen, index)}
+      end
+    else
+      false -> Turn.malformed()
+      {:error, _} = error -> error
+    end
+  end
+
+  defp tool_events_for_call(_, _), do: Turn.malformed()
+
+  defp argument_events(_index, value) when value in [nil, ""], do: {:ok, []}
+
+  defp argument_events(index, value) when is_binary(value),
+    do: {:ok, [{:tool_input_delta, index, value}]}
+
+  defp argument_events(_, _), do: Turn.malformed()
+
+  defp usage(nil), do: {:ok, []}
+
+  defp usage(%{"prompt_tokens" => prompt, "completion_tokens" => completion} = counts)
+       when is_integer(prompt) and is_integer(completion) do
+    details = Map.get(counts, "prompt_tokens_details") || %{}
+    written = cache_count(Map.get(counts, "cache_creation_input_tokens"))
+
+    with %{} <- details,
+         read when is_integer(read) <-
+           cache_count(
+             Map.get(details, "cached_tokens", Map.get(counts, "prompt_cache_hit_tokens"))
+           ),
+         true <-
+           is_integer(written) and read >= 0 and written >= 0 and prompt >= read + written and
+             completion >= 0 do
+      {:ok,
+       [
+         {:usage,
+          %{
+            input_tokens: prompt - read - written,
+            output_tokens: completion,
+            cache_read_tokens: read,
+            cache_write_tokens: written
+          }}
+       ]}
+    else
+      _ -> Turn.malformed()
+    end
+  end
+
+  defp usage(_), do: Turn.malformed()
+
+  defp cache_count(nil), do: 0
+  defp cache_count(count), do: count
+
+  defp stop_reason("stop"), do: :end_turn
+  defp stop_reason("length"), do: :max_tokens
+  defp stop_reason("tool_calls"), do: :tool_use
+  defp stop_reason("content_filter"), do: :refusal
+  defp stop_reason(_), do: :unknown
+end

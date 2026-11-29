@@ -1,0 +1,6 @@
+event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":4}}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"a remote message that must never reach telemetry"}}
+

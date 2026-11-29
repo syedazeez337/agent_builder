@@ -1,0 +1,581 @@
+defmodule AB.Provider.AdapterTest do
+  use ExUnit.Case, async: true
+  use ExUnitProperties
+
+  alias AB.HTTPC.TestServer
+  alias AB.Observe.Clock.Test, as: TestClock
+  alias AB.Observe.Fault
+  alias AB.Observe.Telemetry.Collector
+  alias AB.Provider.{Anthropic, Error, OpenAICompatible, Request, Result, Usage}
+
+  @prices %{
+    "fixture-model" => %{
+      input_tokens: 10,
+      output_tokens: 20,
+      cache_read_tokens: 2,
+      cache_write_tokens: 15
+    }
+  }
+
+  for {adapter, fixture, index, tool_count} <- [
+        {Anthropic, "anthropic_tool.sse", 1, 1},
+        {OpenAICompatible, "openai_tool.sse", 0, 2}
+      ] do
+    @adapter adapter
+    @fixture fixture
+    @index index
+    @tool_count tool_count
+
+    test "#{inspect(adapter)} decodes split SSE and accounts for tool and cache tokens" do
+      body = fixture(@fixture)
+      receiver = self()
+      splits = split(body, [3, 15, 31, 70, 198, div(byte_size(body), 2)])
+
+      {server, opts} =
+        serve(fn request ->
+          send(receiver, {:request, request.method, request.body})
+          sse(splits)
+        end)
+
+      assert {:ok, %Result{stop_reason: :tool_use, content: ["Checking. " | calls], usage: usage}} =
+               @adapter.turn(
+                 request(),
+                 opts ++ [price_table: @prices, on_event: &send(receiver, &1)]
+               )
+
+      assert length(calls) == @tool_count
+      [call | _] = calls
+      assert call == %{"id" => "call_1", "tool" => "lookup", "arguments" => %{"city" => "Berlin"}}
+
+      assert %Usage{
+               input_tokens: 10,
+               output_tokens: 5,
+               cache_read_tokens: 3,
+               cache_write_tokens: 4,
+               cost_nano_usd: 266
+             } = usage
+
+      assert_received {:request, "POST", encoded}
+      assert %{"model" => "fixture-model", "stream" => true} = JSON.decode!(encoded)
+      assert_received {:text_delta, "Checking. "}
+      index = @index
+      assert_received {:tool_use_start, ^index, "call_1", "lookup"}
+      assert_received {:tool_input_delta, ^index, ~s({"city":)}
+      assert_received {:tool_input_delta, ^index, ~s("Berlin"})}
+      assert_received {:tool_use_stop, ^index, ^call}
+      assert_received {:usage, ^usage}
+      assert_received {:message_stop, :tool_use}
+      assert TestServer.request_count(server) == 1
+    end
+
+    test "#{inspect(adapter)} returns HTTP 429 with its retry-after and a bounded retry budget" do
+      {server, opts} =
+        serve(fn _ ->
+          {:response, 429, [{"retry-after", "2"}], fixture("rate_limit.json")}
+        end)
+
+      assert {:error, %Error{type: :rate_limited, status: 429, retry_after_ms: 2_000}} =
+               @adapter.turn(request(), Keyword.put(opts, :timeout_ms, 1_000))
+
+      assert TestServer.request_count(server) == 1
+    end
+
+    test "#{inspect(adapter)} retries rejected 429 and 529 responses before a successful stream" do
+      {server, opts} =
+        serve(fn
+          %{count: 1} -> {:response, 429, [{"retry-after", "0"}], fixture("rate_limit.json")}
+          %{count: 2} -> {:response, 529, [{"retry-after", "0"}], fixture("overloaded.json")}
+          _ -> sse([fixture(@fixture)])
+        end)
+
+      assert {:ok, %Result{}} = @adapter.turn(request(), Keyword.put(opts, :max_retries, 2))
+      assert TestServer.request_count(server) == 3
+    end
+
+    test "#{inspect(adapter)} does not retry a dropped response after sending the POST" do
+      {server, opts} =
+        serve(fn _ ->
+          {:stream, 200, [{"content-type", "text/event-stream"}], [{:chunk, ": ping\n\n"}, :drop]}
+        end)
+
+      assert {:error, %Error{type: :timeout_unknown_outcome}} = @adapter.turn(request(), opts)
+      assert TestServer.request_count(server) == 1
+    end
+
+    test "#{inspect(adapter)} does not retry a timeout after sending the POST" do
+      receiver = self()
+
+      {server, opts} =
+        serve(fn _ ->
+          {:stream, 200, [{"content-type", "text/event-stream"}], [{:await, receiver, :timeout}]}
+        end)
+
+      assert {:error, %Error{type: :timeout_unknown_outcome}} =
+               @adapter.turn(request(), Keyword.put(opts, :chunk_timeout_ms, 100))
+
+      assert TestServer.request_count(server) == 1
+    end
+  end
+
+  for {adapter, fixture, error_type} <- [
+        {Anthropic, "anthropic_error.sse", :overloaded},
+        {OpenAICompatible, "openai_error.sse", :invalid_request}
+      ] do
+    @adapter adapter
+    @failure_fixture fixture
+    @error_type error_type
+
+    test "#{inspect(adapter)} delivers an error event after HTTP 200 without retrying" do
+      {server, opts} = serve(fn _ -> sse([fixture(@failure_fixture)]) end)
+      receiver = self()
+      error_type = @error_type
+
+      assert {:error,
+              %Error{type: ^error_type, reason: :provider_stream_error, status: 200} = error} =
+               @adapter.turn(request(), opts ++ [on_event: &send(receiver, &1)])
+
+      assert_received {:error, ^error}
+      refute_received {:message_stop, _}
+      assert TestServer.request_count(server) == 1
+    end
+  end
+
+  test "encodes Anthropic history, tool schemas, and configured effort" do
+    caller = self()
+
+    {_server, opts} =
+      serve(fn %{body: body} ->
+        send(caller, {:json, JSON.decode!(body)})
+        sse([fixture("anthropic_tool.sse")])
+      end)
+
+    assert {:ok, _} =
+             Anthropic.turn(tool_history(), opts ++ [reasoning_models: ["fixture-model"]])
+
+    assert_received {:json,
+                     %{
+                       "system" => "Use tools.",
+                       "output_config" => %{"effort" => "high"},
+                       "tools" => [%{"input_schema" => %{"type" => "object"}}],
+                       "messages" => [
+                         %{"role" => "user"},
+                         %{
+                           "role" => "assistant",
+                           "content" => [
+                             %{"type" => "text", "text" => "Checking"},
+                             %{"type" => "tool_use", "id" => "prior", "input" => %{}}
+                           ]
+                         },
+                         %{
+                           "role" => "user",
+                           "content" => [%{"type" => "tool_result", "tool_use_id" => "prior"}]
+                         }
+                       ]
+                     }}
+  end
+
+  test "encodes OpenAI-compatible tool history, function schemas, and configured effort" do
+    caller = self()
+
+    {_server, opts} =
+      serve(fn %{body: body} ->
+        send(caller, {:json, JSON.decode!(body)})
+        sse([fixture("openai_tool.sse")])
+      end)
+
+    assert {:ok, _} =
+             OpenAICompatible.turn(tool_history(), opts ++ [reasoning_models: ["fixture-model"]])
+
+    assert_received {:json,
+                     %{
+                       "reasoning_effort" => "high",
+                       "stream_options" => %{"include_usage" => true},
+                       "tools" => [
+                         %{
+                           "type" => "function",
+                           "function" => %{"parameters" => %{"type" => "object"}}
+                         }
+                       ],
+                       "messages" => [
+                         %{"role" => "system"},
+                         %{"role" => "user"},
+                         %{
+                           "role" => "assistant",
+                           "content" => "Checking",
+                           "tool_calls" => [
+                             %{
+                               "id" => "prior",
+                               "function" => %{"name" => "lookup", "arguments" => "{}"}
+                             }
+                           ]
+                         },
+                         %{"role" => "tool", "tool_call_id" => "prior", "content" => "found"}
+                       ]
+                     }}
+  end
+
+  test "rejects malformed SSE JSON and a clean EOF without a provider terminal marker" do
+    for adapter <- [Anthropic, OpenAICompatible] do
+      {_server, malformed} = serve(fn _ -> sse(["data: {\n\n"]) end)
+
+      assert {:error, %Error{type: :server_error, reason: :malformed_stream}} =
+               adapter.turn(request(), malformed)
+
+      {_server, truncated} = serve(fn _ -> sse([": ping\n\n"]) end)
+
+      assert {:error, %Error{type: :timeout_unknown_outcome, reason: :missing_message_stop}} =
+               adapter.turn(request(), truncated)
+    end
+  end
+
+  test "Anthropic completes a zero-argument tool without emitting an empty JSON delta" do
+    {_server, opts} = serve(fn _ -> sse([fixture("anthropic_empty_tool_input.sse")]) end)
+    receiver = self()
+
+    assert {:ok, %Result{content: [call], stop_reason: :tool_use}} =
+             Anthropic.turn(request(), opts ++ [on_event: &send(receiver, &1)])
+
+    assert call == %{"id" => "call_no_args", "tool" => "lookup", "arguments" => %{}}
+    assert_received {:tool_use_stop, 0, ^call}
+    refute_received {:tool_input_delta, 0, ""}
+  end
+
+  test "OpenAI-compatible streams normalize null cache counts in both usage formats" do
+    {_server, opts} = serve(fn _ -> sse([fixture("openai_null_cache_usage.sse")]) end)
+    receiver = self()
+
+    assert {:ok, %Result{usage: usage}} =
+             OpenAICompatible.turn(
+               request(),
+               opts ++ [price_table: @prices, on_event: &send(receiver, &1)]
+             )
+
+    assert usage == %Usage{input_tokens: 17, output_tokens: 5, cost_nano_usd: 270}
+    assert_received {:usage, ^usage}
+    assert_received {:usage, ^usage}
+  end
+
+  test "OpenAI-compatible empty text and refusal deltas leave content and stop reason intact" do
+    {_server, opts} = serve(fn _ -> sse([fixture("openai_empty_deltas.sse")]) end)
+    receiver = self()
+
+    assert {:ok, %Result{content: ["Done."], stop_reason: :end_turn}} =
+             OpenAICompatible.turn(request(), opts ++ [on_event: &send(receiver, &1)])
+
+    assert_received {:text_delta, "Done."}
+    refute_received {:text_delta, ""}
+  end
+
+  test "Anthropic encodes consecutive tool results in one ordered user message" do
+    receiver = self()
+
+    {_server, opts} =
+      serve(fn %{body: body} ->
+        send(receiver, {:messages, JSON.decode!(body)["messages"]})
+        sse([fixture("anthropic_empty_tool_input.sse")])
+      end)
+
+    first = %{"id" => "berlin", "tool" => "lookup", "arguments" => %{"city" => "Berlin"}}
+    second = %{"id" => "oslo", "tool" => "lookup", "arguments" => %{"city" => "Oslo"}}
+
+    messages = [
+      {:user, "Look up both cities."},
+      {:assistant, [first, second]},
+      {:tool_result, "berlin", "18 C"},
+      {:tool_result, "oslo", "12 C"}
+    ]
+
+    result = Anthropic.turn(%{request() | messages: messages}, opts)
+
+    assert_received {:messages,
+                     [
+                       %{"role" => "user"},
+                       %{
+                         "role" => "assistant",
+                         "content" => [%{"id" => "berlin"}, %{"id" => "oslo"}]
+                       },
+                       %{
+                         "role" => "user",
+                         "content" => [
+                           %{
+                             "type" => "tool_result",
+                             "tool_use_id" => "berlin",
+                             "content" => "18 C"
+                           },
+                           %{
+                             "type" => "tool_result",
+                             "tool_use_id" => "oslo",
+                             "content" => "12 C"
+                           }
+                         ]
+                       }
+                     ]}
+
+    assert {:ok, %Result{}} = result
+  end
+
+  test "both adapters reject an invalid reasoning model list before opening a stream" do
+    {server, opts} = serve(fn _ -> sse([fixture("openai_empty_deltas.sse")]) end)
+
+    for adapter <- [Anthropic, OpenAICompatible],
+        effort <- [nil, :high],
+        models <- [nil, "fixture-model", ["another-model" | :invalid_tail]] do
+      assert {:error, %Error{type: :invalid_request, reason: :unsupported_reasoning_effort}} =
+               adapter.turn(
+                 %{request() | reasoning_effort: effort},
+                 opts ++ [reasoning_models: models]
+               )
+    end
+
+    assert TestServer.request_count(server) == 0
+  end
+
+  test "retries a confirmed connection refusal on the monotonic clock" do
+    {server, opts} = serve(fn _ -> sse([fixture("anthropic_tool.sse")]) end)
+    ref = http_fault(server, :open, {:error, :econnrefused})
+    clock = start_supervised!(TestClock)
+    tasks = start_supervised!(Task.Supervisor)
+
+    task =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        Anthropic.turn(request(), opts ++ [clock: TestClock.clock(clock), timeout_ms: 1_000])
+      end)
+
+    assert :ok = TestClock.await_pending(clock, 1)
+    assert TestServer.request_count(server) == 0
+    assert :ok = TestClock.jump(clock, 3_600_000)
+    assert TestClock.pending(clock) == 1
+    assert TestServer.request_count(server) == 0
+    assert :ok = TestClock.advance(clock, 100)
+    assert {:ok, %Result{}} = Task.await(task, 2_000)
+    assert Fault.hits(ref) == 1
+    assert TestServer.request_count(server) == 1
+  end
+
+  test "isolates a crashed stream and leaves later turns usable" do
+    {server, opts} = serve(fn _ -> sse([fixture("openai_tool.sse")]) end)
+    ref = http_fault(server, :chunk, :kill)
+
+    assert {:error, %Error{type: :timeout_unknown_outcome}} =
+             OpenAICompatible.turn(request(), opts)
+
+    assert Fault.hits(ref) == 1
+    assert TestServer.request_count(server) == 1
+    assert {:ok, %Result{}} = OpenAICompatible.turn(request(), opts)
+    assert TestServer.request_count(server) == 2
+  end
+
+  test "bounds an incomplete SSE event" do
+    {server, opts} =
+      serve(fn _ -> sse(["data: " <> String.duplicate("a", 1024 * 1024) <> "\n\n"]) end)
+
+    assert {:error, %Error{type: :server_error, reason: :malformed_stream}} =
+             OpenAICompatible.turn(request(), opts)
+
+    assert TestServer.request_count(server) == 1
+  end
+
+  test "does not retry a rejected response without Retry-After" do
+    {server, opts} = serve(fn _ -> {:response, 529, [], fixture("overloaded.json")} end)
+
+    assert {:error, %Error{type: :overloaded, status: 529, retry_after_ms: nil}} =
+             Anthropic.turn(request(), opts)
+
+    assert TestServer.request_count(server) == 1
+  end
+
+  test "treats a connection closed before response headers as an unknown outcome" do
+    {server, opts} = serve(fn _ -> :close_immediately end)
+
+    assert {:error, %Error{type: :timeout_unknown_outcome}} =
+             Anthropic.turn(request(), opts)
+
+    assert TestServer.request_count(server) == 1
+  end
+
+  test "reports a streamed OpenAI refusal with no usage when it is omitted" do
+    {_server, opts} =
+      serve(fn _ ->
+        sse([
+          chat_event(%{"refusal" => "I cannot help with that."}, nil),
+          chat_event(%{}, "stop"),
+          "data: [DONE]\n\n"
+        ])
+      end)
+
+    assert {:ok,
+            %Result{content: ["I cannot help with that."], stop_reason: :refusal, usage: nil}} =
+             OpenAICompatible.turn(request(), opts)
+  end
+
+  test "never treats absent OpenAI tool arguments as an empty object" do
+    {_server, opts} =
+      serve(fn _ ->
+        sse([
+          chat_event(
+            %{
+              "tool_calls" => [
+                %{"index" => 0, "id" => "call", "function" => %{"name" => "lookup"}}
+              ]
+            },
+            nil
+          ),
+          chat_event(%{}, "tool_calls"),
+          "data: [DONE]\n\n"
+        ])
+      end)
+
+    assert {:error, %Error{type: :server_error, reason: :malformed_stream}} =
+             OpenAICompatible.turn(request(), opts)
+  end
+
+  test "keeps authorization and remote content out of provider telemetry" do
+    receiver = self()
+
+    {server, opts} =
+      serve(fn %{headers: headers} ->
+        send(
+          receiver,
+          {:authorization_received, headers["authorization"] == "Bearer fixture-key"}
+        )
+
+        sse([fixture("openai_error.sse")])
+      end)
+
+    ref =
+      Collector.attach(
+        [
+          [:ab, :provider, :turn, :run, :start],
+          [:ab, :provider, :turn, :run, :stop],
+          [:ab, :provider, :turn, :failure]
+        ],
+        filter: fn {_, _, metadata} ->
+          metadata[:rung] == 7 and metadata[:agent] == "fixture-telemetry-test"
+        end
+      )
+
+    on_exit(fn -> Collector.detach(ref) end)
+
+    assert {:error, %Error{type: :invalid_request}} =
+             AB.Observe.Log.with_context(%{agent: "fixture-telemetry-test"}, fn ->
+               OpenAICompatible.turn(request(), opts)
+             end)
+
+    assert_received {:authorization_received, true}
+    assert TestServer.request_count(server) == 1
+
+    events = Collector.flush(ref)
+    assert length(events) == 3
+    refute inspect(events) =~ "fixture-key"
+    refute inspect(events) =~ "a remote message"
+    refute inspect(events) =~ "Look up Berlin"
+  end
+
+  test "rejects malformed local message lists before making a POST" do
+    {server, opts} = serve(fn _ -> flunk("invalid request reached the server") end)
+
+    for messages <- [[{:user, "hello"} | :tail], [{:assistant, ["hello" | :tail]}]] do
+      assert {:error, %Error{type: :invalid_request}} =
+               OpenAICompatible.turn(%{request() | messages: messages}, opts)
+    end
+
+    assert TestServer.request_count(server) == 0
+  end
+
+  property "streamed tool JSON is reconstructed across arbitrary UTF-8 string boundaries" do
+    check all(
+            city <- string(:printable, max_length: 80),
+            split_at <- integer(0..100)
+          ) do
+      json = JSON.encode!(%{"city" => city})
+      {left, right} = String.split_at(json, split_at)
+
+      script = %{
+        "version" => 1,
+        "turns" => [
+          %{
+            "messages" => [["user", "Look up Berlin"]],
+            "events" => [
+              ["tool_use_start", 0, "call", "lookup"],
+              ["tool_input_delta", 0, left],
+              ["tool_input_delta", 0, right],
+              ["tool_use_stop", 0],
+              ["message_stop", "tool_use"]
+            ]
+          }
+        ]
+      }
+
+      assert {:ok, decoded} = AB.Provider.Mock.decode(JSON.encode!(script))
+
+      assert {:ok, %Result{content: [%{"arguments" => %{"city" => ^city}}]}} =
+               AB.Provider.Mock.turn(request(), script: decoded)
+    end
+  end
+
+  defp request do
+    %Request{
+      model: "fixture-model",
+      messages: [{:user, "Look up Berlin"}],
+      max_tokens: 32,
+      tools: [
+        %{
+          "name" => "lookup",
+          "description" => "Look up a city",
+          "input_schema" => %{"type" => "object"}
+        }
+      ]
+    }
+  end
+
+  defp tool_history do
+    call = %{"id" => "prior", "tool" => "lookup", "arguments" => %{}}
+
+    messages = [
+      {:system, "Use tools."},
+      {:user, "Look up Berlin"},
+      {:assistant, ["Checking", call]},
+      {:tool_result, "prior", "found"}
+    ]
+
+    %{request() | messages: messages, reasoning_effort: :high}
+  end
+
+  defp serve(handler) do
+    server = start_supervised!({TestServer, handler: handler})
+    {server, [endpoint: TestServer.info(server).url, api_key: "fixture-key"]}
+  end
+
+  defp http_fault(server, point, action) do
+    host = TestServer.info(server).host_key
+
+    ref =
+      Fault.inject([:ab_httpc, :stream, point], action,
+        scope: :global,
+        times: 1,
+        when: &(&1.host == host)
+      )
+
+    on_exit(fn -> Fault.clear(ref) end)
+    ref
+  end
+
+  defp fixture(name), do: File.read!(Path.join([__DIR__, "fixtures", name]))
+
+  defp chat_event(delta, reason) do
+    payload = %{"choices" => [%{"index" => 0, "delta" => delta, "finish_reason" => reason}]}
+    "data: " <> JSON.encode!(payload) <> "\n\n"
+  end
+
+  defp sse(chunks) do
+    {:stream, 200, [{"content-type", "text/event-stream"}],
+     Enum.map(chunks, &{:chunk, &1}) ++ [:done]}
+  end
+
+  defp split(body, offsets) do
+    offsets = [0 | offsets] ++ [byte_size(body)]
+
+    for [left, right] <- Enum.chunk_every(offsets, 2, 1, :discard),
+        do: binary_part(body, left, right - left)
+  end
+end

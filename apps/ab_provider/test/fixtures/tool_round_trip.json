@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "turns": [
+    {
+      "messages": [["user", "Look up Berlin"]],
+      "events": [
+        ["tool_use_start", 0, "lookup_1", "lookup"],
+        ["tool_input_delta", 0, "{\"city\":"],
+        ["tool_input_delta", 0, "\"Berlin\"}"],
+        ["tool_use_stop", 0],
+        ["usage", {"input_tokens": 8, "output_tokens": 6}],
+        ["message_stop", "tool_use"]
+      ]
+    },
+    {
+      "messages": [
+        ["user", "Look up Berlin"],
+        ["assistant", [{"id": "lookup_1", "tool": "lookup", "arguments": {"city": "Berlin"}}]],
+        ["tool_result", "lookup_1", "18 C"]
+      ],
+      "events": [
+        ["text_delta", "Berlin is "],
+        ["text_delta", "18 C."],
+        ["usage", {"input_tokens": 20, "output_tokens": 5}],
+        ["message_stop", "end_turn"]
+      ]
+    }
+  ]
+}

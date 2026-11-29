@@ -1,0 +1,10 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Done."},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":null},"cache_creation_input_tokens":null}}
+
+data: {"choices":[],"usage":{"prompt_tokens":17,"completion_tokens":5,"prompt_cache_hit_tokens":null,"cache_creation_input_tokens":null}}
+
+data: [DONE]
+
