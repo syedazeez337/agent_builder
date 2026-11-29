@@ -2,11 +2,11 @@
 
 The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-11-28 23:40, two build lanes)
+## Current state (2026-11-29, two build lanes; repository made public by the owner)
 
-Main head is `6c02892`; the integrator checks post-merge CI on `main` after every merge and stops merging while it is red. Working model: Neon (`gemini-4-neon-medium`) and Codex (`gpt-6.2-sol`, medium) both build, each reviews the other; rubric and a two-round cap in `scripts/review-rung.ps1` and `docs/plan/parallel.md`. Milestone 1 focus; lanes E and F frozen.
+Main head `e12ef60`. The repository is public since 2026-11-29 (the owner chose this after GitHub Actions stopped for a billing limit on the private repository); a full-history scan found no real secrets (test fixtures use fake tokens).
 
-### Merged on `main` (head `6c02892`)
+### Merged on `main`
 
 | Rung | Issue | PR | App |
 | --- | --- | --- | --- |
@@ -14,30 +14,35 @@ Main head is `6c02892`; the integrator checks post-merge CI on `main` after ever
 | 1 Platform layer | #2 | #32 | `ab_platform` |
 | 2 Process runner | #3 | #40 | `ab_process` |
 | 3 Data and contracts | #4 | #38 | `ab_data` |
-| 4 Journal (interface #48, durable #51) | #5 | #48, #51 | `ab_journal` |
+| 4 Journal | #5 | #48, #51 | `ab_journal` |
 | 5 Observability and test harness | #6 | #36 | `ab_observe` |
+| 6 HTTP client | #7 | #55 | `ab_httpc` |
+| 7 Model provider (numes.ai, crowllm, failover) | #8 (open: owner live smoke) | #59 | `ab_provider` |
+| 8 Tools and security, interface only | #9 (open) | #61 | `ab_tools` |
+| 9 Workspace | #10 | #54 | `ab_workspace` |
+| 10 Native agent engine | #11 | #62 | `ab_agent` |
+| 12 Forge adapter | #13 | #64 | `ab_forge` |
 | 19 Explorer benchmark | #20 | #43 | `ab_bench` |
 | 22 Graph layout engine | #23 | #37 | `ab_graph` |
 
-Also merged on 2026-11-28: #46 (two lanes, rubric, two-round cap), #47 (main CI fix; closed #44, #45), #49 (functionality timeline). Open follow-ups: #42 (rung 19), #50 (rung 2).
+Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (ADR 0003, proposed). Open follow-ups: #42, #50, #53 (Windows launch cost, ADR 0003), #56 (ab_process Windows flake), #57 (ab_bench CI timing), #63 (release smoke readiness, ab_tools overload test).
 
-### In flight
+### Next
 
-**Rung 6, HTTP client** (`.worktrees/06-httpc`, not pushed, backups `refs/backup/06-httpc-20261128-*`). Narrowed to the owner-approved contract (stock Req on Finch, custom pool deleted). Natively green 96/96 on Windows and Linux. Codex round 1 (`06-httpc-review-codex-20261128-232240.md`): 12 Blockers, 2 Should-fixes; Neon is fixing them. Next: native checks, Codex round 2 (the last).
+- Rung 11 (harness plugins) and the rung 8 implementation (native tools), then rung 13 (minimal factory) for milestone 1.
+- Owner: run the provider live tests (numes.ai works; crowllm free tier was rate-limited) and a first `mix ab.agent run` on a scratch worktree.
+- Rung 14 parked on `origin/rung/14-http`.
 
-**Rung 9, workspace** (Codex building, `.worktrees/09-workspace`). Neon reviews.
+### Provider setup (owner)
 
-**Next:** rung 8 (Neon, after rung 6), rung 7 (after rung 6 merges), rung 12 (after rung 6).
+Keys live in the owner's local PowerShell SecretStore (`NUMES_API_KEY`, `CROWLLM_API_KEY`) and are loaded into env vars for one window only. Models: numes.ai `deepseek/deepseek-v4.1-flash:free` (works), crowllm `deepseek-v4-flash-0731:free` (valid id; 429 and slow at the time). crowllm returns 503 for an unknown model id.
 
-**Rung 14** parked on `origin/rung/14-http` (no PR).
 ### Known issues
 
 - `docs/architecture/` (overview PNG and SVG) is untracked and of unknown origin. Ask the owner.
-- `.worktrees/04-journal` folder may be left on disk (locked); delete it when free.
-- Deferred Should-fix: `build-rung.ps1 -Continue` passes the Codex follow-up as an argument, not stdin.
 ## Roles and rules (owner decisions)
 
-- **Claude** (Claude Code) is the orchestrator and integrator, and the only one who pushes and merges. Since 2026-11-23 evening (owner): Claude edits no product code at all, not even format fixes. It runs every native check and Linux run, routes exact failures to Neon, sends reviews to Codex, takes backup refs and keeps this runlog.
+- **Claude** (Claude Code) is the orchestrator and integrator, and the only one who pushes and merges. Since 2026-11-23 evening (owner): Claude edits no product code at all, not even format fixes. It runs every native check and Linux run, routes exact failures to the building engine, sends each change to the other engine for review, takes backup refs and keeps this runlog.
 - **Neon** (agy, `gemini-4-neon-medium`) and **Codex** (`gpt-6.2-sol`, medium effort) both build, one lane each, since 2026-11-28 (owner). Each reviews the other's work.
 - Every change gets a review from a different model family than its author: Neon reviews Codex's changes and Codex reviews Neon's. Claude's own process and docs changes go to either. If one engine is unavailable, Claude reviews the other's work.
 - At most two review rounds per change, under the rubric in `scripts/review-rung.ps1`; after round 2 any remaining Blockers go to the owner.
@@ -49,7 +54,7 @@ Also merged on 2026-11-28: #46 (two lanes, rubric, two-round cap), #47 (main CI 
 
 ## How to resume
 
-1. Read this file and `docs/plan/parallel.md` (working model and review rules). Two lanes run in parallel, one per engine; at most three rungs in flight. Rungs 2 and 4 are merged. In flight: rung 6 (Neon, last review round next) and rung 9 (Codex). Then rung 8 (Neon), rung 7 and rung 12 (after rung 6). Rung 14 stays parked until milestone 1 lands.
+1. Read this file and `docs/plan/parallel.md` (working model and review rules). Two lanes run in parallel, one per engine; at most three rungs in flight. Next for milestone 1: the rung 8 implementation (native tools) and rung 11 (harness plugins), then rung 13 (minimal factory). Rung 14 stays parked until milestone 1 lands.
 2. Per change: builder round (`build-rung.ps1 -Engine neon|codex`, `-Continue` when the conversation is on the current account, else `-Task`), then integrator checks (Windows `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, app tests x3, and Linux x3 on `box-c40b62` with orphan checks), then a review by the other engine (`review-rung.ps1 -Engine <other>`; Codex gets the prompt on stdin, Neon gets it as an `agy -p` argument, so keep Neon's `-Context` short). Round 1 is a full review; after fixes, round 2 is `-Round 2 -PriorReview <round-1 file>`. If Blockers remain after round 2, stop and ask the owner.
 3. Merge: commit on the rung branch with `git commit -F <file>` (no `Co-Authored-By`), push with the token header, open or update the PR (`Closes #<rung+1>` only on the PR that completes the rung; an interface-only PR uses `Refs #<rung+1>`), wait for CI with a background `gh run watch <id> --interval 30 --exit-status`, then `gh pr merge N --squash --match-head-commit <sha>`. Pull `main`, delete the remote and local branch, remove the worktree.
 4. Update this runlog at the end of every session. After every merge, and whenever a rung starts, update the Timeline section in `README.md` (owner request, 2026-11-28): it tracks features and functionality in delivery order with a status for each step, not dates. Never run two `instabox` test runs at once. Never delete `box-c40b62`.
@@ -109,6 +114,13 @@ Also merged on 2026-11-28: #46 (two lanes, rubric, two-round cap), #47 (main CI 
 - macOS is only available through GitHub Actions. Push the branch and open a draft PR.
 
 ## Sessions
+
+### 2026-11-29 (Claude orchestrating; Neon and Codex both build and review each other)
+
+- Merged rung 2 (#40), rung 4 durable journal (#51), rung 9 workspace (#54), rung 6 HTTP client (#55), rung 7 provider with numes.ai, crowllm and failover (#59), rung 8 interface (#61), rung 10 agent engine (#62), rung 12 forge adapter (#64), the ab_bench flake fix (#58) and ADR 0003 (#60).
+- GitHub Actions stopped for a billing limit on the private repository; the owner made the repository public after a full-history secret scan found only fake test fixtures.
+- Owner set up provider keys in a local PowerShell SecretStore. Live: numes.ai `deepseek/deepseek-v4.1-flash:free` answers plain and tool turns; crowllm `deepseek-v4-flash-0731:free` is a valid id but was rate-limited and slow; crowllm answers 503 for an unknown model id.
+- Lessons: rungs 8 and 12 kept generating credential findings until the trust model was written down (the BEAM node is one trust domain; untrusted code runs only as OS processes without credentials) and the privileged-credential path was removed from tool dispatch; `instabox push` does not delete files removed locally, so stale files must be removed on the box.
 
 ### 2026-11-28 (Claude, review only; development still paused)
 
