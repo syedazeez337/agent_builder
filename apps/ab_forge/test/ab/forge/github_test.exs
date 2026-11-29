@@ -1225,7 +1225,7 @@ defmodule AB.Forge.GitHubTest do
   defp do_await_writer_idle!(writer, deadline) do
     state = :sys.get_state(writer)
 
-    if map_size(state.starting) == 0 and map_size(state.in_flight) == 0 do
+    if map_size(state.writes) == 0 do
       :ok
     else
       if System.monotonic_time(:millisecond) >= deadline do

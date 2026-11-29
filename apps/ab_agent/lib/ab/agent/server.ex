@@ -1,9 +1,17 @@
 defmodule AB.Agent.Server do
   @moduledoc false
-  use GenServer, restart: :transient, shutdown: 5_000
+  @behaviour :gen_statem
 
   alias AB.Agent.{Engine, Store}
   alias AB.Observe.Clock
+
+  @type stop_reason :: :cancelled | :deadline
+  @type phase ::
+          :booting
+          | {:booting_stopping, stop_reason()}
+          | :running
+          | {:stopping_wait_kill, stop_reason()}
+          | {:stopping_persist, stop_reason()}
 
   defstruct [
     :id,
@@ -15,13 +23,27 @@ defmodule AB.Agent.Server do
     :deadline,
     :timer,
     :task,
-    seq: 0,
-    phase: :boot,
-    stop: nil
+    seq: 0
   ]
 
+  def child_spec(args) do
+    %{
+      id: __MODULE__,
+      start: {__MODULE__, :start_link, [args]},
+      restart: :transient,
+      shutdown: 5_000,
+      type: :worker
+    }
+  end
+
   def via(id), do: {:via, Registry, {AB.Agent.Registry, id}}
-  def start_link({_, id, _} = args), do: GenServer.start_link(__MODULE__, args, name: via(id))
+
+  def start_link({_, id, _} = args) do
+    :gen_statem.start_link(via(id), __MODULE__, args, [])
+  end
+
+  @impl true
+  def callback_mode, do: :handle_event_function
 
   @impl true
   def init({root, id, %AB.Agent.Options{initial: initial, runtime: runtime}}) do
@@ -29,95 +51,125 @@ defmodule AB.Agent.Server do
     Process.flag(:trap_exit, true)
     Process.flag(:max_heap_size, %{size: 1_500_000, kill: true, error_logger: false})
     Logger.metadata(rung: 10, run_id: id)
-    {:ok, %__MODULE__{root: root, id: id, initial: initial, runtime: runtime}, {:continue, :work}}
+
+    data = %__MODULE__{root: root, id: id, initial: initial, runtime: runtime}
+    {:ok, :booting, data, {:next_event, :internal, :schedule}}
   end
 
   @impl true
-  def handle_continue(:work, state), do: schedule(state)
-
-  @impl true
-  def handle_call(:status, _from, state) do
+  def handle_event({:call, from}, :status, _phase, data) do
     value =
-      if state.snapshot,
-        do: Engine.status(state.snapshot),
+      if data.snapshot,
+        do: Engine.status(data.snapshot),
         else: %{status: :running, turns: 0, target: nil}
 
-    {:reply, {:ok, value}, state}
+    {:keep_state_and_data, {:reply, from, {:ok, value}}}
   end
 
-  def handle_call(:cancel, _from, state) do
-    {:reply, :ok, request_stop(state, :cancelled)}
+  def handle_event({:call, from}, :cancel, phase, data) do
+    case transition_stop(phase, data, :cancelled) do
+      {:next_state, next_phase, next_data, actions} ->
+        {:next_state, next_phase, next_data, [{:reply, from, :ok} | List.wrap(actions)]}
+
+      {:keep_state, next_data} ->
+        {:keep_state, next_data, {:reply, from, :ok}}
+    end
   end
 
-  @impl true
-  def handle_info({ref, response}, %{task: %Task{ref: ref}} = state) do
+  def handle_event(:info, :deadline, phase, data) do
+    transition_stop(phase, data, :deadline)
+  end
+
+  def handle_event(:internal, :schedule, phase, %{task: nil} = data) do
+    {:keep_state, %{data | task: spawn_worker(phase, data)}}
+  end
+
+  def handle_event(:internal, :schedule, _phase, _data) do
+    :keep_state_and_data
+  end
+
+  def handle_event(:info, {ref, response}, phase, %{task: %Task{ref: ref}} = data) do
     Process.demonitor(ref, [:flush])
-    worker_result(%{state | task: nil}, response)
+    handle_worker_result(phase, %{data | task: nil}, response)
   end
 
-  def handle_info(
+  def handle_event(
+        :info,
         {:DOWN, ref, :process, _, _},
-        %{task: %Task{ref: ref}, phase: :stopping} = state
+        {:stopping_wait_kill, reason},
+        %{task: %Task{ref: ref}} = data
       ) do
-    schedule(%{state | task: nil})
+    {:next_state, {:stopping_persist, reason}, %{data | task: nil},
+     {:next_event, :internal, :schedule}}
   end
 
-  def handle_info({:DOWN, ref, :process, _, _}, %{task: %Task{ref: ref}} = state) do
-    {:stop, :worker_lost, %{state | task: nil}}
+  def handle_event(
+        :info,
+        {:DOWN, ref, :process, _, _},
+        {:stopping_persist, _reason},
+        %{task: %Task{ref: ref}} = data
+      ) do
+    {:keep_state, %{data | task: nil}, {:next_event, :internal, :schedule}}
   end
 
-  def handle_info(:deadline, state), do: {:noreply, request_stop(state, :deadline)}
-  def handle_info(:work, state), do: schedule(state)
-  def handle_info({:EXIT, _, _}, state), do: {:noreply, state}
-  def handle_info(_, state), do: {:noreply, state}
-
-  defp request_stop(%{phase: :boot} = state, reason), do: %{state | stop: reason}
-  defp request_stop(%{phase: :stopping} = state, _reason), do: state
-
-  defp request_stop(%{phase: :running} = state, reason) do
-    if state.task, do: Process.exit(state.task.pid, :kill), else: send(self(), :work)
-    %{state | phase: :stopping, stop: reason}
+  def handle_event(:info, {:DOWN, ref, :process, _, _}, _phase, %{task: %Task{ref: ref}} = data) do
+    {:stop, :worker_lost, %{data | task: nil}}
   end
 
-  defp schedule(%{task: %Task{}} = state), do: {:noreply, state}
+  def handle_event(:info, {:EXIT, _, _}, _phase, _data), do: :keep_state_and_data
+  def handle_event(:info, _msg, _phase, _data), do: :keep_state_and_data
 
-  defp schedule(state) do
+  defp transition_stop(:booting, data, reason) do
+    {:next_state, {:booting_stopping, reason}, data, []}
+  end
+
+  defp transition_stop(:running, %{task: %Task{pid: pid}} = data, reason) do
+    Process.exit(pid, :kill)
+    {:next_state, {:stopping_wait_kill, reason}, data, []}
+  end
+
+  defp transition_stop(:running, %{task: nil} = data, reason) do
+    {:next_state, {:stopping_persist, reason}, data, {:next_event, :internal, :schedule}}
+  end
+
+  defp transition_stop(_already_stopping, data, _reason) do
+    {:keep_state, data}
+  end
+
+  defp spawn_worker(phase, data) do
     owner = self()
 
-    task =
-      Task.Supervisor.async(AB.Agent.Tasks, fn ->
-        Process.set_label({:ab_agent_step, state.id})
-        Process.flag(:max_heap_size, %{size: 2_000_000, kill: true, error_logger: false})
-        Logger.metadata(rung: 10, run_id: state.id)
+    Task.Supervisor.async(AB.Agent.Tasks, fn ->
+      Process.set_label({:ab_agent_step, data.id})
+      Process.flag(:max_heap_size, %{size: 2_000_000, kill: true, error_logger: false})
+      Logger.metadata(rung: 10, run_id: data.id)
 
-        try do
-          Store.with_work(state.id, fn ->
-            if Process.alive?(owner), do: work(state), else: {:error, :owner_stopped}
-          end)
-        rescue
-          _ -> exit(:agent_step_raised)
-        catch
-          _, _ -> exit(:agent_step_interrupted)
-        end
-      end)
-
-    {:noreply, %{state | task: task}}
+      try do
+        Store.with_work(data.id, fn ->
+          if Process.alive?(owner), do: work(phase, data), else: {:error, :owner_stopped}
+        end)
+      rescue
+        _ -> exit(:agent_step_raised)
+      catch
+        _, _ -> exit(:agent_step_interrupted)
+      end
+    end)
   end
 
-  defp work(%{phase: :boot} = state) do
-    Engine.boot(state.root, state.id, state.initial)
+  defp work(phase, data) when phase in [:booting] or elem(phase, 0) == :booting_stopping do
+    Engine.boot(data.root, data.id, data.initial)
     |> close_finished()
   end
 
-  defp work(%{phase: :running} = state) do
-    Engine.step(state.store, state.snapshot, state.seq, state.runtime, state.deadline)
+  defp work(:running, data) do
+    Engine.step(data.store, data.snapshot, data.seq, data.runtime, data.deadline)
     |> close_finished()
   end
 
-  defp work(%{phase: :stopping} = state) do
-    case Engine.stop(state.store, state.stop) do
-      {:error, reason} when reason in [:closed, :unavailable] ->
-        Engine.boot(state.root, state.id, nil) |> close_finished()
+  defp work({:stopping_persist, reason}, data) do
+    case Engine.stop(data.store, reason) do
+      {:error, err} when err in [:closed, :unavailable] ->
+        Engine.boot(data.root, data.id, nil) |> close_finished()
 
       result ->
         close_finished(result)
@@ -132,18 +184,23 @@ defmodule AB.Agent.Server do
 
   defp close_finished(response), do: response
 
-  defp worker_result(state, {:ok, store, snapshot, seq}) do
-    state = %{state | store: store, snapshot: snapshot, seq: seq}
+  defp handle_worker_result(phase, data, {:ok, store, snapshot, seq}) do
+    data = %{data | store: store, snapshot: snapshot, seq: seq}
 
     cond do
       snapshot["result"] ->
-        finish(state, Engine.status(snapshot))
+        finish(data, Engine.status(snapshot))
 
-      state.stop ->
-        schedule(%{state | phase: :stopping})
+      match?({:booting_stopping, _}, phase) ->
+        {:booting_stopping, reason} = phase
+        {:next_state, {:stopping_persist, reason}, data, {:next_event, :internal, :schedule}}
 
-      state.phase == :boot ->
-        clock = state.runtime.clock
+      match?({:stopping_wait_kill, _}, phase) ->
+        {:stopping_wait_kill, reason} = phase
+        {:next_state, {:stopping_persist, reason}, data, {:next_event, :internal, :schedule}}
+
+      phase == :booting ->
+        clock = data.runtime.clock
 
         remaining =
           min(
@@ -153,47 +210,55 @@ defmodule AB.Agent.Server do
 
         deadline = Clock.monotonic_time(clock) + remaining
         timer = Clock.send_after(clock, self(), :deadline, remaining)
-        schedule(%{state | phase: :running, deadline: deadline, timer: timer})
+        next_data = %{data | deadline: deadline, timer: timer}
+        {:next_state, :running, next_data, {:next_event, :internal, :schedule}}
 
       true ->
-        schedule(state)
+        {:keep_state, data, {:next_event, :internal, :schedule}}
     end
   end
 
-  defp worker_result(state, {:error, error}) do
+  defp handle_worker_result(phase, data, {:error, error}) do
     :telemetry.execute([:ab, :agent, :storage_error], %{count: 1}, %{
-      run_id: state.id,
-      phase: state.phase,
+      run_id: data.id,
+      phase: phase_tag(phase),
       reason: classify(error)
     })
 
-    if state.store do
+    if data.store do
       Task.Supervisor.start_child(AB.Agent.Tasks, fn ->
-        Store.exclusive(state.id, fn -> Store.close(state.store) end)
+        Store.exclusive(data.id, fn -> Store.close(data.store) end)
       end)
     end
 
-    result = Engine.result(state.snapshot || %{}, :journal_unavailable)
-    finish(state, %{result | reason: error})
+    result = Engine.result(data.snapshot || %{}, :journal_unavailable)
+    finish(data, %{result | reason: error})
   end
+
+  defp phase_tag(:booting), do: :boot
+  defp phase_tag({:booting_stopping, _}), do: :boot
+  defp phase_tag(:running), do: :running
+  defp phase_tag({:stopping_wait_kill, _}), do: :stopping
+  defp phase_tag({:stopping_persist, _}), do: :stopping
 
   defp classify(reason) when is_atom(reason), do: reason
   defp classify(_), do: :operation_failed
 
-  defp finish(state, result) do
-    if state.timer, do: Clock.cancel_timer(state.runtime.clock, state.timer)
+  defp finish(data, result) do
+    if data.timer, do: Clock.cancel_timer(data.runtime.clock, data.timer)
 
     :telemetry.execute([:ab, :agent, :finished], %{turns: result.turns, tokens: result.tokens}, %{
-      run_id: state.id,
+      run_id: data.id,
       status: result.status,
       reason: classify(result.reason)
     })
 
-    if state.runtime.notify, do: send(state.runtime.notify, {:ab_agent_result, state.id, result})
-    {:stop, :normal, state}
+    if data.runtime.notify, do: send(data.runtime.notify, {:ab_agent_result, data.id, result})
+    {:stop, :normal, data}
   end
 
   @impl true
-  def format_status(status),
-    do: Map.merge(status, %{state: :redacted, message: :redacted, log: []})
+  def format_status(status) do
+    Map.merge(status, %{data: :redacted, state: :redacted, log: []})
+  end
 end

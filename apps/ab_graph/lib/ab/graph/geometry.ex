@@ -203,13 +203,17 @@ defmodule AB.Graph.Geometry do
   def format_number(other), do: {:error, {:invalid_argument, :format_number, other}}
 
   defp trim_fraction(binary) do
-    case String.split(binary, ".", parts: 2) do
-      [whole, frac] ->
-        trimmed = String.trim_trailing(frac, "0")
-        if trimmed == "", do: whole, else: whole <> "." <> trimmed
+    len = byte_size(binary)
 
-      [whole] ->
-        whole
+    cond do
+      len >= 3 and binary_part(binary, len - 3, 3) == ".00" ->
+        binary_part(binary, 0, len - 3)
+
+      len >= 2 and :binary.at(binary, len - 1) == ?0 ->
+        binary_part(binary, 0, len - 1)
+
+      true ->
+        binary
     end
   end
 
