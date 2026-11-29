@@ -1,0 +1,331 @@
+defmodule AB.Agent.Options do
+  @moduledoc false
+
+  require Logger
+
+  alias AB.Agent.Gateway
+  alias AB.Agent.Files
+  alias AB.Observe.Clock
+  alias AB.Platform.Path, as: ScopedPath
+  alias AB.Provider.{Failover, OpenAICompatible}
+  alias AB.Tools.Redact
+
+  @gateways [
+    {"numes", "NUMES_API_KEY", "NUMES_MODEL"},
+    {"crowllm", "CROWLLM_API_KEY", "CROWLLM_MODEL"}
+  ]
+  @fallback_timeout_ms 20_000
+
+  @derive {Inspect, only: []}
+  defstruct [:initial, :runtime]
+
+  @limits [
+    max_turns: {32, 1_000},
+    max_tokens: {100_000, 100_000_000},
+    context_tokens: {16_000, 128_000},
+    wall_ms: {300_000, 86_400_000}
+  ]
+  @keys Keyword.keys(@limits) ++
+          ~w(root worktree task provider model instruction_files skill_files max_cost_nano_usd
+             clock notify on_event adapter provider_options)a
+
+  def prepare(opts) do
+    with true <- Keyword.keyword?(opts),
+         true <- Enum.all?(Keyword.keys(opts), &(&1 in @keys)),
+         clock = Keyword.get(opts, :clock, Clock.system()),
+         true <- valid_clock?(clock),
+         notify = Keyword.get(opts, :notify),
+         true <- is_nil(notify) or is_pid(notify),
+         callback = Keyword.get(opts, :on_event, fn _ -> :ok end),
+         true <- is_function(callback, 1),
+         adapter = Keyword.get(opts, :adapter),
+         true <- is_nil(adapter) or exports?(adapter, turn: 2),
+         provider_options = Keyword.get(opts, :provider_options, []),
+         true <- Keyword.keyword?(provider_options),
+         {timeouts, provider_options} <-
+           Keyword.pop(
+             provider_options,
+             :target_timeouts,
+             Application.get_env(:ab_agent, :target_timeouts, %{})
+           ),
+         true <- valid_target_timeouts?(timeouts) do
+      {:ok,
+       %__MODULE__{
+         runtime: %{
+           clock: clock,
+           notify: notify,
+           on_event: callback,
+           adapter: adapter,
+           provider_options: Keyword.delete(provider_options, :api_key),
+           target_timeouts: timeouts,
+           numes_endpoint:
+             endpoint_override("NUMES_ENDPOINT") || "https://api.numes.ai/api/v1/chat/completions",
+           crowllm_endpoint: endpoint_override("CROWLLM_ENDPOINT")
+         }
+       }}
+    else
+      false -> {:error, :invalid_options}
+    end
+  end
+
+  def with_initial(session, opts, root) do
+    with {:ok, snapshot} <- initial(opts, root, session.runtime) do
+      {:ok, %{session | initial: snapshot}}
+    end
+  end
+
+  def root(opts) do
+    default =
+      System.get_env("AB_AGENT_HOME") || Path.join(System.user_home!(), ".agent_builder/agent")
+
+    ScopedPath.normalize(Keyword.get(opts, :root, default))
+  end
+
+  defp location(opts, root) do
+    with {:ok, worktree} <- ScopedPath.normalize(Keyword.get(opts, :worktree)),
+         {:ok, false} <- ScopedPath.within?(worktree, root),
+         {:ok, _} <- Files.check(worktree, worktree, :directory) do
+      {:ok, worktree}
+    else
+      {:ok, true} -> {:error, :journal_within_worktree}
+      error -> error
+    end
+  end
+
+  defp initial(opts, root, runtime) do
+    task = Keyword.get(opts, :task)
+    provider = Keyword.get(opts, :provider, :mock)
+    instructions = configured_files(opts, :instruction_files)
+    skills = configured_files(opts, :skill_files)
+    cost = Keyword.get(opts, :max_cost_nano_usd)
+
+    with true <- text?(task, 16_384),
+         {:ok, model, failover_models} <- models(provider, opts),
+         true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
+         true <- paths?(instructions) and paths?(skills),
+         {:ok, limits} <- limits(opts),
+         {:ok, worktree} <- location(opts, root),
+         secrets = secrets(),
+         ^worktree <- Redact.redact_string(worktree, secrets),
+         ^model <- Redact.redact_string(model, secrets),
+         ^failover_models <- Redact.redact(failover_models, secrets),
+         expires_at = Clock.system_time(runtime.clock) + limits["wall_ms"],
+         {:ok, context} <- Files.instructions(worktree, instructions, skills, secrets) do
+      {:ok,
+       %{
+         "version" => 1,
+         "base" => context ++ [["user", Redact.redact_string(task, secrets)]],
+         "worktree" => worktree,
+         "provider" => Atom.to_string(provider),
+         "model" => model,
+         "failover_models" => failover_models,
+         "limits" => Map.put(limits, "max_cost_nano_usd", cost),
+         "expires_at" => expires_at,
+         "groups" => [],
+         "pending" => [],
+         "summary" => nil,
+         "turns" => 0,
+         "tokens" => 0,
+         "cost" => 0,
+         "result" => nil
+       }}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_options}
+    end
+  end
+
+  def provider(%{"provider" => "failover"} = snapshot, runtime, timeout, callback) do
+    models = snapshot["failover_models"]
+    deadline = Clock.monotonic_time(runtime.clock) + timeout
+
+    configured =
+      for {name, _, _} <- @gateways, Map.has_key?(models, name) do
+        target(name, models[name], runtime)
+      end
+
+    targets =
+      Enum.with_index(configured, fn opts, index ->
+        name = Keyword.fetch!(opts, :name)
+        default = if index == 0, do: timeout, else: @fallback_timeout_ms
+        limit = min(Map.get(runtime.target_timeouts, name, default), timeout)
+
+        {Gateway,
+         Keyword.merge(opts,
+           timeout_ms: limit,
+           agent_gateway: {name, runtime.clock, deadline, callback}
+         )}
+      end)
+
+    opts =
+      Keyword.merge(runtime.provider_options,
+        targets: targets,
+        clock: runtime.clock,
+        on_event: callback
+      )
+
+    {:ok, Failover, opts}
+  end
+
+  def provider(snapshot, runtime, timeout, callback) do
+    {adapter, preset} = preset(snapshot["provider"], runtime)
+
+    opts =
+      preset
+      |> Keyword.merge(runtime.provider_options)
+      |> Keyword.merge(timeout_ms: max(timeout, 1), on_event: callback)
+
+    case {runtime.adapter || adapter, opts} do
+      {AB.Provider.Mock, opts} ->
+        with {:ok, script} <- mock_script(opts, snapshot) do
+          {:ok, AB.Provider.Mock, Keyword.put(opts, :script, script)}
+        end
+
+      {module, opts} ->
+        {:ok, module, opts}
+    end
+  end
+
+  def secrets do
+    ["NUMES_API_KEY", "CROWLLM_API_KEY", "ANTHROPIC_API_KEY"]
+    |> Enum.map(&System.get_env/1)
+    |> Enum.filter(&(is_binary(&1) and &1 != ""))
+  end
+
+  defp preset("mock", _), do: {AB.Provider.Mock, []}
+
+  defp preset("openai_compatible", runtime) do
+    {AB.Provider.OpenAICompatible,
+     [
+       endpoint: runtime.numes_endpoint,
+       api_key: System.get_env("NUMES_API_KEY")
+     ]}
+  end
+
+  defp preset("anthropic", _),
+    do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
+
+  defp target("numes", model, runtime) do
+    [name: :numes, model: model, api_key_env: "NUMES_API_KEY", endpoint: runtime.numes_endpoint]
+  end
+
+  defp target("crowllm", model, runtime) do
+    {OpenAICompatible, opts} = OpenAICompatible.crowllm_target(model)
+
+    if runtime.crowllm_endpoint,
+      do: Keyword.put(opts, :endpoint, runtime.crowllm_endpoint),
+      else: opts
+  end
+
+  defp endpoint_override(var) do
+    case System.get_env(var) do
+      "" -> nil
+      value -> value
+    end
+  end
+
+  defp valid_target_timeouts?(timeouts) do
+    is_map(timeouts) and
+      Enum.all?(timeouts, fn {name, ms} -> name in [:numes, :crowllm] and ms in 1..60_000 end)
+  end
+
+  defp models(:failover, opts) do
+    if Keyword.has_key?(opts, :model) do
+      {:error, :failover_models_from_env}
+    else
+      failover_models()
+    end
+  end
+
+  defp models(provider, opts) when provider in [:mock, :openai_compatible, :anthropic] do
+    model = Keyword.get(opts, :model, default_model(provider))
+    if text?(model, 256), do: {:ok, model, nil}, else: {:error, :invalid_options}
+  end
+
+  defp models(_, _), do: {:error, :invalid_options}
+
+  defp failover_models do
+    models =
+      Enum.reduce(@gateways, %{}, fn {name, key_var, model_var}, models ->
+        key = System.get_env(key_var)
+        model = System.get_env(model_var)
+
+        missing =
+          for {var, value, limit} <- [{key_var, key, 4096}, {model_var, model, 512}],
+              not text?(value, limit),
+              do: var
+
+        case missing do
+          [] ->
+            Map.put(models, name, model)
+
+          vars ->
+            Logger.warning("Skipping #{name} failover target. Set #{Enum.join(vars, ", ")}.")
+            models
+        end
+      end)
+
+    if map_size(models) == 0, do: {:error, :no_failover_targets}, else: {:ok, "failover", models}
+  end
+
+  defp mock_script(opts, snapshot) do
+    cond do
+      opts[:script] ->
+        {:ok, opts[:script]}
+
+      path = Application.get_env(:ab_agent, :mock_fixture) ->
+        AB.Provider.Mock.load(path)
+
+      true ->
+        AB.Provider.Mock.decode(
+          JSON.encode!(%{
+            "version" => 1,
+            "turns" => [
+              %{
+                "messages" => snapshot["base"],
+                "events" => [
+                  ["text_delta", "Mock run finished."],
+                  ["message_stop", "end_turn"]
+                ]
+              }
+            ]
+          })
+        )
+    end
+  end
+
+  defp configured_files(opts, key),
+    do: Keyword.get(opts, key, Application.get_env(:ab_agent, key, []))
+
+  defp default_model(:mock), do: "mock"
+  defp default_model(:openai_compatible), do: System.get_env("NUMES_MODEL")
+  defp default_model(:anthropic), do: System.get_env("ANTHROPIC_MODEL")
+
+  defp text?(value, max),
+    do:
+      is_binary(value) and byte_size(value) in 1..max and String.valid?(value) and
+        String.trim(value) != ""
+
+  defp valid_clock?({module, _}), do: exports?(module, Clock.behaviour_info(:callbacks))
+  defp valid_clock?(_), do: false
+
+  defp exports?(module, callbacks) do
+    is_atom(module) and Code.ensure_loaded?(module) and
+      Enum.all?(callbacks, fn {name, arity} -> function_exported?(module, name, arity) end)
+  end
+
+  defp paths?(paths),
+    do: is_list(paths) and length(paths) <= 8 and Enum.all?(paths, &text?(&1, 512))
+
+  defp limits(opts) do
+    Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {default, maximum}}, {:ok, limits} ->
+      value = Keyword.get(opts, key, default)
+
+      if is_integer(value) and value in 1..maximum do
+        {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
+      else
+        {:halt, {:error, {:invalid_budget, key}}}
+      end
+    end)
+  end
+end
