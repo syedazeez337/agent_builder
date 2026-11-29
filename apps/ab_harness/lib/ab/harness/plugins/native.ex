@@ -49,6 +49,10 @@ defmodule AB.Harness.Plugins.Native do
 
     case Agent.start(agent_opts) do
       {:ok, agent_id, pid} ->
+        if runner_pid = Keyword.get(opts, :runner_pid) do
+          send(runner_pid, {:ab_harness_register_cancel, fn -> Agent.cancel(agent_id) end})
+        end
+
         emit(brief.on_event, Event.new(:started, id(), brief.id, %{"session_id" => agent_id}))
         mon = Process.monitor(pid)
         await_agent(agent_id, pid, mon, brief)

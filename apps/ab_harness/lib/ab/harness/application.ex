@@ -3,7 +3,7 @@ defmodule AB.Harness.Application do
   use Application
 
   @max_concurrent_runs 32
-  @max_concurrent_probes 16
+  @max_concurrent_probes 64
 
   @impl true
   def start(_type, _args) do

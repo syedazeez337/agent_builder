@@ -23,7 +23,7 @@ defmodule AB.Harness.Plugins.ClaudeCode do
       external?: true,
       streaming?: true,
       modes: [:build, :review, :plan],
-      resume?: true,
+      resume?: false,
       structured_output?: true
     }
   end
@@ -35,9 +35,25 @@ defmodule AB.Harness.Plugins.ClaudeCode do
 
   @impl true
   def execute(%Brief{} = brief, opts \\ []) do
-    cmd = Keyword.get(opts, :executable, Map.get(brief.config, :executable, @default_cmd))
-    args = build_args(brief)
-    External.run(id(), brief, cmd, args, &parse_line/2, opts)
+    if Keyword.has_key?(opts, :recorded_stream) do
+      External.run(id(), brief, @default_cmd, build_args(brief), &parse_line/2, opts)
+    else
+      # AB.Process does not yet accept a working directory (`cwd`); refuse live
+      # launches until rung 2 cwd support lands so Claude Code never edits the
+      # wrong worktree.
+      AB.Harness.Result.build(%{
+        plugin: id(),
+        status: :failed,
+        run_id: brief.id,
+        issue_id: brief.issue_id,
+        summary: "live claude_code execution requires AB.Process cwd support",
+        error: %{
+          "code" => "cwd_not_supported",
+          "message" => "live claude_code launch refused until AB.Process supports :cwd",
+          "retryable" => false
+        }
+      })
+    end
   end
 
   @doc "Builds the argument list for `claude` (no shell strings)."
@@ -51,15 +67,14 @@ defmodule AB.Harness.Plugins.ClaudeCode do
         _ -> base
       end
 
-    base =
+    perm_mode =
       case Map.get(brief.config, :permission_mode) do
-        mode when is_binary(mode) and byte_size(mode) > 0 ->
-          base ++ ["--permission-mode", mode]
-
-        _ ->
-          base
+        mode when is_binary(mode) and byte_size(mode) > 0 -> mode
+        _ when brief.mode in [:review, :plan] -> "plan"
+        _ -> nil
       end
 
+    base = if perm_mode, do: base ++ ["--permission-mode", perm_mode], else: base
     base ++ [brief.task]
   end
 

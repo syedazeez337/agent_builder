@@ -14,6 +14,8 @@ defmodule AB.Harness.External do
   alias AB.Platform.Executable
 
   @version_timeout_ms 5_000
+  @max_version_lines 32
+  @chunk_timeout_ms 30_000
   @max_summary_bytes 4_000
   @max_events 20_000
 
@@ -287,10 +289,12 @@ defmodule AB.Harness.External do
 
   defp run_live(plugin_id, brief, cmd, args, parser_fun, opts) do
     exec_opts = Keyword.take(opts, [:adapter, :path, :pathext])
+    stdin = Keyword.get(opts, :stdin, "")
     plugin_version = Keyword.get(opts, :plugin_version)
 
     with {:ok, %Executable{} = resolved} <- Executable.resolve(cmd, exec_opts),
-         {:ok, launch} <- Executable.prepare(resolved, args, Keyword.take(opts, [:adapter])),
+         {:ok, launch} <-
+           Executable.prepare(resolved, args, stdin, Keyword.take(opts, [:adapter])),
          {:ok, job} <-
            AB.Process.start(launch,
              timeout: brief.timeout_ms,
@@ -299,9 +303,10 @@ defmodule AB.Harness.External do
            ) do
       emit_event(brief.on_event, Event.new(:started, plugin_id, brief.id))
       state = new_state(plugin_id, brief, plugin_version)
+      deadline_ms = System.monotonic_time(:millisecond) + brief.timeout_ms
 
       try do
-        drain_process(job, state, brief, parser_fun)
+        drain_process(job, state, brief, parser_fun, deadline_ms)
       after
         _ = AB.Process.cancel(job)
       end
@@ -323,30 +328,51 @@ defmodule AB.Harness.External do
     end
   end
 
-  defp drain_process(job, state, brief, parser_fun) do
-    case AB.Process.next(job, brief.timeout_ms) do
-      {:ok, {:line, line}} ->
-        next_state = process_line(line, state, brief.on_event, parser_fun)
-        drain_process(job, next_state, brief, parser_fun)
+  defp drain_process(job, state, brief, parser_fun, deadline_ms) do
+    remaining = max(deadline_ms - System.monotonic_time(:millisecond), 0)
 
-      {:ok, {:exit, code}} ->
-        finalize(state, code)
+    if remaining == 0 do
+      state = %{
+        state
+        | status: :unknown,
+          error: %{
+            "code" => "timeout",
+            "message" => "external plugin exceeded deadline",
+            "retryable" => false
+          }
+      }
 
-      {:error, :eof} ->
-        finalize(state, nil)
+      finalize(state, nil)
+    else
+      wait_ms = min(remaining, @chunk_timeout_ms)
 
-      {:error, reason} ->
-        state = %{
-          state
-          | status: :unknown,
-            error: %{
-              "code" => "process_stream_error",
-              "message" => "process stream failed: #{inspect(reason)}",
-              "retryable" => false
-            }
-        }
+      case AB.Process.next(job, wait_ms) do
+        {:ok, {:line, line}} ->
+          next_state = process_line(line, state, brief.on_event, parser_fun)
+          drain_process(job, next_state, brief, parser_fun, deadline_ms)
 
-        finalize(state, nil)
+        {:ok, {:exit, code}} ->
+          finalize(state, code)
+
+        {:error, :eof} ->
+          finalize(state, nil)
+
+        {:error, :timeout} ->
+          drain_process(job, state, brief, parser_fun, deadline_ms)
+
+        {:error, reason} ->
+          state = %{
+            state
+            | status: :unknown,
+              error: %{
+                "code" => "process_stream_error",
+                "message" => "process stream failed: #{inspect(reason)}",
+                "retryable" => false
+              }
+          }
+
+          finalize(state, nil)
+      end
     end
   end
 
@@ -435,19 +461,24 @@ defmodule AB.Harness.External do
 
   defp run_version_probe(path) do
     with {:ok, %Executable{} = resolved} <- Executable.resolve(path),
-         {:ok, launch} <- Executable.prepare(resolved, ["--version"], []),
-         {:ok, job} <- AB.Process.start(launch, timeout: @version_timeout_ms, format: :lines) do
+         {:ok, launch} <- Executable.prepare(resolved, ["--version"], "", []),
+         {:ok, job} <-
+           AB.Process.start(launch, timeout: @version_timeout_ms, format: :lines, stdin: :close) do
       try do
-        collect_version_lines(job, [])
+        collect_version_lines(job, [], 0)
       after
         _ = AB.Process.cancel(job)
       end
     end
   end
 
-  defp collect_version_lines(job, acc) do
+  defp collect_version_lines(_job, acc, count) when count >= @max_version_lines do
+    {:ok, acc |> Enum.reverse() |> Enum.join("\n")}
+  end
+
+  defp collect_version_lines(job, acc, count) do
     case AB.Process.next(job, @version_timeout_ms) do
-      {:ok, {:line, line}} -> collect_version_lines(job, [line | acc])
+      {:ok, {:line, line}} -> collect_version_lines(job, [line | acc], count + 1)
       {:ok, {:exit, 0}} -> {:ok, acc |> Enum.reverse() |> Enum.join("\n")}
       {:ok, {:exit, code}} -> {:error, {:exit_status, code}}
       {:error, reason} -> {:error, reason}

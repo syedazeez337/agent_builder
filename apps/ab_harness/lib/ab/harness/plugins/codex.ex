@@ -23,7 +23,7 @@ defmodule AB.Harness.Plugins.Codex do
       external?: true,
       streaming?: true,
       modes: [:build, :review, :plan],
-      resume?: true,
+      resume?: false,
       structured_output?: true
     }
   end

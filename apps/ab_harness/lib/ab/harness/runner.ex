@@ -16,6 +16,7 @@ defmodule AB.Harness.Runner do
     :brief,
     :opts,
     :task,
+    :cancel_fun,
     :started_at,
     :notify,
     waiters: []
@@ -65,7 +66,7 @@ defmodule AB.Harness.Runner do
       %{plugin: plugin_id, run_id: brief.id, mode: brief.mode}
     )
 
-    task = spawn_worker(plugin, plugin_id, brief, opts)
+    task = spawn_worker(self(), plugin, plugin_id, brief, opts)
 
     data = %__MODULE__{
       plugin: plugin,
@@ -96,8 +97,9 @@ defmodule AB.Harness.Runner do
   end
 
   def handle_event({:call, from}, :cancel, :running, data) do
+    invoke_cancel(data.cancel_fun)
     kill_worker(data.task)
-    {:next_state, {:cancelling, :cancelled}, data, {:reply, from, :ok}}
+    {:next_state, {:cancelling, :cancelled}, %{data | cancel_fun: nil}, {:reply, from, :ok}}
   end
 
   def handle_event({:call, from}, :cancel, {:cancelling, _}, _data) do
@@ -105,8 +107,14 @@ defmodule AB.Harness.Runner do
   end
 
   def handle_event(:state_timeout, :deadline, :running, data) do
+    invoke_cancel(data.cancel_fun)
     kill_worker(data.task)
-    {:next_state, {:cancelling, :timeout}, data}
+    {:next_state, {:cancelling, :timeout}, %{data | cancel_fun: nil}}
+  end
+
+  def handle_event(:info, {:ab_harness_register_cancel, fun}, :running, data)
+      when is_function(fun, 0) do
+    {:keep_state, %{data | cancel_fun: fun}}
   end
 
   def handle_event(:info, {ref, outcome}, :running, %{task: %Task{ref: ref}} = data) do
@@ -161,6 +169,7 @@ defmodule AB.Harness.Runner do
 
   @impl true
   def terminate(_reason, _phase, data) do
+    invoke_cancel(data.cancel_fun)
     kill_worker(data.task)
     :ok
   end
@@ -170,14 +179,27 @@ defmodule AB.Harness.Runner do
     Map.merge(status, %{data: :redacted, log: []})
   end
 
-  defp spawn_worker(plugin, plugin_id, brief, opts) do
+  defp spawn_worker(runner_pid, plugin, plugin_id, brief, opts) do
+    worker_opts = Keyword.put(opts, :runner_pid, runner_pid)
+
     Task.Supervisor.async_nolink(AB.Harness.Tasks, fn ->
       Process.set_label({:ab_harness_worker, plugin_id, brief.id})
       Process.flag(:max_heap_size, %{size: @worker_heap_limit, kill: true, error_logger: false})
       Logger.metadata(rung: 11, run_id: brief.id, plugin: plugin_id)
-      plugin.execute(brief, opts)
+      plugin.execute(brief, worker_opts)
     end)
   end
+
+  defp invoke_cancel(fun) when is_function(fun, 0) do
+    fun.()
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp invoke_cancel(_), do: :ok
 
   defp kill_worker(%Task{pid: pid}) when is_pid(pid) do
     Process.exit(pid, :kill)

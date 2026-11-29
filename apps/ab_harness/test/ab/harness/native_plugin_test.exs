@@ -72,4 +72,52 @@ defmodule AB.Harness.NativePluginTest do
     assert_receive {:harness_event, %Event{type: :started, plugin: "native"}}
     assert_receive {:harness_event, %Event{type: :completed, plugin: "native"}}
   end
+
+  defmodule SlowProvider do
+    @behaviour AB.Provider
+
+    @impl true
+    def turn(_request, opts) do
+      if notify = Keyword.get(opts, :provider_notify), do: send(notify, :turn_started)
+
+      receive do
+        :never -> :ok
+      end
+    end
+  end
+
+  test "cancelling a native harness run cancels the underlying AB.Agent process", %{
+    tmp_dir: root
+  } do
+    worktree = Path.join(root, "wt_cancel")
+    journal_root = Path.join(root, "journal_cancel")
+    File.mkdir_p!(worktree)
+    parent = self()
+
+    brief = %{
+      task: "Wait until cancelled",
+      worktree: worktree,
+      timeout_ms: 15_000,
+      on_event: fn %Event{} = ev -> send(parent, {:ev, ev}) end,
+      config: %{
+        root: journal_root,
+        adapter: SlowProvider,
+        provider_options: [provider_notify: parent],
+        model: "mock-slow"
+      }
+    }
+
+    assert {:ok, run_id, _pid} = Harness.start(:native, brief, notify: parent)
+    assert_receive {:ev, %Event{type: :started, payload: %{"session_id" => agent_id}}}, 3_000
+    assert_receive :turn_started, 3_000
+
+    [{agent_pid, _}] = Registry.lookup(AB.Agent.Registry, agent_id)
+    agent_mon = Process.monitor(agent_pid)
+
+    assert :ok = Harness.cancel(run_id)
+    assert_receive {:ab_harness_result, ^run_id, {:ok, %Result{status: :cancelled}}}, 3_000
+    assert_receive {:DOWN, ^agent_mon, :process, ^agent_pid, _reason}, 3_000
+
+    assert {:ok, %AB.Agent.Result{}} = AB.Agent.status(agent_id, root: journal_root)
+  end
 end

@@ -24,10 +24,17 @@ defmodule AB.Harness.PropertyTest do
            %{tmp_dir: wt} do
     {:ok, brief} = Brief.new(task: "Property test", worktree: wt)
 
-    # Warm up modules before checking atom table stability.
+    # Warm up modules (success and error paths) before checking atom table stability.
     for mod <- [ClaudeCode, Codex, Agy] do
       {:ok, _} = External.replay(mod.id(), brief, ["{}"], &mod.parse_line/2, exit_code: 0)
+
+      {:ok, _} =
+        External.replay(mod.id(), brief, [~s({"type":"error","message":"x"})], &mod.parse_line/2,
+          exit_code: 1
+        )
     end
+
+    before_atoms = :erlang.system_info(:atom_count)
 
     check all(
             plugin <- member_of([ClaudeCode, Codex, Agy]),
@@ -35,16 +42,15 @@ defmodule AB.Harness.PropertyTest do
             exit_code <- member_of([0, 1, 2, 137, nil]),
             max_runs: 60
           ) do
-      before_atoms = :erlang.system_info(:atom_count)
-
       assert {:ok, res} =
                External.replay(plugin.id(), brief, lines, &plugin.parse_line/2,
                  exit_code: exit_code
                )
 
       assert {:ok, _validated} = Contracts.validate_plugin_result(res.contract)
-      assert :erlang.system_info(:atom_count) == before_atoms
     end
+
+    assert :erlang.system_info(:atom_count) == before_atoms
   end
 
   property "External.parse_version/1 extracts any embedded semver triple accurately" do

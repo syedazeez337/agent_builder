@@ -187,7 +187,17 @@ defmodule AB.Harness.ExternalPluginsTest do
           config: %{model: "test-m"}
         )
 
-      assert ["--print", "--output-format", "stream-json", "--verbose", "--model", "test-m", _] =
+      assert [
+               "--print",
+               "--output-format",
+               "stream-json",
+               "--verbose",
+               "--model",
+               "test-m",
+               "--permission-mode",
+               "plan",
+               _
+             ] =
                ClaudeCode.build_args(brief)
 
       assert ["exec", "--json", "-C", ^wt, "-m", "test-m", "-s", "read-only", _] =
@@ -195,6 +205,32 @@ defmodule AB.Harness.ExternalPluginsTest do
 
       assert ["-p", _, "--output-format", "stream-json", "--mode", "plan", "--model", "test-m"] =
                Agy.build_args(brief)
+    end
+
+    test "ClaudeCode and Agy refuse live launch until AB.Process supports cwd", %{tmp_dir: wt} do
+      for plugin <- [:claude_code, :agy] do
+        assert {:ok, %Result{status: :failed, error: %{"code" => "cwd_not_supported"}} = res} =
+                 Harness.run(plugin, %{task: "Edit file", worktree: wt})
+
+        assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
+      end
+    end
+
+    test "External.run executes a real OS child process with timeout_ms > 60s", %{tmp_dir: wt} do
+      erl = System.find_executable("erl")
+      assert is_binary(erl)
+      {:ok, brief} = Harness.Brief.new(task: "Live probe", worktree: wt, timeout_ms: 120_000)
+
+      args = [
+        "-noshell",
+        "-eval",
+        "io:put_chars(\"{\\\"type\\\":\\\"turn.completed\\\"}\\n\"), halt(0)."
+      ]
+
+      assert {:ok, %Result{status: :completed, exit_code: 0} = res} =
+               Harness.External.run("codex", brief, erl, args, &Codex.parse_line/2)
+
+      assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
     end
   end
 end
