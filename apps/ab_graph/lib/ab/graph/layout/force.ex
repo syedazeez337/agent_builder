@@ -708,15 +708,7 @@ defmodule AB.Graph.Layout.Force do
     {:error, {:invalid_option, :initial_positions, other}}
   end
 
-  defp validate_enum(key, value, allowed) do
-    if value in allowed, do: {:ok, value}, else: {:error, {:invalid_option, key, value}}
-  end
-
-  defp validate_pos_num(key, val, max_val) do
-    Budget.positive_float(val, max_val, {:invalid_option, key, val})
-  end
-
-  defp validate_non_neg_num(key, val, max_val) do
-    Budget.bounded_float(val, 0, max_val, {:invalid_option, key, val})
-  end
+  defp validate_enum(key, value, allowed), do: Layout.validate_enum(key, value, allowed)
+  defp validate_pos_num(key, val, max_val), do: Layout.validate_pos_num(key, val, max_val)
+  defp validate_non_neg_num(key, val, max_val), do: Layout.validate_non_neg_num(key, val, max_val)
 end
