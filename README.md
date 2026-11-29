@@ -37,6 +37,7 @@ The application becomes usable at step 7 (one agent from the command line) and d
 | 13 | **Milestone 4: code explorer.** Code index, syntax highlighting, a browser and components viewer, visualizations, summaries, language-server plugins and a desktop window. Serving the explorer to agents over MCP needs an integration step on top of rungs 17 and 20 that the ladder does not yet name. | 20, 21, 23 to 27 | Planned (frozen until milestone 1) |
 | 14 | **Milestone 6: packaging.** Installable releases that run in the background. | 28 | Planned |
 | 15 | **Milestone 5: grow the factory.** Measurement, retrospectives, triage, routines and similar features, each when a real need appears. | | On demand |
+| 16 | **[Hardening, speed and simplification](https://github.com/syedazeez337/agent_builder/milestone/7).** Performance hot paths (`#68` to `#80`), formal invariants and property tests (`#85`), explicit state machines (`#83`), and zero-breakage codebase simplification (`#84`). Runs alongside milestones 1 to 6. | | In progress |
 ## Rules
 
 - Pure Erlang/Elixir: the official OTP distribution and pure Erlang/Elixir Hex packages. No Rust, no C NIFs, no Go or Rust tool binaries.
