@@ -1,0 +1,6 @@
+data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"Partial "},"finish_reason":null}]}
+
+data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}],"error":{"code":429,"message":"remote diagnostic stays private","metadata":{"error_type":"provider_overloaded"}}}
+
+data: [DONE]
+

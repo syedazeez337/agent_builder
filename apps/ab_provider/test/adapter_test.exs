@@ -330,6 +330,115 @@ defmodule AB.Provider.AdapterTest do
     assert TestServer.request_count(server) == 0
   end
 
+  test "Numes base URL, bearer authorization and tool round-trip with reported usage costs" do
+    receiver = self()
+
+    {server, opts} =
+      serve(fn request ->
+        send(
+          receiver,
+          {:numes_request, request.path, request.headers["authorization"] == "Bearer sk-fixture",
+           JSON.decode!(request.body)}
+        )
+
+        name = if request.count == 1, do: "numes_tool.sse", else: "numes_tool_result.sse"
+        sse([fixture(name)])
+      end)
+
+    model = "test/numes-model:free"
+    request = %{request() | model: model}
+    rates = Map.fetch!(@prices, "fixture-model")
+
+    opts = [
+      base_url: opts[:endpoint] <> "/api/v1/",
+      api_key: "sk-fixture",
+      price_table: %{model => rates}
+    ]
+
+    assert {:ok, %Result{content: [call], stop_reason: :tool_use, usage: usage}} =
+             OpenAICompatible.turn(request, opts)
+
+    assert call == %{
+             "id" => "call_numes_1",
+             "tool" => "lookup",
+             "arguments" => %{"city" => "Berlin"}
+           }
+
+    assert %{provider_reported_cost: 0.000017, cost_nano_usd: 340} = usage
+
+    history = request.messages ++ [{:assistant, [call]}, {:tool_result, "call_numes_1", "18 C"}]
+
+    assert {:ok, %Result{content: ["Berlin is 18 C."], stop_reason: :end_turn, usage: usage}} =
+             OpenAICompatible.turn(
+               %{request | messages: history},
+               opts
+               |> Keyword.delete(:price_table)
+               |> Keyword.update!(:base_url, &String.trim_trailing(&1, "/"))
+             )
+
+    assert %{provider_reported_cost: 0.000021, cost_nano_usd: nil} = usage
+
+    assert_received {:numes_request, "/api/v1/chat/completions", true,
+                     %{"model" => ^model, "stream" => true}}
+
+    assert_received {:numes_request, "/api/v1/chat/completions", true,
+                     %{
+                       "messages" => [
+                         %{"role" => "user"},
+                         %{"role" => "assistant", "tool_calls" => [%{"id" => "call_numes_1"}]},
+                         %{
+                           "role" => "tool",
+                           "tool_call_id" => "call_numes_1",
+                           "content" => "18 C"
+                         }
+                       ]
+                     }}
+
+    assert TestServer.request_count(server) == 2
+  end
+
+  test "Numes terminal error chunks retain their classification and are never retried" do
+    {server, opts} = serve(fn _ -> sse([fixture("numes_error.sse")]) end)
+    receiver = self()
+
+    assert {:error,
+            %Error{type: :overloaded, status: 200, reason: :provider_stream_error} = error} =
+             OpenAICompatible.turn(request(), opts ++ [on_event: &send(receiver, &1)])
+
+    assert_received {:text_delta, "Partial "}
+    assert_received {:error, ^error}
+    refute_received {:message_stop, _}
+    assert TestServer.request_count(server) == 1
+  end
+
+  test "Numes emits reported final usage without substituting for price-table cost" do
+    {_server, opts} = serve(fn _ -> sse([fixture("numes_tool_result.sse")]) end)
+    receiver = self()
+
+    ref =
+      Collector.attach([[:ab, :provider, :turn, :usage]],
+        filter: fn {_, _, metadata} -> metadata[:agent] == "numes-reported-cost-test" end
+      )
+
+    on_exit(fn -> Collector.detach(ref) end)
+
+    assert {:ok, %Result{usage: usage}} =
+             AB.Observe.Log.with_context(%{agent: "numes-reported-cost-test"}, fn ->
+               OpenAICompatible.turn(request(), opts ++ [on_event: &send(receiver, &1)])
+             end)
+
+    assert %{provider_reported_cost: 0.000021, cost_nano_usd: nil} = usage
+    assert_received {:usage, ^usage}
+    assert [{[:ab, :provider, :turn, :usage], measurements, _}] = Collector.flush(ref)
+
+    assert measurements == %{
+             input_tokens: 30,
+             output_tokens: 4,
+             cache_read_tokens: 0,
+             cache_write_tokens: 0
+           }
+  end
+
   test "retries a confirmed connection refusal on the monotonic clock" do
     {server, opts} = serve(fn _ -> sse([fixture("anthropic_tool.sse")]) end)
     ref = http_fault(server, :open, {:error, :econnrefused})
