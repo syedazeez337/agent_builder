@@ -16,11 +16,19 @@ defmodule AB.Journal do
   alias AB.Journal.{EffectIntent, EffectOutcome, Effects, Input, Record, Run, Store}
 
   @enforce_keys [:backend, :handle]
-  defstruct [:backend, :handle]
+  defstruct [:backend, :handle, :run_id]
 
-  @opaque t :: %__MODULE__{backend: module(), handle: Store.handle()}
+  @opaque t :: %__MODULE__{
+            backend: module(),
+            handle: Store.handle(),
+            run_id: AB.Data.ID.t() | nil
+          }
 
   @default_sync_timeout 5_000
+
+  @doc "Returns the run ID bound to this open journal handle."
+  @spec run_id(t()) :: AB.Data.ID.t() | nil
+  def run_id(%__MODULE__{run_id: run_id}), do: run_id
 
   @doc """
   Opens a run using a backend that implements both Store and Effects.
@@ -33,7 +41,7 @@ defmodule AB.Journal do
   def open(backend, config, run, timeout) do
     case dispatch(backend, :open, [config, run], timeout) do
       {:ok, {handle, stored_run}} ->
-        {:ok, {%__MODULE__{backend: backend, handle: handle}, stored_run}}
+        {:ok, {%__MODULE__{backend: backend, handle: handle, run_id: stored_run.id}, stored_run}}
 
       {:error, _reason} = error ->
         error

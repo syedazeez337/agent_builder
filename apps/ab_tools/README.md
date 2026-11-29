@@ -1,0 +1,110 @@
+# ab_tools
+
+Tools and security core (rung 8). This PR ships the public interface and test
+doubles so rung 10 (native agent engine) can build against `ab_tools` before
+the native tool implementations land.
+
+## Public contract
+
+* `AB.Tools.Tool` - behaviour for tools (`name/0`, `description/0`,
+  `input_schema/0`, optional `output_shape/0`, `effect_class/0`, optional
+  `path_fields/0`, optional `untrusted_output?/0`, `call/3`). Input schemas
+  are JSON Schema Draft 2020-12 objects compiled through `AB.Data.Contracts`.
+  Tools return `{:ok, output}`, `{:error, {:unknown_effect, reason}}` when an
+  external effect may have occurred without confirmation, or `{:error, reason}`
+  for a confirmed failure.
+* `AB.Tools.Registry` - bounded ETS-backed registry for registering, looking
+  up, and listing tools with their schemas for a model. Rejects duplicate names
+  and invalid schemas at registration time, and handles ETS table disappearance
+  cleanly on reads.
+* `AB.Tools.Policy` - per-actor roles (`:worker`, `:reviewer`, `:explorer`, or
+  custom roles via `new_role/1`) controlling allowed tool names, effect classes
+  (`:read`, `:write`, `:shell`, `:network`), path scopes via
+  `AB.Platform.Path`, and non-privileged credential kinds (`:model_api`,
+  `:forge_read`, `:mcp_auth`).
+  * The default `:worker` preset allows `[:read, :write]` only; `:shell` must
+    be opted into explicitly.
+  * Filesystem tools declaring `path_fields/0` must provide every declared path;
+    dispatch resolves paths against `context.worktree`, verifies containment in
+    `path_scopes`, and passes the resolved absolute path to `call/3`.
+  * Privileged forge operations (`:forge_write`, `:forge_merge`) are performed
+    by the dispatcher outside tool dispatch (rungs 12 and 13), never by a tool.
+    Both `Policy.new_role/1` and `Context.new/1` refuse `:forge_write` and
+    `:forge_merge` with a tagged error.
+* `AB.Tools.Context` - execution context carrying `run_id`, `actor`, `worktree`,
+  role-scoped non-privileged `credentials`, injectable `clock`, and `metadata`.
+  `Context.new/1` refuses `:forge_write` and `:forge_merge` credentials, and
+  `Inspect` redacts all credential values.
+* `AB.Tools.dispatch/4` (and `dispatch/5`) - single entry point taking a bound
+  `{journal, run}` pair (as returned by `AB.Journal.open/4` or verified via
+  `AB.Tools.bind_journal/2`):
+  * Refuses any context carrying `:forge_write` or `:forge_merge` credentials.
+  * Verifies that the journal handle's own `AB.Journal.run_id/1` matches both
+    `run.id` and `context.run_id`, even for an empty journal.
+  * Emits the registered tool name in telemetry after a successful lookup and
+    `:unknown_tool` on a miss, never the raw caller-supplied string.
+  * Validates input and enforces policy before journaling or running.
+  * Supports local `:task_supervisor` references only (PID, registered atom, or
+    local `{:via, ...}`); `{:global, _}` and `{name, node}` references are
+    rejected explicitly.
+  * Reserves a supervised guard slot with a bounded admission call (the guard
+    exits at the request deadline if `:go`/`:cancel` never arrives), and
+    redacts and syncs an `AB.Journal.EffectIntent` before execution.
+  * Holds the tool callback until dispatch has received and monitored the
+    worker PID (keeping the deadline active through the handshake), then runs
+    the tool with `max_heap_size`, caller-exit monitoring for the full run,
+    in-worker redaction/wrapping and `max_output_bytes` enforcement (minimum
+    `256` bytes via `AB.Tools.min_output_bytes/0` to cover fixed worker control
+    messages) on the complete worker message (result plus journal copy on both
+    success and confirmed error), and in-worker crash catching so raw
+    exceptions and `:DOWN` reasons never leak secrets to logs, telemetry, or
+    callers.
+  * On timeout, sends an untrappable `:kill` directly to the worker process and
+    waits for its `:DOWN` before returning.
+  * Records and syncs `AB.Journal.EffectOutcome` with trust classification
+    metadata (`"trust"`, `"source"`, `"nonce"`) and wraps untrusted results on
+    both success and error branches.
+  * Leaves crashes, heap kills, timeouts, supervisor loss, malformed returns,
+    and `{:error, {:unknown_effect, _}}` unresolved for `AB.Journal.reconcile/3`.
+* `AB.Tools.Untrusted` - delimited, labeled envelope with a per-envelope random
+  boundary nonce marking external content as data, not instructions.
+* `AB.Tools.Redact` - redacts context credential values, common token patterns,
+  and sensitive map keys. `journal_safe/3` keeps only UTF-8 JSON string keys
+  (dropping non-string keys without inspecting them), preserves redacted keys,
+  and bounds oversized values and lists.
+* `AB.Tools.Testing.Script`, `AB.Tools.Testing.ScriptedTool`, and
+  `AB.Tools.Testing.MemoryJournal` - deterministic mocks for tests and rung 10.
+
+## Operational notes and known limits
+
+* **Privileged forge operations**: `:forge_write` and `:forge_merge`
+  credentials are never accepted by `ab_tools`. The dispatcher performs
+  privileged forge operations directly outside tool dispatch (rungs 12 and 13).
+* **Reconciliation timing**: boot reconciliation (`AB.Journal.reconcile/3`)
+  must not run while the original tool task can still act. Wait for the task
+  process to exit (or confirm the old node/process is gone) before reconciling.
+* **Journal write serialization and resume**: callers must serialize journal
+  writes per run or handle `{:error, {:journal_error, :overloaded, intent_id}}`
+  after an effect, because the production disk journal admits one operation at
+  a time. When resuming a known effect, pass the persisted `:intent_id` option;
+  a fresh `dispatch/4` generates a new ID.
+* **Registry restart**: `AB.Tools.Registry` owns its ETS table, so a registry
+  restart clears registrations until the hosting application (or rung 10/13
+  startup) re-registers its tool set.
+* **Filesystem and shell deployment boundary**: path checks are lexical and use
+  the host platform's default case convention (even on case-sensitive volumes),
+  and role-scoped credential maps cannot restrict secrets exposed via OS
+  environment variables or external credential stores. The native tool
+  implementation PR defines the deployment and sandboxing boundaries for shell
+  and filesystem tools.
+* **Test double scale**: `AB.Tools.Testing.Script` retains all queued steps and
+  recorded calls in memory; use it for unit and integration tests, not
+  prolonged soak runs.
+
+## Not yet implemented (next PR)
+
+* Native read tool (tagged line reads with snapshot hashes)
+* Native search tool (`git ls-files`/`git grep` and pure-Elixir walker fallback)
+* Native edit tool (tagged edits with stale-snapshot rejection)
+* Native create tool (safe file publication via `AB.Platform.Files`)
+* Native shell tool (supervised execution via `ab_process` with bounded output)
