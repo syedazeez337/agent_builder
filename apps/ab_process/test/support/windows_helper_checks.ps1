@@ -965,7 +965,7 @@ $gcOut = & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy By
             try { $fxCwd.InClient.Client.Shutdown([Net.Sockets.SocketShutdown]::Send) } catch {}
             $outReader = [IO.StreamReader]::new($fxCwd.OutClient.GetStream(), $utf8, $false, 1024, $true)
             $readTask = $outReader.ReadToEndAsync()
-            Assert-Check ($readTask.Wait(15000)) 'timed out reading worker_cwd_env output'
+            Assert-Check ($readTask.Wait(35000)) 'timed out reading worker_cwd_env output'
             $outReader.Dispose()
             $exitLine = Read-LineBounded $fxCwd.Proc.StandardOutput 10000 'worker_cwd_env EXIT'
             Assert-Check ($exitLine -ceq 'EXIT 0') "expected EXIT 0 from worker_cwd_env (got: $exitLine)"

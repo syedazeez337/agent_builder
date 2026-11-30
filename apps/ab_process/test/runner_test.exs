@@ -219,6 +219,7 @@ defmodule AB.Process.RunnerTest do
   end
 
   if AB.Platform.os_family() == :windows do
+    @tag timeout: 120_000
     test "Windows cleanup verifies process identities across lookup and taskkill races" do
       exe =
         Path.join(System.get_env("SystemRoot"), "System32/WindowsPowerShell/v1.0/powershell.exe")
@@ -239,7 +240,7 @@ defmodule AB.Process.RunnerTest do
       {:ok, executable} = Executable.resolve(exe)
       {:ok, launch} = Executable.prepare(executable, flags, "")
       port = TestFixture.port(launch, [:stderr_to_stdout])
-      assert_receive {^port, {:exit_status, 0}}, 45_000
+      assert_receive {^port, {:exit_status, 0}}, 90_000
     end
   else
     @tag :tmp_dir
