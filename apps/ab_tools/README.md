@@ -1,8 +1,9 @@
 # ab_tools
 
-Tools and security core (rung 8). This PR ships the public interface and test
-doubles so rung 10 (native agent engine) can build against `ab_tools` before
-the native tool implementations land.
+Tools and security core (rung 8). Provides the tool behaviour, ETS-backed
+registry, per-actor policy and role-scoped credentials, journaled dispatch
+boundary, secret redaction, untrusted output envelopes, native tools, and
+deterministic test doubles for downstream rungs.
 
 ## Public contract
 
@@ -91,20 +92,67 @@ the native tool implementations land.
 * **Registry restart**: `AB.Tools.Registry` owns its ETS table, so a registry
   restart clears registrations until the hosting application (or rung 10/13
   startup) re-registers its tool set.
-* **Filesystem and shell deployment boundary**: path checks are lexical and use
-  the host platform's default case convention (even on case-sensitive volumes),
-  and role-scoped credential maps cannot restrict secrets exposed via OS
-  environment variables or external credential stores. The native tool
-  implementation PR defines the deployment and sandboxing boundaries for shell
-  and filesystem tools.
+* **Filesystem trust model and known limits**:
+  * `AB.Tools.Policy` enforces lexical path containment using the host
+    platform's default case convention, and `AB.Tools.Native.PathGuard`
+    canonicalizes symlinks and Windows junctions against the authorized scopes
+    and worktree before any read, edit, create, or search operation.
+  * **Trusted worktree trees**: native file tools assume the worktree directory
+    tree is not concurrently mutated by hostile code outside the BEAM. If an
+    external process replaces a verified directory with a symlink or junction
+    between `PathGuard` verification and the subsequent open or publication,
+    the OS follows the new link.
+  * **Case convention**: path scope containment follows the host platform's
+    default case convention (`AB.Platform.Path`). Case-sensitive APFS or NTFS
+    volumes with case-distinguishing sibling scopes are not supported.
+  * **External concurrent edits and lock lifetime**: `AB.Tools.Native.PathLock`
+    serializes BEAM-local `edit_file` calls per canonical path and re-checks the
+    snapshot immediately before publication. Serialization is scoped to the
+    lifetime of the `PathLock` server process (a lock server crash between
+    re-check and `Files.write/2` resets active owners), and an external editor
+    outside the BEAM writing in the exact same instant between re-check and
+    rename remains an inherent filesystem race.
+  * **Search backend limits**:
+    * `git grep` records are delimited by LF before parsing NUL-separated fields,
+      so tracked filenames containing a literal newline (`\n`) are not supported.
+    * `git grep` whole-file redaction matches each returned line against the
+      same line in the current file and fails closed to `[REDACTED]` if the
+      file cannot be read or changed after `git grep` ran.
+    * The pure-Elixir walker relies on OTP's `:file.list_dir/1` before applying
+      its entry budget.
+  * **Deferred `shell` tool**: the native `shell` tool is deferred to a
+    follow-up issue because cross-platform execution without a shell wrapper
+    requires `ab_process` support for setting a child working directory and
+    providing an allowlisted/clean child environment on Windows.
 * **Test double scale**: `AB.Tools.Testing.Script` retains all queued steps and
   recorded calls in memory; use it for unit and integration tests, not
   prolonged soak runs.
 
-## Not yet implemented (next PR)
+## Native tools
 
-* Native read tool (tagged line reads with snapshot hashes)
-* Native search tool (`git ls-files`/`git grep` and pure-Elixir walker fallback)
-* Native edit tool (tagged edits with stale-snapshot rejection)
-* Native create tool (safe file publication via `AB.Platform.Files`)
-* Native shell tool (supervised execution via `ab_process` with bounded output)
+Register all built-in native tools with `AB.Tools.Native.register_all/1`
+(list available modules via `AB.Tools.Native.modules/0`):
+
+* `AB.Tools.Native.ReadFile` (`"read_file"`, `:read`, untrusted) - bounded
+  UTF-8 file reads inside the worktree with optional 1-based inclusive
+  `start_line`/`end_line` range. Redacts the full file content before slicing
+  so multiline secrets never leak across ranged reads, and returns content in
+  `AB.Tools.Untrusted` plus a `"sha256:<hex>"` raw-byte snapshot tag.
+* `AB.Tools.Native.Search` (`"search"`, `:read`, untrusted) - lists files via
+  `git -c core.quotepath=false ls-files -z` and searches content via
+  `git -c core.quotepath=false grep -n -z -E` as supervised `AB.Process` jobs
+  with fixed argv, NUL-delimited parsing, scrubbed git/proxy/credential
+  environment overrides, bounded output, and deadline; falls back to a bounded
+  pure-Elixir walker outside git repositories. Both `git grep -E` and the
+  walker accept POSIX Extended Regular Expressions (`|`, `+`, `?`, grouping);
+  PCRE-only extensions are walker-specific.
+* `AB.Tools.Native.EditFile` (`"edit_file"`, `:write`) - exact string or
+  1-based line range edits serialized per canonical path via
+  `AB.Tools.Native.PathLock`, gated on the caller's snapshot tag with a
+  pre-publish re-check (rejecting stale edits with `{:error, :stale_snapshot}`
+  without modifying the file), delimiter-aware CRLF/LF preservation, bounded
+  output size checks before allocation, and atomic publication via
+  `AB.Platform.Files.write/2`.
+* `AB.Tools.Native.CreateFile` (`"create_file"`, `:write`) - creates a new file
+  strictly via `AB.Platform.Files.write_new/2` (temp file, flush, exclusive
+  link), refusing if the path already exists and never exposing a partial file.
