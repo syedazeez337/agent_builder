@@ -50,27 +50,38 @@ try {
         if ($r.Code -ne 0) { throw "release daemon failed: $($r.Output)" }
     }
 
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $budget = [TimeSpan]::FromSeconds($TimeoutSeconds)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $line = $null
-    while (-not $line -and (Get-Date) -lt $deadline) {
-        $remaining = [Math]::Max(1, [int]($deadline - (Get-Date)).TotalSeconds)
+    $ready = $false
+    while ($sw.Elapsed -lt $budget) {
+        $remaining = [Math]::Max(1, [int][Math]::Ceiling(($budget - $sw.Elapsed).TotalSeconds))
         $r = Invoke-Bounded $bin @('rpc', 'AB.Policy.smoke()') ([Math]::Min(15, $remaining))
-        if ($r.Code -eq 0 -and $r.Output -match 'agent_builder ok[^\r\n]*') { $line = $Matches[0]; break }
+        if ($r.Code -eq 0 -and $r.Output -match 'agent_builder ok[^\r\n]*') {
+            $line = $Matches[0]
+            # The node can answer RPC before ab_policy finishes booting; keep polling until started=true.
+            if ($line -match 'started=true') {
+                $ready = $true
+                break
+            }
+        }
         if ($proc -and $proc.HasExited) { throw "release exited early with code $($proc.ExitCode)" }
         Start-Sleep -Milliseconds 500
     }
     if (-not $line) { throw "release did not answer within $TimeoutSeconds s" }
     Write-Host $line
-    if ($line -notmatch 'started=true') { throw 'release is running but ab_policy is not started' }
+    if (-not $ready) { throw "release is running but ab_policy did not start within $TimeoutSeconds s" }
 } finally {
     if ($created) {
         $bin = Join-Path $Path ($IsWindows ? 'bin/agent_builder.bat' : 'bin/agent_builder')
         Invoke-Bounded $bin @('stop') 20 | Out-Null
         # Confirm the node is gone: RPC must stop answering.
-        $stopDeadline = (Get-Date).AddSeconds(20)
+        $stopBudget = [TimeSpan]::FromSeconds(20)
+        $stopSw = [System.Diagnostics.Stopwatch]::StartNew()
         $stopped = $false
-        while ((Get-Date) -lt $stopDeadline) {
-            if ((Invoke-Bounded $bin @('rpc', ':ok') 5).Code -ne 0) { $stopped = $true; break }
+        while ($stopSw.Elapsed -lt $stopBudget) {
+            $stopRemaining = [Math]::Max(1, [int][Math]::Ceiling(($stopBudget - $stopSw.Elapsed).TotalSeconds))
+            if ((Invoke-Bounded $bin @('rpc', ':ok') ([Math]::Min(5, $stopRemaining))).Code -ne 0) { $stopped = $true; break }
             Start-Sleep -Milliseconds 500
         }
         if ($proc -and -not $proc.HasExited -and -not $proc.WaitForExit(10000)) { Stop-Process -Id $proc.Id -Force }

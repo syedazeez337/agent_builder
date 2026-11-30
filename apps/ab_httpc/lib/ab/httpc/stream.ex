@@ -1843,12 +1843,7 @@ defmodule AB.HTTPC.Stream do
     state |> cancel_chunk_timer() |> schedule_chunk_timer()
   end
 
-  defp cancel_chunk_timer(%{chunk_timer: nil} = state), do: state
-
-  defp cancel_chunk_timer(%{chunk_timer: ref, config: config} = state) do
-    _ = Clock.cancel_timer(config.clock, ref)
-    %{state | chunk_timer: nil}
-  end
+  defp cancel_chunk_timer(state), do: cancel_timer_field(state, :chunk_timer)
 
   defp schedule_drain_timer(state) do
     state = cancel_drain_timer(state)
@@ -1857,12 +1852,7 @@ defmodule AB.HTTPC.Stream do
     %{state | drain_timer: timer}
   end
 
-  defp cancel_drain_timer(%{drain_timer: nil} = state), do: state
-
-  defp cancel_drain_timer(%{drain_timer: ref, config: config} = state) do
-    _ = Clock.cancel_timer(config.clock, ref)
-    %{state | drain_timer: nil}
-  end
+  defp cancel_drain_timer(state), do: cancel_timer_field(state, :drain_timer)
 
   defp schedule_request_timer(%{request_deadline_ms: nil} = state), do: state
 
@@ -1873,11 +1863,17 @@ defmodule AB.HTTPC.Stream do
     %{state | request_timer: timer}
   end
 
-  defp cancel_request_timer(%{request_timer: nil} = state), do: state
+  defp cancel_request_timer(state), do: cancel_timer_field(state, :request_timer)
 
-  defp cancel_request_timer(%{request_timer: ref, config: config} = state) do
-    _ = Clock.cancel_timer(config.clock, ref)
-    %{state | request_timer: nil}
+  defp cancel_timer_field(state, field) do
+    case Map.get(state, field) do
+      nil ->
+        state
+
+      ref ->
+        _ = Clock.cancel_timer(state.config.clock, ref)
+        Map.put(state, field, nil)
+    end
   end
 
   defp request_deadline_expired?(%{request_deadline_ms: nil}), do: false
@@ -1894,12 +1890,7 @@ defmodule AB.HTTPC.Stream do
     %{state | backpressure_timer: timer, backpressure_seq: seq}
   end
 
-  defp cancel_backpressure_timer(%{backpressure_timer: nil} = state), do: state
-
-  defp cancel_backpressure_timer(%{backpressure_timer: ref, config: config} = state) do
-    _ = Clock.cancel_timer(config.clock, ref)
-    %{state | backpressure_timer: nil}
-  end
+  defp cancel_backpressure_timer(state), do: cancel_timer_field(state, :backpressure_timer)
 
   defp consumer_timeout_error(state) do
     Error.new(:timeout, :consumer_timeout,

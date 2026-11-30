@@ -724,7 +724,7 @@ defmodule AB.Data.BlobStore.Disk do
     if valid_byte_limit?(max_bytes) do
       with {:ok, canonical} <- Hash.parse(digest),
            {:ok, target, size} <- stat_regular_blob(store, canonical),
-           :ok <- check_max_get_bytes(size, max_bytes),
+           :ok <- check_max_blob_bytes(size, max_bytes),
            {:ok, bytes, actual_digest} <- read_bounded_blob(store, target, max_bytes, verify?) do
         if verify? do
           if :crypto.hash_equals(actual_digest, canonical) do
@@ -762,7 +762,7 @@ defmodule AB.Data.BlobStore.Disk do
       {:ok, chunk} ->
         next_total = total + byte_size(chunk)
 
-        case check_max_get_bytes(next_total, max_bytes) do
+        case check_max_blob_bytes(next_total, max_bytes) do
           :ok ->
             next_hash = if hash_state, do: Hash.update(hash_state, chunk), else: nil
             read_chunks_bounded(store, io, max_bytes, next_total, [chunk | chunks], next_hash)
@@ -888,10 +888,6 @@ defmodule AB.Data.BlobStore.Disk do
   defp check_max_blob_bytes(_size, :infinity), do: :ok
   defp check_max_blob_bytes(size, max) when size <= max, do: :ok
   defp check_max_blob_bytes(size, max), do: {:error, {:blob_too_large, size, max}}
-
-  defp check_max_get_bytes(_size, :infinity), do: :ok
-  defp check_max_get_bytes(size, max) when size <= max, do: :ok
-  defp check_max_get_bytes(size, max), do: {:error, {:blob_too_large, size, max}}
 
   defp blob_path(store, canonical_digest) do
     <<shard1::binary-size(2), shard2::binary-size(2), _rest::binary>> = canonical_digest

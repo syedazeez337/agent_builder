@@ -323,7 +323,7 @@ defmodule AB.Graph.Layout.Force do
       temp = max(max_step * (1.0 - iter / iterations), 0.5)
       pos_map = Map.new(cur_pos, fn {id, x, y} -> {id, {x, y}} end)
 
-      rep_forces = repulsion_forces(cur_pos, k_sq, method, config.theta)
+      rep_forces = do_repulsion(cur_pos, k_sq, method, config.theta)
       with_attr = apply_attraction(rep_forces, spring_edges, pos_map, k)
 
       cluster_centroids =
@@ -407,9 +407,10 @@ defmodule AB.Graph.Layout.Force do
 
   defp barnes_hut_repulsion(pos_list, k_sq, theta) do
     tree = build_quadtree(pos_list)
+    theta_sq = theta * theta
 
     Map.new(pos_list, fn {id, x, y} ->
-      force = query_quadtree(tree, id, x, y, k_sq, theta, true, {0.0, 0.0})
+      force = query_quadtree(tree, id, x, y, k_sq, theta_sq, true, {0.0, 0.0})
       {id, force}
     end)
   end
@@ -548,17 +549,17 @@ defmodule AB.Graph.Layout.Force do
          x,
          y,
          k_sq,
-         theta,
+         theta_sq,
          inside?,
          acc
        ) do
     dx = x - cx
     dy = y - cy
     dist_sq = dx * dx + dy * dy + 0.01
-    dist = :math.sqrt(dist_sq)
 
     # Never approximate a branch cell containing the target point itself.
-    if not inside? and size / dist < theta do
+    # Avoids :math.sqrt/1 by comparing size^2 < theta^2 * dist^2.
+    if not inside? and size * size < theta_sq * dist_sq do
       {ax, ay} = acc
       inv = k_sq * mass / dist_sq
       {ax + dx * inv, ay + dy * inv}
@@ -566,11 +567,10 @@ defmodule AB.Graph.Layout.Force do
       half = size / 2.0
       member = if inside?, do: quadrant(x, y, ox + half, oy + half)
 
-      acc
-      |> then(&query_quadtree(nw, id, x, y, k_sq, theta, member == 0, &1))
-      |> then(&query_quadtree(ne, id, x, y, k_sq, theta, member == 1, &1))
-      |> then(&query_quadtree(sw, id, x, y, k_sq, theta, member == 2, &1))
-      |> then(&query_quadtree(se, id, x, y, k_sq, theta, member == 3, &1))
+      acc = query_quadtree(nw, id, x, y, k_sq, theta_sq, member == 0, acc)
+      acc = query_quadtree(ne, id, x, y, k_sq, theta_sq, member == 1, acc)
+      acc = query_quadtree(sw, id, x, y, k_sq, theta_sq, member == 2, acc)
+      query_quadtree(se, id, x, y, k_sq, theta_sq, member == 3, acc)
     end
   end
 
@@ -708,15 +708,7 @@ defmodule AB.Graph.Layout.Force do
     {:error, {:invalid_option, :initial_positions, other}}
   end
 
-  defp validate_enum(key, value, allowed) do
-    if value in allowed, do: {:ok, value}, else: {:error, {:invalid_option, key, value}}
-  end
-
-  defp validate_pos_num(key, val, max_val) do
-    Budget.positive_float(val, max_val, {:invalid_option, key, val})
-  end
-
-  defp validate_non_neg_num(key, val, max_val) do
-    Budget.bounded_float(val, 0, max_val, {:invalid_option, key, val})
-  end
+  defp validate_enum(key, value, allowed), do: Layout.validate_enum(key, value, allowed)
+  defp validate_pos_num(key, val, max_val), do: Layout.validate_pos_num(key, val, max_val)
+  defp validate_non_neg_num(key, val, max_val), do: Layout.validate_non_neg_num(key, val, max_val)
 end

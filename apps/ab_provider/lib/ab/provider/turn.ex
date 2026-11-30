@@ -18,7 +18,7 @@ defmodule AB.Provider.Turn do
             open_tools: 0,
             bytes: 0,
             events: 0,
-            stop: nil
+            phase: :streaming
 
   @type t :: %__MODULE__{}
   @type command ::
@@ -109,27 +109,31 @@ defmodule AB.Provider.Turn do
   end
 
   @spec finish(t()) :: AB.Provider.outcome()
-  def finish(%{stop: nil}),
+  def finish(%{phase: :streaming}),
     do: {:error, %Error{type: :timeout_unknown_outcome, reason: :missing_message_stop}}
 
-  def finish(state) do
+  def finish(%{phase: {:stopped, stop}} = state) do
     content =
       state.content
       |> Enum.reverse()
       |> Enum.map(fn
-        {:text, parts} -> parts |> Enum.reverse() |> IO.iodata_to_binary()
-        {:tool, index} -> Map.fetch!(state.tools, index)
+        {:text, parts} ->
+          parts |> Enum.reverse() |> IO.iodata_to_binary()
+
+        {:tool, index} ->
+          {:closed, call} = Map.fetch!(state.tools, index)
+          call
       end)
 
-    emit(state.callback, {:message_stop, state.stop})
-    {:ok, %Result{content: content, stop_reason: state.stop, usage: state.usage}}
+    emit(state.callback, {:message_stop, stop})
+    {:ok, %Result{content: content, stop_reason: stop, usage: state.usage}}
   end
 
   @spec malformed() :: {:error, Error.t()}
   def malformed, do: {:error, %Error{type: :server_error, reason: :malformed_stream}}
 
   defp apply_command(%{events: count}, _) when count > @max_events, do: too_large()
-  defp apply_command(%{stop: stop}, _) when not is_nil(stop), do: malformed()
+  defp apply_command(%{phase: {:stopped, _}}, _), do: malformed()
 
   defp apply_command(state, {:text_delta, text} = event) when is_binary(text) do
     with {:ok, state} <- reserve(state, byte_size(text)) do
@@ -158,7 +162,7 @@ defmodule AB.Provider.Turn do
       state = %{
         state
         | content: [{:tool, index} | state.content],
-          tools: Map.put(state.tools, index, {id, tool, initial, [], 0}),
+          tools: Map.put(state.tools, index, {:open, id, tool, initial, [], 0}),
           tool_ids: MapSet.put(state.tool_ids, id),
           open_tools: state.open_tools + 1
       }
@@ -171,14 +175,17 @@ defmodule AB.Provider.Turn do
   end
 
   defp apply_command(state, {:tool_input_delta, index, text} = event) when is_binary(text) do
-    with {id, tool, initial, chunks, size} <- Map.get(state.tools, index),
+    with {:open, id, tool, initial, chunks, size} <- Map.get(state.tools, index),
          true <- text == "" or initial in [nil, %{}],
          size = size + byte_size(text),
          {:ok, state} <- reserve(state, byte_size(text), size) do
       if text == "" do
         {:ok, state}
       else
-        publish(put_in(state.tools[index], {id, tool, initial, [text | chunks], size}), event)
+        publish(
+          put_in(state.tools[index], {:open, id, tool, initial, [text | chunks], size}),
+          event
+        )
       end
     else
       {:error, _} = error -> error
@@ -187,13 +194,13 @@ defmodule AB.Provider.Turn do
   end
 
   defp apply_command(state, {:tool_use_stop, index}) do
-    with {id, tool, initial, chunks, _} <- Map.get(state.tools, index),
+    with {:open, id, tool, initial, chunks, _} <- Map.get(state.tools, index),
          {:ok, arguments} <- arguments(chunks, initial) do
       call = %{"id" => id, "tool" => tool, "arguments" => arguments}
 
       state = %{
         state
-        | tools: Map.put(state.tools, index, call),
+        | tools: Map.put(state.tools, index, {:closed, call}),
           open_tools: state.open_tools - 1
       }
 
@@ -220,7 +227,7 @@ defmodule AB.Provider.Turn do
               :pause_turn,
               :unknown
             ] do
-    {:ok, %{state | stop: stop}}
+    {:ok, %{state | phase: {:stopped, stop}}}
   end
 
   defp apply_command(_, _), do: malformed()

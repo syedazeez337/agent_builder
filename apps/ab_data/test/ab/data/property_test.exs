@@ -231,4 +231,48 @@ defmodule AB.Data.PropertyTest do
       assert {:ok, _encoded} = JSON.encode(errors)
     end
   end
+
+  property "JSON.decode rejects integers over 310 digits and accepts up to 310 digits" do
+    check all(
+            digits <- integer(1..500),
+            negative? <- boolean(),
+            lead <- integer(1..9)
+          ) do
+      sign = if negative?, do: "-", else: ""
+      literal = sign <> Integer.to_string(lead) <> String.duplicate("9", digits - 1)
+
+      if digits > 310 do
+        assert {:error, {:integer_too_large, ^digits}} = JSON.decode(literal)
+      else
+        assert {:ok, value} = JSON.decode(literal)
+        assert :ok = JSON.validate_value(value)
+        assert {:ok, _encoded} = JSON.encode(value)
+      end
+    end
+  end
+
+  property "JSON.decode enforces max_nodes across flat arrays" do
+    check all(
+            max_nodes <- integer(2..20),
+            count <- integer(1..30)
+          ) do
+      payload = "[" <> Enum.map_join(1..count, ",", &Integer.to_string/1) <> "]"
+      # 1 node for array + count leaf nodes
+      if count + 1 > max_nodes do
+        assert {:error, {:max_nodes_exceeded, ^max_nodes}} =
+                 JSON.decode(payload, max_nodes: max_nodes)
+      else
+        assert {:ok, list} = JSON.decode(payload, max_nodes: max_nodes)
+        assert length(list) == count
+      end
+    end
+  end
+
+  property "JSON boundary functions return error tuples for non-keyword option lists" do
+    check all(bad_opts <- list_of(one_of([integer(), binary()]), min_length: 1, max_length: 4)) do
+      assert {:error, {:invalid_option, :opts}} = JSON.decode("1", bad_opts)
+      assert {:error, {:encode_error, _}} = JSON.encode(1, bad_opts)
+      assert {:error, {:invalid_option, :opts}} = JSON.validate_value(1, bad_opts)
+    end
+  end
 end

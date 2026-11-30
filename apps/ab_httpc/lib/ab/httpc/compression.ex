@@ -4,21 +4,21 @@ defmodule AB.HTTPC.Compression do
   @spec content_encoding(map() | list()) ::
           :identity | :gzip | :deflate | {:unsupported, String.t()}
   def content_encoding(headers) do
-    value =
+    tokens =
       headers
-      |> find_header("content-encoding")
-      |> case do
-        nil -> ""
-        raw -> raw |> String.trim() |> String.downcase()
-      end
+      |> find_all_headers("content-encoding")
+      |> Enum.flat_map(&String.split(&1, ","))
+      |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+      |> Enum.reject(&(&1 == ""))
 
-    case value do
-      "" -> :identity
-      "identity" -> :identity
-      "gzip" -> :gzip
-      "x-gzip" -> :gzip
-      "deflate" -> :deflate
-      other -> {:unsupported, other}
+    non_identity = Enum.reject(tokens, &(&1 == "identity"))
+
+    case non_identity do
+      [] -> :identity
+      ["gzip"] -> :gzip
+      ["x-gzip"] -> :gzip
+      ["deflate"] -> :deflate
+      other -> {:unsupported, Enum.join(other, ", ")}
     end
   end
 
@@ -26,7 +26,15 @@ defmodule AB.HTTPC.Compression do
           {:ok, binary()}
           | {:error,
              {:response_too_large, pos_integer(), pos_integer()} | :invalid_compressed_body}
-  def decompress_bounded(body, :identity, _max_bytes), do: {:ok, body}
+  def decompress_bounded(body, :identity, max_bytes)
+      when is_binary(body) and is_integer(max_bytes) and max_bytes > 0 do
+    if byte_size(body) > max_bytes do
+      {:error, {:response_too_large, byte_size(body), max_bytes}}
+    else
+      {:ok, body}
+    end
+  end
+
   def decompress_bounded(<<>>, _encoding, _max_bytes), do: {:ok, <<>>}
 
   def decompress_bounded(body, encoding, max_bytes)
@@ -138,27 +146,29 @@ defmodule AB.HTTPC.Compression do
     _ -> :ok
   end
 
-  defp find_header(headers, target) when is_map(headers) do
-    Enum.find_value(headers, fn {name, val} ->
+  defp find_all_headers(headers, target) when is_map(headers) do
+    Enum.flat_map(headers, fn {name, val} ->
       if String.downcase(to_string(name)) == target do
         case val do
-          [first | _] when is_binary(first) -> first
-          bin when is_binary(bin) -> bin
-          _ -> nil
+          list when is_list(list) -> Enum.filter(list, &is_binary/1)
+          bin when is_binary(bin) -> [bin]
+          _ -> []
         end
+      else
+        []
       end
     end)
   end
 
-  defp find_header(headers, target) when is_list(headers) do
-    Enum.find_value(headers, fn
+  defp find_all_headers(headers, target) when is_list(headers) do
+    Enum.flat_map(headers, fn
       {name, val} when is_binary(val) ->
-        if String.downcase(to_string(name)) == target, do: val
+        if String.downcase(to_string(name)) == target, do: [val], else: []
 
       _ ->
-        nil
+        []
     end)
   end
 
-  defp find_header(_, _), do: nil
+  defp find_all_headers(_, _), do: []
 end

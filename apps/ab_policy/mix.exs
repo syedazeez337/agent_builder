@@ -11,7 +11,9 @@ defmodule AB.Policy.MixProject do
       lockfile: "../../mix.lock",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
-      deps: []
+      deps: [
+        {:stream_data, "~> 1.2", only: :test}
+      ]
     ]
   end
 

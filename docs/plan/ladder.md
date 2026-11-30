@@ -139,23 +139,23 @@ Goal: an issue in the ledger becomes a merged PR. One worker in a private worktr
 - One `GenServer` per agent under a `DynamicSupervisor` and `Registry`; model and tool loop; context compaction; budgets; checkpoint per turn; restart from the journal; project instruction and skill loader; CLI operator controls.
 - **Done when:** an agent finishes a small task in a worktree after being killed mid-run, using the mock provider in CI.
 
-### Rung 11. Harness plugins
-- **Needs:** 2, 3, 10.
-- Worker-engine plugin behaviour: brief and worktree in; event stream and typed result (`completed`, `failed`, `blocked`, `cancelled`, `unknown`) plus report out. Discovery, capabilities, version checks, per-plugin config.
-- Plugins: native engine (built in); Claude Code, Codex, agy (optional, external).
-- **Done when:** one brief runs through the native engine and one external plugin with schema-valid results; CI uses recorded streams.
-
 ### Rung 12. Forge adapter
 - **Needs:** 2, 3, 6.
 - GitHub through `gh` or REST: PRs, checks, comments, merge with the expected head SHA, rate limits; forge-write credentials only with the dispatcher.
 - **Done when:** a merge is refused when the head moved after review, against a test repository.
 
 ### Rung 13. Minimal factory
-- **Needs:** 9, 10, 11, 12.
-- Ledger as journaled events; issue lifecycle `gen_statem`; dispatcher; cross-family review; gate (pure rules, approval bound to head SHA, verification receipt and policy version); dispatcher-only merge; tier C owner questions; CLI control plane.
+- **Needs:** 9, 10, 12.
+- Native worker behind a worker-engine behaviour. Journaled issue ledger, `gen_statem` lifecycle, dispatcher and CLI control plane. Cross-family review and a pure gate bind approval, verification and policy version to the candidate SHA. Only the dispatcher merges. Tier C requires an owner decision.
 - **Milestone 1 done when:** on all three OSes, an issue goes from ledger to merged PR with only the gate deciding, a tier C change stops for the owner, and kill tests at every effect boundary recover.
 
 ## Milestone 2: watch and connect
+
+### Rung 11. Harness plugins
+- **Needs:** 2, 3, 10.
+- Worker-engine plugin behaviour: brief and worktree in; event stream and typed result (`completed`, `failed`, `blocked`, `cancelled`, `unknown`) plus report out. Discovery, capabilities, version checks, per-plugin config.
+- Plugins: native engine (built in); Claude Code, Codex, agy (optional, external).
+- **Done when:** one brief runs through the native engine and one external plugin with schema-valid results; CI uses recorded streams.
 
 ### Rung 14. HTTP server
 - **Needs:** 0, 5.

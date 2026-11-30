@@ -97,49 +97,79 @@ defmodule AB.Workspace.Git.Parser do
     if :binary.last(line) == ?\r, do: binary_part(line, 0, byte_size(line) - 1), else: line
   end
 
-  defp worktree_records([], nil, [_ | _] = done), do: {:ok, Enum.reverse(done)}
+  defp worktree_records(lines, nil, done), do: worktree_scan(lines, :between_records, done)
 
-  defp worktree_records(["" | rest], nil, done), do: worktree_records(rest, nil, done)
+  defp worktree_scan([], :between_records, [_ | _] = done), do: {:ok, Enum.reverse(done)}
 
-  defp worktree_records(["" | rest], tree, done),
-    do: worktree_records(rest, nil, [tree | done])
+  defp worktree_scan(["" | rest], :between_records, done),
+    do: worktree_scan(rest, :between_records, done)
 
-  defp worktree_records([<<"worktree ", path::binary>> | rest], nil, done) when path != "" do
-    tree = %{path: path, head: nil, branch: nil, detached: false, lock: nil, bare: false}
-    worktree_records(rest, tree, done)
+  defp worktree_scan(["" | rest], {:in_record, acc}, done),
+    do: worktree_scan(rest, :between_records, [finalize_worktree(acc) | done])
+
+  defp worktree_scan([<<"worktree ", path::binary>> | rest], :between_records, done)
+       when path != "" do
+    acc = %{path: path, head: :unset, ref_state: :unset, lock: :unlocked, bare: false}
+    worktree_scan(rest, {:in_record, acc}, done)
   end
 
-  defp worktree_records([<<"HEAD ", head::binary>> | rest], %{head: nil} = tree, done) do
+  defp worktree_scan(
+         [<<"HEAD ", head::binary>> | rest],
+         {:in_record, %{head: :unset} = acc},
+         done
+       ) do
     if oid?(head),
-      do: worktree_records(rest, %{tree | head: head}, done),
+      do: worktree_scan(rest, {:in_record, %{acc | head: {:ok, head}}}, done),
       else: {:error, :invalid_git_output}
   end
 
-  defp worktree_records(
+  defp worktree_scan(
          [<<"branch ", ref::binary>> | rest],
-         %{branch: nil, detached: false} = tree,
+         {:in_record, %{ref_state: :unset} = acc},
          done
        )
        when ref != "",
-       do: worktree_records(rest, %{tree | branch: ref}, done)
+       do: worktree_scan(rest, {:in_record, %{acc | ref_state: {:branch, ref}}}, done)
 
-  defp worktree_records(["detached" | rest], %{branch: nil, detached: false} = tree, done),
-    do: worktree_records(rest, %{tree | detached: true}, done)
+  defp worktree_scan(["detached" | rest], {:in_record, %{ref_state: :unset} = acc}, done),
+    do: worktree_scan(rest, {:in_record, %{acc | ref_state: :detached}}, done)
 
-  defp worktree_records(["bare" | rest], %{bare: false} = tree, done),
-    do: worktree_records(rest, %{tree | bare: true}, done)
+  defp worktree_scan(["bare" | rest], {:in_record, %{bare: false} = acc}, done),
+    do: worktree_scan(rest, {:in_record, %{acc | bare: true}}, done)
 
-  defp worktree_records(["locked" | rest], %{lock: nil} = tree, done),
-    do: worktree_records(rest, %{tree | lock: ""}, done)
+  defp worktree_scan(["locked" | rest], {:in_record, %{lock: :unlocked} = acc}, done),
+    do: worktree_scan(rest, {:in_record, %{acc | lock: {:locked, ""}}}, done)
 
-  defp worktree_records([<<"locked ", reason::binary>> | rest], %{lock: nil} = tree, done),
-    do: worktree_records(rest, %{tree | lock: reason}, done)
+  defp worktree_scan(
+         [<<"locked ", reason::binary>> | rest],
+         {:in_record, %{lock: :unlocked} = acc},
+         done
+       ),
+       do: worktree_scan(rest, {:in_record, %{acc | lock: {:locked, reason}}}, done)
 
-  defp worktree_records(["prunable" | rest], %{} = tree, done),
-    do: worktree_records(rest, tree, done)
+  defp worktree_scan(["prunable" | rest], {:in_record, acc}, done),
+    do: worktree_scan(rest, {:in_record, acc}, done)
 
-  defp worktree_records([<<"prunable ", _reason::binary>> | rest], %{} = tree, done),
-    do: worktree_records(rest, tree, done)
+  defp worktree_scan([<<"prunable ", _reason::binary>> | rest], {:in_record, acc}, done),
+    do: worktree_scan(rest, {:in_record, acc}, done)
 
-  defp worktree_records(_records, _tree, _done), do: {:error, :invalid_git_output}
+  defp worktree_scan(_records, _state, _done), do: {:error, :invalid_git_output}
+
+  defp finalize_worktree(acc) do
+    {branch, detached} =
+      case acc.ref_state do
+        :unset -> {nil, false}
+        {:branch, ref} -> {ref, false}
+        :detached -> {nil, true}
+      end
+
+    %{
+      path: acc.path,
+      head: if(match?({:ok, _}, acc.head), do: elem(acc.head, 1), else: nil),
+      branch: branch,
+      detached: detached,
+      lock: if(match?({:locked, _}, acc.lock), do: elem(acc.lock, 1), else: nil),
+      bare: acc.bare
+    }
+  end
 end

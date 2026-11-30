@@ -801,17 +801,9 @@ defmodule AB.Graph.Layout.Layered do
     end
   end
 
-  defp validate_enum(key, value, allowed) do
-    if value in allowed, do: {:ok, value}, else: {:error, {:invalid_option, key, value}}
-  end
-
-  defp validate_pos_num(key, val) do
-    Budget.positive_float(val, @max_spacing, {:invalid_option, key, val})
-  end
-
-  defp validate_non_neg_num(key, val) do
-    Budget.bounded_float(val, 0, @max_spacing, {:invalid_option, key, val})
-  end
+  defp validate_enum(key, value, allowed), do: Layout.validate_enum(key, value, allowed)
+  defp validate_pos_num(key, val), do: Layout.validate_pos_num(key, val, @max_spacing)
+  defp validate_non_neg_num(key, val), do: Layout.validate_non_neg_num(key, val, @max_spacing)
 
   defp validate_non_neg_int(_key, val) when is_integer(val) and val >= 0, do: {:ok, val}
   defp validate_non_neg_int(key, val), do: {:error, {:invalid_option, key, val}}

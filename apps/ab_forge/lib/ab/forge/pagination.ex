@@ -111,40 +111,45 @@ defmodule AB.Forge.Pagination do
   end
 
   # Splits comma-separated Link entries while ignoring commas inside `<...>` or `"..."`.
+  # Explicit 3-state lexer: `:normal | :in_angle | :in_quote`.
   defp split_links(header) do
-    split_links(header, false, false, [], [])
+    split_links(header, :normal, [], [])
   end
 
-  defp split_links(<<>>, _in_angle, _in_quote, current, acc) do
+  defp split_links(<<>>, _mode, current, acc) do
     entry = current |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
     items = if entry == "", do: acc, else: [entry | acc]
     Enum.reverse(items)
   end
 
-  defp split_links(<<"<", rest::binary>>, false, false, current, acc) do
-    split_links(rest, true, false, [?< | current], acc)
+  defp split_links(<<"<", rest::binary>>, :normal, current, acc) do
+    split_links(rest, :in_angle, [?< | current], acc)
   end
 
-  defp split_links(<<">", rest::binary>>, true, false, current, acc) do
-    split_links(rest, false, false, [?> | current], acc)
+  defp split_links(<<">", rest::binary>>, :in_angle, current, acc) do
+    split_links(rest, :normal, [?> | current], acc)
   end
 
-  defp split_links(<<"\\\"", rest::binary>>, false, true, current, acc) do
-    split_links(rest, false, true, ["\\\"" | current], acc)
+  defp split_links(<<"\\\"", rest::binary>>, :in_quote, current, acc) do
+    split_links(rest, :in_quote, ["\\\"" | current], acc)
   end
 
-  defp split_links(<<"\"", rest::binary>>, false, in_quote, current, acc) do
-    split_links(rest, false, not in_quote, [?" | current], acc)
+  defp split_links(<<"\"", rest::binary>>, :normal, current, acc) do
+    split_links(rest, :in_quote, [?" | current], acc)
   end
 
-  defp split_links(<<",", rest::binary>>, false, false, current, acc) do
+  defp split_links(<<"\"", rest::binary>>, :in_quote, current, acc) do
+    split_links(rest, :normal, [?" | current], acc)
+  end
+
+  defp split_links(<<",", rest::binary>>, :normal, current, acc) do
     entry = current |> Enum.reverse() |> IO.iodata_to_binary() |> String.trim()
     next_acc = if entry == "", do: acc, else: [entry | acc]
-    split_links(rest, false, false, [], next_acc)
+    split_links(rest, :normal, [], next_acc)
   end
 
-  defp split_links(<<byte, rest::binary>>, in_angle, in_quote, current, acc) do
-    split_links(rest, in_angle, in_quote, [byte | current], acc)
+  defp split_links(<<byte, rest::binary>>, mode, current, acc) do
+    split_links(rest, mode, [byte | current], acc)
   end
 
   defp parse_entry(entry) do
