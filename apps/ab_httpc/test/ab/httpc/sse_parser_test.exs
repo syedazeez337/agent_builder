@@ -243,5 +243,31 @@ defmodule AB.HTTPC.SSEParserTest do
         assert actual == expected
       end
     end
+
+    property "oversized retry: values are ignored without bignum allocation and valid ones parse" do
+      check all(
+              digits <- StreamData.integer(1..64),
+              digit <- StreamData.member_of(["1", "2", "5", "9"])
+            ) do
+        raw = String.duplicate(digit, digits)
+        {:ok, [event], _parser} = Parser.feed(Parser.new(), "retry: #{raw}\ndata: ok\n\n")
+
+        if digits > 12 do
+          assert event.retry == nil
+        else
+          assert event.retry == String.to_integer(raw)
+        end
+      end
+    end
+
+    property "has_pending?/1 reports true whenever retry: or trailing CR is buffered" do
+      check all(ms <- StreamData.integer(0..60_000)) do
+        {:ok, [], p1} = Parser.feed(Parser.new(), "retry: #{ms}\n")
+        assert Parser.has_pending?(p1)
+
+        {:ok, [], p2} = Parser.feed(Parser.new(), "\r")
+        assert Parser.has_pending?(p2)
+      end
+    end
   end
 end

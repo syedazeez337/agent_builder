@@ -46,7 +46,7 @@ defmodule AB.Policy.NativeAudit do
   ]
 
   @typedoc "One reason a package was flagged."
-  @type finding :: %{package: atom(), reason: String.t()}
+  @type finding :: %{package: atom() | String.t(), reason: String.t()}
 
   @typedoc "Options for `audit_project/1`."
   @type option ::
@@ -72,27 +72,32 @@ defmodule AB.Policy.NativeAudit do
     deps_path = Keyword.fetch!(opts, :deps_path)
     allowlist = Keyword.get(opts, :allowlist, [])
     resolved = Keyword.get(opts, :resolved, %{})
-    fetched = subdirs(deps_path)
-    apps = opts |> Keyword.get(:apps_path) |> subdirs() |> Map.filter(&mix_project?/1)
+    {fetched, fetched_findings} = subdirs(deps_path)
+    {raw_apps, app_findings} = opts |> Keyword.get(:apps_path) |> subdirs()
+    apps = Map.filter(raw_apps, &mix_project?/1)
 
     {locked, lock_findings} = read_lock(Keyword.fetch!(opts, :lockfile))
 
     missing_locked =
-      for dep <- locked, not Map.has_key?(fetched, dep), dep not in allowlist do
+      for dep <- locked, not Map.has_key?(fetched, dep), not allowlisted?(dep, allowlist) do
         %{package: dep, reason: "is in the lockfile but not fetched; run mix deps.get"}
       end
 
     missing_resolved =
-      for {dep, path} <- Enum.sort(resolved), not File.dir?(path), dep not in allowlist do
+      for {dep, path} <- Enum.sort(resolved),
+          not File.dir?(path),
+          not allowlisted?(dep, allowlist) do
         %{package: dep, reason: "is resolved by Mix but its source is missing: #{path}"}
       end
 
     sources =
       [fetched, apps, Map.filter(resolved, fn {_dep, path} -> File.dir?(path) end)]
       |> Enum.flat_map(&Map.to_list/1)
-      |> Enum.uniq_by(fn {_name, path} -> path |> Path.expand() |> String.downcase() end)
+      |> Enum.uniq_by(fn {_name, path} -> dedupe_key(path) end)
 
-    lock_findings ++ missing_locked ++ missing_resolved ++ scan(sources, allowlist)
+    fetched_findings ++
+      app_findings ++
+      lock_findings ++ missing_locked ++ missing_resolved ++ scan(sources, allowlist)
   end
 
   defp mix_project?({_name, path}), do: File.regular?(Path.join(path, "mix.exs"))
@@ -104,10 +109,12 @@ defmodule AB.Policy.NativeAudit do
   `allowlist` are skipped. The same name may appear more than once with different
   sources; each source is scanned.
   """
-  @spec scan(%{atom() => Path.t()} | [{atom(), Path.t()}], [atom()]) :: [finding()]
+  @spec scan(%{optional(atom() | String.t()) => Path.t()} | [{atom() | String.t(), Path.t()}], [
+          atom()
+        ]) :: [finding()]
   def scan(packages, allowlist \\ []) when is_list(allowlist) do
     packages
-    |> Enum.reject(fn {name, _path} -> name in allowlist end)
+    |> Enum.reject(fn {name, _path} -> allowlisted?(name, allowlist) end)
     |> Enum.sort()
     |> Enum.flat_map(fn {name, path} ->
       path |> reasons() |> Enum.map(&%{package: name, reason: &1})
@@ -158,7 +165,7 @@ defmodule AB.Policy.NativeAudit do
           content
           |> String.split(["\r\n", "\n"])
           |> Enum.filter(&String.starts_with?(&1, "\t"))
-          |> Enum.map(&Regex.replace(~r/#.*$/, &1, ""))
+          |> Enum.map(&strip_line_comments(&1, ?#))
 
         if Enum.any?(recipes, &Regex.match?(@makefile_compiler, &1)),
           do: ["has a #{entry} that invokes a native compiler"],
@@ -185,9 +192,54 @@ defmodule AB.Policy.NativeAudit do
     end
   end
 
-  # Approximate: drops line comments so a mention in a comment is not a finding.
-  defp strip_comments(content, "rebar.config"), do: Regex.replace(~r/%.*$/m, content, "")
-  defp strip_comments(content, _mix_exs), do: Regex.replace(~r/#.*$/m, content, "")
+  # String-aware line-comment stripper so `#` or `%` inside string literals
+  # never hides a trailing native marker.
+  defp strip_comments(content, "rebar.config"), do: strip_line_comments(content, ?%)
+  defp strip_comments(content, _mix_exs), do: strip_line_comments(content, ?#)
+
+  defp strip_line_comments(content, comment_char) do
+    strip_scan(content, comment_char, :code, [])
+    |> Enum.reverse()
+    |> IO.iodata_to_binary()
+  end
+
+  defp strip_scan(<<>>, _comment, _mode, acc), do: acc
+
+  defp strip_scan(<<c, rest::binary>>, c, :code, acc) do
+    strip_scan(skip_to_newline(rest), c, :code, acc)
+  end
+
+  defp strip_scan(<<"\"", rest::binary>>, comment, :code, acc) do
+    strip_scan(rest, comment, :double_quote, ["\"" | acc])
+  end
+
+  defp strip_scan(<<"'", rest::binary>>, comment, :code, acc) do
+    strip_scan(rest, comment, :single_quote, ["'" | acc])
+  end
+
+  defp strip_scan(<<"\\", ch, rest::binary>>, comment, :double_quote, acc) do
+    strip_scan(rest, comment, :double_quote, [<<?\\, ch>> | acc])
+  end
+
+  defp strip_scan(<<"\"", rest::binary>>, comment, :double_quote, acc) do
+    strip_scan(rest, comment, :code, ["\"" | acc])
+  end
+
+  defp strip_scan(<<"\\", ch, rest::binary>>, comment, :single_quote, acc) do
+    strip_scan(rest, comment, :single_quote, [<<?\\, ch>> | acc])
+  end
+
+  defp strip_scan(<<"'", rest::binary>>, comment, :single_quote, acc) do
+    strip_scan(rest, comment, :code, ["'" | acc])
+  end
+
+  defp strip_scan(<<ch, rest::binary>>, comment, mode, acc) do
+    strip_scan(rest, comment, mode, [ch | acc])
+  end
+
+  defp skip_to_newline(<<>>), do: <<>>
+  defp skip_to_newline(<<"\n", _::binary>> = rest), do: rest
+  defp skip_to_newline(<<_, rest::binary>>), do: skip_to_newline(rest)
 
   defp binary_reasons(path) do
     {files, errors} = walk(path, true)
@@ -302,21 +354,30 @@ defmodule AB.Policy.NativeAudit do
   defp native_header?(<<0xCA, 0xFE, 0xBA, 0xBF, _::binary>>, _io), do: true
   defp native_header?(_header, _io), do: false
 
-  defp subdirs(nil), do: %{}
+  defp subdirs(nil), do: {%{}, []}
 
   defp subdirs(dir) do
     case File.ls(dir) do
       {:ok, entries} ->
-        for entry <- entries,
-            File.dir?(Path.join(dir, entry)),
-            into: %{},
-            do: {String.to_atom(entry), Path.join(dir, entry)}
+        found =
+          for entry <- entries,
+              File.dir?(Path.join(dir, entry)),
+              into: %{},
+              do: {safe_package_name(entry), Path.join(dir, entry)}
+
+        {found, []}
 
       {:error, :enoent} ->
-        %{}
+        {%{}, []}
 
       {:error, reason} ->
-        raise File.Error, reason: reason, action: "list directory", path: dir
+        {%{},
+         [
+           %{
+             package: safe_package_name(Path.basename(dir)),
+             reason: "directory #{dir} could not be read (#{:file.format_error(reason)})"
+           }
+         ]}
     end
   end
 
@@ -326,7 +387,11 @@ defmodule AB.Policy.NativeAudit do
         # mix.lock quotes every key, which would print a warning per entry.
         case Code.string_to_quoted(content, emit_warnings: false) do
           {:ok, {:%{}, _, pairs}} ->
-            {for({name, _} <- pairs, is_atom(name) or is_binary(name), do: to_atom(name)), []}
+            {for(
+               {name, _} <- pairs,
+               is_atom(name) or is_binary(name),
+               do: safe_package_name(name)
+             ), []}
 
           _ ->
             {[], [%{package: :"mix.lock", reason: "lockfile could not be parsed"}]}
@@ -341,6 +406,25 @@ defmodule AB.Policy.NativeAudit do
     end
   end
 
-  defp to_atom(name) when is_atom(name), do: name
-  defp to_atom(name) when is_binary(name), do: String.to_atom(name)
+  defp safe_package_name(name) when is_atom(name), do: name
+
+  defp safe_package_name(name) when is_binary(name) do
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> name
+  end
+
+  defp allowlisted?(name, allowlist) do
+    name in allowlist or
+      (is_binary(name) and Enum.any?(allowlist, &(Atom.to_string(&1) == name)))
+  end
+
+  defp dedupe_key(path) do
+    expanded = Path.expand(path)
+
+    case :os.type() do
+      {:unix, :linux} -> expanded
+      _ -> String.downcase(expanded)
+    end
+  end
 end

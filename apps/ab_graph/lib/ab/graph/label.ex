@@ -46,11 +46,50 @@ defmodule AB.Graph.Label do
   def escape_xml(text) do
     text
     |> normalize()
-    |> String.replace("&", "&amp;")
-    |> String.replace("<", "&lt;")
-    |> String.replace(">", "&gt;")
-    |> String.replace("\"", "&quot;")
-    |> String.replace("'", "&#39;")
+    |> escape_xml_bytes()
+  end
+
+  @doc false
+  @spec escape_xml_bytes(term()) :: String.t() | {:error, term()}
+  def escape_xml_bytes(text) when is_binary(text) do
+    case :binary.match(text, ["&", "<", ">", "\"", "'"]) do
+      :nomatch -> text
+      _ -> escape_xml_scan(text, 0, 0, byte_size(text), [])
+    end
+  end
+
+  def escape_xml_bytes(other), do: {:error, {:invalid_argument, :escape_xml_bytes, other}}
+
+  defp escape_xml_scan(text, start, offset, len, acc) when offset >= len do
+    tail = if start < len, do: [binary_part(text, start, len - start) | acc], else: acc
+    tail |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp escape_xml_scan(text, start, offset, len, acc) do
+    case :binary.match(text, ["&", "<", ">", "\"", "'"], scope: {offset, len - offset}) do
+      :nomatch ->
+        tail = if start < len, do: [binary_part(text, start, len - start) | acc], else: acc
+        tail |> Enum.reverse() |> IO.iodata_to_binary()
+
+      {pos, 1} ->
+        entity =
+          case :binary.at(text, pos) do
+            ?& -> "&amp;"
+            ?< -> "&lt;"
+            ?> -> "&gt;"
+            ?" -> "&quot;"
+            ?' -> "&#39;"
+          end
+
+        acc =
+          if pos > start do
+            [entity, binary_part(text, start, pos - start) | acc]
+          else
+            [entity | acc]
+          end
+
+        escape_xml_scan(text, pos + 1, pos + 1, len, acc)
+    end
   end
 
   @doc """

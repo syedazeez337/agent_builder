@@ -883,11 +883,19 @@ defmodule AB.Tools.DispatchTest do
 
   test "overloaded task supervisor rejects call without leaving unresolved intent (W8)", ctx do
     tight_sup = start_supervised!({Task.Supervisor, max_children: 1}, id: :tight_sup)
-    clock_server = start_supervised!(Clock.Test, id: :overload_clock)
-    clock = Clock.Test.clock(clock_server)
-    timed_ctx = %{ctx.context | clock: clock}
+    parent = self()
 
-    :ok = Script.enqueue(ctx.script, {:sleep, 5_000})
+    :ok =
+      Script.enqueue(ctx.script, fn _input, _context, _deadline ->
+        send(parent, {:slot_held, self()})
+
+        receive do
+          :release_slot -> {:ok, "first done"}
+        after
+          30_000 -> {:error, :test_timeout}
+        end
+      end)
+
     :ok = Script.enqueue(ctx.script, {:ok, "should not start"})
 
     first =
@@ -896,28 +904,30 @@ defmodule AB.Tools.DispatchTest do
           ctx.bound_journal,
           "demo.write",
           %{"path" => "lib/first.ex"},
-          timed_ctx,
+          ctx.context,
           registry: ctx.registry,
           task_supervisor: tight_sup,
-          timeout_ms: 10_000
+          timeout_ms: 30_000
         )
       end)
 
-    assert :ok = Clock.Test.await_pending(clock, 2, 1_000)
+    assert_receive {:slot_held, worker_pid}, 30_000
+    worker_mon = Process.monitor(worker_pid)
 
     assert {:error, :overloaded} =
              Tools.dispatch(
                ctx.bound_journal,
                "demo.write",
                %{"path" => "lib/second.ex"},
-               timed_ctx,
+               ctx.context,
                registry: ctx.registry,
                task_supervisor: tight_sup,
-               timeout_ms: 10_000
+               timeout_ms: 30_000
              )
 
-    assert :ok = Clock.Test.advance(clock, 5_000)
-    assert {:ok, %Result{}} = Task.await(first, 5_000)
+    send(worker_pid, :release_slot)
+    assert_receive {:DOWN, ^worker_mon, :process, ^worker_pid, :normal}, 30_000
+    assert {:ok, %Result{}} = Task.await(first, 30_000)
     assert {:ok, []} = Journal.list_unresolved(ctx.journal, 1, 10, 5_000)
     assert length(Script.calls(ctx.script)) == 1
   end

@@ -8,11 +8,17 @@ defmodule Mix.Tasks.Ab.Bench do
       mix ab.bench
       mix ab.bench --json
       mix ab.bench --adapter MyExplorer.BenchAdapter --json
+      mix ab.bench --json --enforce-targets
 
   The adapter must be a compiled module from an app loaded by Mix. The
   default run reports a partial result and checks source opening and graph
-  rendering. A measured failure exits with status 1. Compile first when
-  piping JSON to avoid Mix compiler output before the report.
+  rendering. Compile first when piping JSON to avoid Mix compiler output
+  before the report.
+
+  Timing targets are not enforced by default, so slow runners do not fail
+  when workloads succeed over budget. Pass `--enforce-targets` to exit with
+  status 1 when any workload exceeds its latency target. Accuracy,
+  verification, timeout and cleanup failures always exit with status 1.
 
   With `--json`, the task suppresses benchmark logs and redirects stdout from
   benchmark workers and their child processes to stderr so stdout stays a
@@ -31,15 +37,22 @@ defmodule Mix.Tasks.Ab.Bench do
   @spec run([String.t()]) :: :ok
   def run(args) do
     {opts, remaining, invalid} =
-      OptionParser.parse(args, strict: [json: [:boolean, :keep], adapter: [:string, :keep]])
+      OptionParser.parse(args,
+        strict: [
+          json: [:boolean, :keep],
+          adapter: [:string, :keep],
+          enforce_targets: [:boolean, :keep]
+        ]
+      )
 
     if remaining != [] or invalid != [] or
          length(opts) != length(Keyword.keys(opts) |> Enum.uniq()) do
-      Mix.raise("usage: mix ab.bench [--json] [--adapter Module]")
+      Mix.raise("usage: mix ab.bench [--json] [--adapter Module] [--enforce-targets]")
     end
 
     adapter = find_adapter(opts[:adapter])
     json? = opts[:json] == true
+    enforce_targets? = opts[:enforce_targets] == true
     redirect_gl = if json?, do: Process.whereis(:standard_error), else: nil
 
     outcome =
@@ -47,7 +60,7 @@ defmodule Mix.Tasks.Ab.Bench do
         case run_with_group_leader(redirect_gl, fn -> AB.Bench.run(adapter: adapter) end) do
           {:ok, report} ->
             Mix.shell().info(if json?, do: encode(report), else: Report.text(report))
-            {:ok, report.status}
+            {:ok, report}
 
           {:error, reason} ->
             {:error, reason}
@@ -55,9 +68,15 @@ defmodule Mix.Tasks.Ab.Bench do
       end)
 
     case outcome do
-      {:ok, :failed} -> Mix.raise("Explorer benchmark failed.")
-      {:ok, _status} -> :ok
-      {:error, reason} -> Mix.raise("Explorer benchmark could not run (#{inspect(reason)}).")
+      {:ok, report} ->
+        if failed_report?(report, enforce_targets?) do
+          Mix.raise("Explorer benchmark failed.")
+        else
+          :ok
+        end
+
+      {:error, reason} ->
+        Mix.raise("Explorer benchmark could not run (#{inspect(reason)}).")
     end
   end
 
@@ -148,6 +167,23 @@ defmodule Mix.Tasks.Ab.Bench do
         nil
     end
   end
+
+  defp failed_report?(%{status: :failed}, true), do: true
+  defp failed_report?(%{status: _other}, true), do: false
+
+  defp failed_report?(report, false) do
+    report.cleanup != :passed or
+      report.accuracy.status == :failed or
+      Enum.any?(timing_entries(report), &non_target_failure?/1)
+  end
+
+  defp timing_entries(%{timings: %{index: index, open_file: open_file, render_graph: graphs}}) do
+    [index, open_file | graphs]
+  end
+
+  defp non_target_failure?(%{status: :failed, error: :over_target}), do: false
+  defp non_target_failure?(%{status: :failed}), do: true
+  defp non_target_failure?(_entry), do: false
 
   defp existing_atom(name) do
     {:ok, String.to_existing_atom(name)}

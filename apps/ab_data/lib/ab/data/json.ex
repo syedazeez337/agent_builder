@@ -39,7 +39,8 @@ defmodule AB.Data.JSON do
   @default_max_bytes 10 * 1024 * 1024
   @default_max_depth 64
   @default_max_nodes 100_000
-  @max_abs_integer Integer.pow(10, 310) - 1
+  @max_integer_digits 310
+  @max_abs_integer Integer.pow(10, @max_integer_digits) - 1
   @max_safe_integer Integer.pow(2, 53) - 1
   @max_finite_float_int (Integer.pow(2, 53) - 1) * Integer.pow(2, 971)
 
@@ -80,6 +81,7 @@ defmodule AB.Data.JSON do
           {:invalid_utf8, String.t()}
           | {:invalid_key, String.t()}
           | {:unsupported_type, String.t(), atom()}
+          | {:integer_too_large, String.t()}
           | {:improper_list, String.t()}
           | {:max_depth_exceeded, String.t(), pos_integer()}
           | {:max_nodes_exceeded, pos_integer()}
@@ -116,39 +118,49 @@ defmodule AB.Data.JSON do
   def decode(binary, opts \\ [])
 
   def decode(binary, opts) when is_binary(binary) and is_list(opts) do
-    start = System.monotonic_time()
-    max_bytes = Keyword.get(opts, :max_bytes, @default_max_bytes)
-    max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
-    max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
-    reject_dups? = Keyword.get(opts, :reject_duplicate_keys, true)
-    bytes = byte_size(binary)
+    if Keyword.keyword?(opts) do
+      start = System.monotonic_time()
+      max_bytes = Keyword.get(opts, :max_bytes, @default_max_bytes)
+      max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
+      max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
+      reject_dups? = Keyword.get(opts, :reject_duplicate_keys, true)
+      bytes = byte_size(binary)
 
-    result = do_decode(binary, bytes, max_bytes, max_depth, max_nodes, reject_dups?)
+      result = do_decode(binary, bytes, max_bytes, max_depth, max_nodes, reject_dups?)
 
-    {status, reason_tag} =
-      case result do
-        {:ok, _value} -> {:ok, nil}
-        {:error, reason} -> {:error, Telemetry.error_tag(reason)}
-      end
+      {status, reason_tag} =
+        case result do
+          {:ok, _value} -> {:ok, nil}
+          {:error, reason} -> {:error, Telemetry.error_tag(reason)}
+        end
 
-    Telemetry.emit(
-      [:ab, :data, :json, :decode],
-      %{duration: Telemetry.duration_since(start), bytes: bytes},
-      %{result: status, reason: reason_tag, reject_duplicate_keys: reject_dups? == true}
-    )
+      Telemetry.emit(
+        [:ab, :data, :json, :decode],
+        %{duration: Telemetry.duration_since(start), bytes: bytes},
+        %{result: status, reason: reason_tag, reject_duplicate_keys: reject_dups? == true}
+      )
 
-    result
+      result
+    else
+      {:error, {:invalid_option, :opts}}
+    end
   end
 
   def decode(_other, opts) when is_list(opts) do
-    Telemetry.emit(
-      [:ab, :data, :json, :decode],
-      %{duration: 0, bytes: 0},
-      %{result: :error, reason: :invalid_input, reject_duplicate_keys: true}
-    )
+    if Keyword.keyword?(opts) do
+      Telemetry.emit(
+        [:ab, :data, :json, :decode],
+        %{duration: 0, bytes: 0},
+        %{result: :error, reason: :invalid_input, reject_duplicate_keys: true}
+      )
 
-    {:error, {:invalid_input, :expected_binary}}
+      {:error, {:invalid_input, :expected_binary}}
+    else
+      {:error, {:invalid_option, :opts}}
+    end
   end
+
+  def decode(_other, _opts), do: {:error, {:invalid_option, :opts}}
 
   @doc "Decodes a JSON binary or raises `ArgumentError` on failure."
   @spec decode!(term(), [decode_option()]) :: term()
@@ -186,31 +198,35 @@ defmodule AB.Data.JSON do
   @spec encode_to_iodata(term(), [encode_option()]) ::
           {:ok, iodata()} | {:error, encode_error()}
   def encode_to_iodata(term, opts \\ []) when is_list(opts) do
-    start = System.monotonic_time()
-    canonical? = Keyword.get(opts, :canonical, false)
-    encoder = if canonical?, do: &canonical_encode/2, else: &strict_encode/2
+    if not Keyword.keyword?(opts) do
+      {:error, {:encode_error, "expected keyword list options"}}
+    else
+      start = System.monotonic_time()
+      canonical? = Keyword.get(opts, :canonical, false)
+      encoder = if canonical?, do: &canonical_encode/2, else: &strict_encode/2
 
-    result =
-      try do
-        {:ok, JSON.encode_to_iodata!(term, encoder)}
-      rescue
-        error in [Protocol.UndefinedError, ArgumentError, ErlangError] ->
-          {:error, {:encode_error, Exception.message(error)}}
-      end
+      result =
+        try do
+          {:ok, JSON.encode_to_iodata!(term, encoder)}
+        rescue
+          error in [Protocol.UndefinedError, ArgumentError, ErlangError] ->
+            {:error, {:encode_error, Exception.message(error)}}
+        end
 
-    {status, bytes, reason_tag} =
-      case result do
-        {:ok, iodata} -> {:ok, IO.iodata_length(iodata), nil}
-        {:error, reason} -> {:error, 0, Telemetry.error_tag(reason)}
-      end
+      {status, bytes, reason_tag} =
+        case result do
+          {:ok, iodata} -> {:ok, IO.iodata_length(iodata), nil}
+          {:error, reason} -> {:error, 0, Telemetry.error_tag(reason)}
+        end
 
-    Telemetry.emit(
-      [:ab, :data, :json, :encode],
-      %{duration: Telemetry.duration_since(start), bytes: bytes},
-      %{result: status, canonical: canonical? == true, reason: reason_tag}
-    )
+      Telemetry.emit(
+        [:ab, :data, :json, :encode],
+        %{duration: Telemetry.duration_since(start), bytes: bytes},
+        %{result: status, canonical: canonical? == true, reason: reason_tag}
+      )
 
-    result
+      result
+    end
   end
 
   @doc "Encodes an Elixir term to a JSON binary string."
@@ -257,21 +273,25 @@ defmodule AB.Data.JSON do
   """
   @spec validate_value(term(), [validate_value_option()]) :: :ok | {:error, value_error()}
   def validate_value(value, opts \\ []) when is_list(opts) do
-    max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
-    max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
+    if not Keyword.keyword?(opts) do
+      {:error, {:invalid_option, :opts}}
+    else
+      max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
+      max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
 
-    cond do
-      not is_integer(max_depth) or max_depth < 1 ->
-        {:error, {:invalid_option, :max_depth}}
+      cond do
+        not is_integer(max_depth) or max_depth < 1 ->
+          {:error, {:invalid_option, :max_depth}}
 
-      not is_integer(max_nodes) or max_nodes < 1 ->
-        {:error, {:invalid_option, :max_nodes}}
+        not is_integer(max_nodes) or max_nodes < 1 ->
+          {:error, {:invalid_option, :max_nodes}}
 
-      true ->
-        case check_value(value, [], 0, max_depth, max_nodes, max_nodes) do
-          {:ok, _remaining} -> :ok
-          {:error, reason} -> {:error, reason}
-        end
+        true ->
+          case check_value(value, [], 0, max_depth, max_nodes, max_nodes) do
+            {:ok, _remaining} -> :ok
+            {:error, reason} -> {:error, reason}
+          end
+      end
     end
   end
 
@@ -358,6 +378,7 @@ defmodule AB.Data.JSON do
       end
 
     decoders = [
+      integer: &decode_integer/1,
       float: &decode_float/1,
       array_start: array_start,
       array_push: array_push,
@@ -403,6 +424,20 @@ defmodule AB.Data.JSON do
 
   defp check_number!({:ab_bad_number, reason}), do: throw({:ab_json, reason})
   defp check_number!(value), do: value
+
+  defp decode_integer(raw) do
+    digits =
+      case raw do
+        <<"-", rest::binary>> -> byte_size(rest)
+        _ -> byte_size(raw)
+      end
+
+    if digits > @max_integer_digits do
+      {:ab_bad_number, {:integer_too_large, digits}}
+    else
+      String.to_integer(raw)
+    end
+  end
 
   # OTP's :json passes the float literal with ".0" inserted before the
   # exponent when the literal has no fraction, so `raw` can differ from the
@@ -686,8 +721,17 @@ defmodule AB.Data.JSON do
     {:error, {:max_nodes_exceeded, max_nodes}}
   end
 
+  defp check_value(value, path, _depth, _max_depth, remaining, _max_nodes)
+       when is_integer(value) do
+    if abs(value) > @max_abs_integer do
+      {:error, {:integer_too_large, format_pointer(path)}}
+    else
+      {:ok, remaining - 1}
+    end
+  end
+
   defp check_value(value, _path, _depth, _max_depth, remaining, _max_nodes)
-       when is_nil(value) or is_boolean(value) or is_integer(value) or is_float(value) do
+       when is_nil(value) or is_boolean(value) or is_float(value) do
     {:ok, remaining - 1}
   end
 

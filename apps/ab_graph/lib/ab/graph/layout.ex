@@ -106,4 +106,24 @@ defmodule AB.Graph.Layout do
   end
 
   defp validate_opts(other), do: {:error, {:invalid_options, other}}
+
+  @doc false
+  @spec validate_enum(term(), term(), term()) :: {:ok, term()} | {:error, term()}
+  def validate_enum(key, value, allowed) when is_list(allowed) do
+    if value in allowed, do: {:ok, value}, else: {:error, {:invalid_option, key, value}}
+  end
+
+  def validate_enum(key, value, _allowed), do: {:error, {:invalid_option, key, value}}
+
+  @doc false
+  @spec validate_pos_num(term(), term(), term()) :: {:ok, float()} | {:error, term()}
+  def validate_pos_num(key, val, max_val) do
+    Budget.positive_float(val, max_val, {:invalid_option, key, val})
+  end
+
+  @doc false
+  @spec validate_non_neg_num(term(), term(), term()) :: {:ok, float()} | {:error, term()}
+  def validate_non_neg_num(key, val, max_val) do
+    Budget.bounded_float(val, 0, max_val, {:invalid_option, key, val})
+  end
 end

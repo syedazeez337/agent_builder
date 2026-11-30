@@ -71,20 +71,11 @@ defmodule AB.HTTPC.Telemetry do
 
   @doc "Returns elapsed native monotonic duration since `started`."
   @spec duration_since(integer()) :: non_neg_integer()
-  def duration_since(started) when is_integer(started) do
-    max(System.monotonic_time() - started, 0)
-  end
+  defdelegate duration_since(started), to: Telemetry
 
   @doc "Extracts a low-cardinality atom tag for telemetry metadata."
   @spec error_tag(term()) :: atom()
-  def error_tag(reason) when is_atom(reason), do: reason
-
-  def error_tag(tuple) when is_tuple(tuple) and tuple_size(tuple) > 0 do
-    first = elem(tuple, 0)
-    if is_atom(first), do: first, else: :error
-  end
-
-  def error_tag(_other), do: :error
+  defdelegate error_tag(reason), to: Telemetry
 
   @doc """
   Redacts values of sensitive headers (`authorization`, `x-api-key`, `cookie`,

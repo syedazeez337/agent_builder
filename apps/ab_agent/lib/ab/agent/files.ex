@@ -70,7 +70,7 @@ defmodule AB.Agent.Files do
 
   def visible?(part) do
     String.valid?(part) and String.downcase(part) != ".git" and
-      not Regex.match?(~r/~[0-9]+(?:\.|$)/, part)
+      not Regex.match?(~r/~[0-9]+(?:\.|\z)/, part)
   end
 
   def read(path, limit) do

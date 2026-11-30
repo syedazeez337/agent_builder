@@ -44,6 +44,14 @@ defmodule AB.Bench.Workspace do
   def write(root, files, opts \\ []) do
     {mkdir_p, file_opts} = Keyword.pop(opts, :mkdir_p, &File.mkdir_p/1)
 
+    if Keyword.has_key?(file_opts, :adapter) do
+      write_durable(root, files, mkdir_p, file_opts)
+    else
+      write_fast(root, files, mkdir_p, file_opts)
+    end
+  end
+
+  defp write_durable(root, files, mkdir_p, file_opts) do
     files
     |> Enum.reduce_while({:ok, MapSet.new()}, fn {relative, bytes}, {:ok, dirs} ->
       with {:ok, path} <- PlatformPath.resolve_within(root, relative),
@@ -51,6 +59,59 @@ defmodule AB.Bench.Workspace do
            {:ok, _} <- Files.write(path, bytes, file_opts) do
         {:cont, {:ok, dirs}}
       else
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, _dirs} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  # Ephemeral benchmark fixtures do not require per-file fsync or atomic temp-file
+  # renames. Pre-create unique parent directories once and write files concurrently.
+  defp write_fast(root, files, mkdir_p, file_opts) do
+    with {:ok, resolved} <- resolve_files(root, files),
+         :ok <- ensure_all_dirs(resolved, mkdir_p, file_opts) do
+      concurrency = min(System.schedulers_online() * 2, 16)
+
+      resolved
+      |> Task.async_stream(
+        fn {path, bytes} ->
+          retry_sharing_violation(fn -> File.write(path, bytes) end, file_opts)
+        end,
+        max_concurrency: concurrency,
+        ordered: false,
+        timeout: 30_000
+      )
+      |> Enum.reduce_while(:ok, fn
+        {:ok, :ok}, :ok -> {:cont, :ok}
+        {:ok, {:error, reason}}, :ok -> {:halt, {:error, reason}}
+        {:exit, reason}, :ok -> {:halt, {:error, reason}}
+      end)
+    end
+  end
+
+  defp resolve_files(root, files) do
+    Enum.reduce_while(files, {:ok, []}, fn {relative, bytes}, {:ok, acc} ->
+      case PlatformPath.resolve_within(root, relative) do
+        {:ok, path} -> {:cont, {:ok, [{path, bytes} | acc]}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp ensure_all_dirs(resolved, mkdir_p, file_opts) do
+    resolved
+    |> Enum.map(fn {path, _bytes} -> Path.dirname(path) end)
+    |> Enum.uniq()
+    |> Enum.reduce_while({:ok, MapSet.new()}, fn dir, {:ok, dirs} ->
+      case ensure_dir(dir, dirs, mkdir_p, file_opts) do
+        {:ok, next_dirs} -> {:cont, {:ok, next_dirs}}
         {:error, reason} -> {:halt, {:error, reason}}
       end
     end)

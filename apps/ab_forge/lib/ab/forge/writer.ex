@@ -182,8 +182,7 @@ defmodule AB.Forge.Writer do
            owner: owner,
            max_in_flight: max_in_flight,
            start_timeout: start_timeout,
-           starting: %{},
-           in_flight: %{},
+           writes: %{},
            active_targets: MapSet.new(),
            start_reqids: :gen_server.reqids_new()
          }}
@@ -210,13 +209,13 @@ defmodule AB.Forge.Writer do
 
   @impl GenServer
   def handle_info({:start_timeout, write_ref}, state) do
-    case Map.get(state.starting, write_ref) do
-      {:pending, from, op, _timer, target_key} ->
+    case Map.get(state.writes, write_ref) do
+      {:starting, from, op, _timer, target_key} ->
         err = Error.new(:overloaded, :task_supervisor_timeout, operation: op)
         GenServer.reply(from, {:error, err})
-        # Keep the slot counted in `starting` until task_sup replies or exits.
-        starting = Map.put(state.starting, write_ref, {:timed_out, op, target_key})
-        {:noreply, %{state | starting: starting}}
+        # Keep the slot counted in `writes` until task_sup replies or exits.
+        writes = Map.put(state.writes, write_ref, {:start_timed_out, op, target_key})
+        {:noreply, %{state | writes: writes}}
 
       _other ->
         {:noreply, state}
@@ -224,29 +223,27 @@ defmodule AB.Forge.Writer do
   end
 
   def handle_info({:write_result, write_ref, result}, state) do
-    case Map.pop(state.in_flight, write_ref) do
-      {{from, _op, mon_ref, target_key}, rest} ->
+    case Map.get(state.writes, write_ref) do
+      {:running, from, _op, mon_ref, _target_key} ->
         Process.demonitor(mon_ref, [:flush])
         GenServer.reply(from, result)
-        targets = release_target(state.active_targets, target_key)
-        {:noreply, %{state | in_flight: rest, active_targets: targets}}
+        {:noreply, remove_write(state, write_ref)}
 
-      {nil, _} ->
+      _other ->
         {:noreply, state}
     end
   end
 
   def handle_info({:DOWN, mon_ref, :process, _pid, reason} = msg, state) do
-    case pop_by_monitor(state.in_flight, mon_ref) do
-      {{from, op, target_key}, rest} ->
+    case find_running_by_monitor(state.writes, mon_ref) do
+      {write_ref, from, op} ->
         err =
           Error.new(:unknown_outcome, {:writer_task_crashed, sanitize_exit(reason)},
             operation: op
           )
 
         GenServer.reply(from, {:error, err})
-        targets = release_target(state.active_targets, target_key)
-        {:noreply, %{state | in_flight: rest, active_targets: targets}}
+        {:noreply, remove_write(state, write_ref)}
 
       nil ->
         check_start_response(msg, state)
@@ -345,7 +342,7 @@ defmodule AB.Forge.Writer do
 
   defp dispatch_write(request, {caller_pid, _tag} = from, state) do
     op = elem(request, 0)
-    active = map_size(state.in_flight) + map_size(state.starting)
+    active = map_size(state.writes)
     target_key = Effects.request_target_key(request)
 
     cond do
@@ -406,11 +403,10 @@ defmodule AB.Forge.Writer do
           )
 
         timer = Process.send_after(self(), {:start_timeout, write_ref}, state.start_timeout)
-        starting = Map.put(state.starting, write_ref, {:pending, from, op, timer, target_key})
+        writes = Map.put(state.writes, write_ref, {:starting, from, op, timer, target_key})
         targets = acquire_target(state.active_targets, target_key)
 
-        {:noreply,
-         %{state | starting: starting, active_targets: targets, start_reqids: next_reqids}}
+        {:noreply, %{state | writes: writes, active_targets: targets, start_reqids: next_reqids}}
 
       nil ->
         {:reply, {:error, Error.new(:overloaded, :task_supervisor_unavailable, operation: op)},
@@ -419,52 +415,57 @@ defmodule AB.Forge.Writer do
   end
 
   defp handle_task_started(pid, write_ref, state) do
-    case Map.pop(state.starting, write_ref) do
-      {{:pending, from, op, timer, target_key}, rest} ->
+    case Map.get(state.writes, write_ref) do
+      {:starting, from, op, timer, target_key} ->
         Process.cancel_timer(timer)
         mon_ref = Process.monitor(pid)
         send(pid, {:run, write_ref})
-        in_flight = Map.put(state.in_flight, write_ref, {from, op, mon_ref, target_key})
-        {:noreply, %{state | starting: rest, in_flight: in_flight}}
+        writes = Map.put(state.writes, write_ref, {:running, from, op, mon_ref, target_key})
+        {:noreply, %{state | writes: writes}}
 
-      {{:timed_out, _op, target_key}, rest} ->
+      {:start_timed_out, _op, _target_key} ->
         # Timed out while task_sup was stalled; kill late-started task and release slot.
         Process.exit(pid, :kill)
-        targets = release_target(state.active_targets, target_key)
-        {:noreply, %{state | starting: rest, active_targets: targets}}
+        {:noreply, remove_write(state, write_ref)}
 
-      {nil, _} ->
+      _other ->
         Process.exit(pid, :kill)
         {:noreply, state}
     end
   end
 
   defp handle_task_start_failed(reason, write_ref, state) do
-    case Map.pop(state.starting, write_ref) do
-      {{:pending, from, op, timer, target_key}, rest} ->
+    case Map.get(state.writes, write_ref) do
+      {:starting, from, op, timer, _target_key} ->
         Process.cancel_timer(timer)
         err = Error.new(:overloaded, {:task_start_failed, sanitize_exit(reason)}, operation: op)
         GenServer.reply(from, {:error, err})
-        targets = release_target(state.active_targets, target_key)
-        {:noreply, %{state | starting: rest, active_targets: targets}}
+        {:noreply, remove_write(state, write_ref)}
 
-      {{:timed_out, _op, target_key}, rest} ->
-        targets = release_target(state.active_targets, target_key)
-        {:noreply, %{state | starting: rest, active_targets: targets}}
+      {:start_timed_out, _op, _target_key} ->
+        {:noreply, remove_write(state, write_ref)}
 
-      {nil, _} ->
+      _other ->
         {:noreply, state}
     end
   end
 
-  defp pop_by_monitor(in_flight, mon_ref) do
-    case Enum.find(in_flight, fn {_ref, {_from, _op, ref, _key}} -> ref == mon_ref end) do
-      {write_ref, {from, op, ^mon_ref, target_key}} ->
-        {{from, op, target_key}, Map.delete(in_flight, write_ref)}
+  defp remove_write(state, write_ref) do
+    case Map.pop(state.writes, write_ref) do
+      {nil, _} ->
+        state
 
-      nil ->
-        nil
+      {entry, rest} ->
+        target_key = elem(entry, tuple_size(entry) - 1)
+        %{state | writes: rest, active_targets: release_target(state.active_targets, target_key)}
     end
+  end
+
+  defp find_running_by_monitor(writes, mon_ref) do
+    Enum.find_value(writes, fn
+      {write_ref, {:running, from, op, ^mon_ref, _key}} -> {write_ref, from, op}
+      _ -> nil
+    end)
   end
 
   defp acquire_target(targets, nil), do: targets

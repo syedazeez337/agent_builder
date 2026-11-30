@@ -21,6 +21,10 @@ defmodule AB.HTTPC.SSE.Parser do
 
   @default_max_line_bytes 1_048_576
   @default_max_event_bytes 4_194_304
+  # Bound retry: ASCII digits so hostile streams cannot allocate huge bignums.
+  @max_retry_digits 12
+
+  @type phase :: {:bom, binary()} | :line | :after_cr
 
   @type option ::
           {:max_line_bytes, pos_integer()}
@@ -33,10 +37,9 @@ defmodule AB.HTTPC.SSE.Parser do
           | :invalid_utf8
 
   @type t :: %__MODULE__{
-          bom_state: :pending | :done,
-          bom_buf: binary(),
-          line_buf: binary(),
-          pending_cr?: boolean(),
+          phase: phase(),
+          line_chunks: [binary()],
+          line_bytes: non_neg_integer(),
           event_type: String.t() | nil,
           data_lines: [String.t()],
           last_event_id: String.t() | nil,
@@ -49,10 +52,9 @@ defmodule AB.HTTPC.SSE.Parser do
           validate_utf8: boolean()
         }
 
-  defstruct bom_state: :pending,
-            bom_buf: "",
-            line_buf: "",
-            pending_cr?: false,
+  defstruct phase: {:bom, ""},
+            line_chunks: [],
+            line_bytes: 0,
             event_type: nil,
             data_lines: [],
             last_event_id: nil,
@@ -157,10 +159,9 @@ defmodule AB.HTTPC.SSE.Parser do
   def finish(%__MODULE__{} = parser) do
     next_parser = %{
       parser
-      | bom_state: :done,
-        bom_buf: "",
-        line_buf: "",
-        pending_cr?: false,
+      | phase: :line,
+        line_chunks: [],
+        line_bytes: 0,
         event_type: nil,
         data_lines: [],
         event_retry: nil,
@@ -173,96 +174,106 @@ defmodule AB.HTTPC.SSE.Parser do
   @doc "Returns `true` if the parser holds un-dispatched bytes or fields."
   @spec has_pending?(t()) :: boolean()
   def has_pending?(%__MODULE__{} = parser) do
-    parser.bom_buf != "" or
-      parser.line_buf != "" or
+    bom_pending?(parser.phase) or
+      parser.phase == :after_cr or
+      parser.line_bytes > 0 or
       parser.data_lines != [] or
-      parser.event_type != nil
+      parser.event_type != nil or
+      parser.event_retry != nil
   end
 
-  defp consume_bom(%__MODULE__{bom_state: :done} = parser, chunk) do
-    {:ready, chunk, parser}
-  end
+  defp bom_pending?({:bom, ""}), do: false
+  defp bom_pending?({:bom, _}), do: true
+  defp bom_pending?(_), do: false
 
-  defp consume_bom(%__MODULE__{bom_state: :pending, bom_buf: bom_buf} = parser, chunk) do
+  defp consume_bom(%__MODULE__{phase: {:bom, bom_buf}} = parser, chunk) do
     combined = if bom_buf == "", do: chunk, else: bom_buf <> chunk
 
     case combined do
       <<0xEF, 0xBB, 0xBF, rest::binary>> ->
-        {:ready, rest, %{parser | bom_state: :done, bom_buf: ""}}
+        {:ready, rest, %{parser | phase: :line}}
 
       <<0xEF>> ->
-        {:pending, %{parser | bom_buf: combined}}
+        {:pending, %{parser | phase: {:bom, combined}}}
 
       <<0xEF, 0xBB>> ->
-        {:pending, %{parser | bom_buf: combined}}
+        {:pending, %{parser | phase: {:bom, combined}}}
 
       other ->
-        {:ready, other, %{parser | bom_state: :done, bom_buf: ""}}
+        {:ready, other, %{parser | phase: :line}}
     end
+  end
+
+  defp consume_bom(%__MODULE__{} = parser, chunk) do
+    {:ready, chunk, parser}
   end
 
   defp feed_ready(parser, <<>>), do: {:ok, [], parser}
 
-  defp feed_ready(%__MODULE__{pending_cr?: true} = parser, <<?\n, rest::binary>>) do
-    feed_ready(%{parser | pending_cr?: false}, rest)
+  defp feed_ready(%__MODULE__{phase: :after_cr} = parser, <<?\n, rest::binary>>) do
+    feed_ready(%{parser | phase: :line}, rest)
   end
 
-  defp feed_ready(%__MODULE__{pending_cr?: true} = parser, data) do
-    feed_ready(%{parser | pending_cr?: false}, data)
+  defp feed_ready(%__MODULE__{phase: :after_cr} = parser, data) do
+    feed_ready(%{parser | phase: :line}, data)
   end
 
-  defp feed_ready(parser, data) do
-    scan_lines(data, 0, 0, byte_size(data), parser, [])
+  defp feed_ready(%__MODULE__{phase: :line} = parser, data) do
+    scan_lines(data, 0, byte_size(data), parser, [])
   end
 
-  defp scan_lines(data, start, offset, len, parser, rev_events) when offset >= len do
-    tail_len = len - start
-    total_len = byte_size(parser.line_buf) + tail_len
-
-    if total_len > parser.max_line_bytes do
-      {:error, {:line_too_long, total_len, parser.max_line_bytes}, Enum.reverse(rev_events)}
-    else
-      line_buf = append_slice(parser.line_buf, data, start, tail_len)
-      {:ok, Enum.reverse(rev_events), %{parser | line_buf: line_buf}}
-    end
+  defp scan_lines(_data, offset, len, parser, rev_events) when offset >= len do
+    {:ok, Enum.reverse(rev_events), parser}
   end
 
-  defp scan_lines(data, start, offset, len, parser, rev_events) do
-    case :binary.at(data, offset) do
-      ?\n ->
-        with {:ok, next_parser, rev_events} <-
-               complete_line(data, start, offset - start, parser, rev_events) do
-          scan_lines(data, offset + 1, offset + 1, len, next_parser, rev_events)
+  defp scan_lines(data, offset, len, parser, rev_events) do
+    case :binary.match(data, ["\r", "\n"], scope: {offset, len - offset}) do
+      :nomatch ->
+        tail_len = len - offset
+        total_len = parser.line_bytes + tail_len
+
+        if total_len > parser.max_line_bytes do
+          {:error, {:line_too_long, total_len, parser.max_line_bytes}, Enum.reverse(rev_events)}
+        else
+          piece = binary_part(data, offset, tail_len)
+
+          {:ok, Enum.reverse(rev_events),
+           %{parser | line_chunks: [piece | parser.line_chunks], line_bytes: total_len}}
         end
 
-      ?\r ->
+      {pos, 1} ->
+        piece_len = pos - offset
+
         with {:ok, next_parser, rev_events} <-
-               complete_line(data, start, offset - start, parser, rev_events) do
-          cond do
-            offset + 1 < len and :binary.at(data, offset + 1) == ?\n ->
-              scan_lines(data, offset + 2, offset + 2, len, next_parser, rev_events)
+               complete_line(data, offset, piece_len, parser, rev_events) do
+          case :binary.at(data, pos) do
+            ?\n ->
+              scan_lines(data, pos + 1, len, next_parser, rev_events)
 
-            offset + 1 == len ->
-              {:ok, Enum.reverse(rev_events), %{next_parser | pending_cr?: true}}
+            ?\r ->
+              cond do
+                pos + 1 < len and :binary.at(data, pos + 1) == ?\n ->
+                  scan_lines(data, pos + 2, len, next_parser, rev_events)
 
-            true ->
-              scan_lines(data, offset + 1, offset + 1, len, next_parser, rev_events)
+                pos + 1 == len ->
+                  {:ok, Enum.reverse(rev_events), %{next_parser | phase: :after_cr}}
+
+                true ->
+                  scan_lines(data, pos + 1, len, next_parser, rev_events)
+              end
           end
         end
-
-      _byte ->
-        scan_lines(data, start, offset + 1, len, parser, rev_events)
     end
   end
 
   defp complete_line(data, start, piece_len, parser, rev_events) do
-    total_len = byte_size(parser.line_buf) + piece_len
+    total_len = parser.line_bytes + piece_len
 
     if total_len > parser.max_line_bytes do
       {:error, {:line_too_long, total_len, parser.max_line_bytes}, Enum.reverse(rev_events)}
     else
-      line = append_slice(parser.line_buf, data, start, piece_len)
-      cleared = %{parser | line_buf: ""}
+      line = materialize_line(parser.line_chunks, data, start, piece_len)
+      cleared = %{parser | line_chunks: [], line_bytes: 0}
 
       case process_line(line, cleared) do
         {:ok, next_parser} -> {:ok, next_parser, rev_events}
@@ -272,9 +283,17 @@ defmodule AB.HTTPC.SSE.Parser do
     end
   end
 
-  defp append_slice(buf, _data, _start, 0), do: buf
-  defp append_slice("", data, start, len), do: binary_part(data, start, len)
-  defp append_slice(buf, data, start, len), do: buf <> binary_part(data, start, len)
+  defp materialize_line([], _data, _start, 0), do: ""
+  defp materialize_line([], data, start, len), do: binary_part(data, start, len)
+
+  defp materialize_line(rev_chunks, _data, _start, 0) do
+    rev_chunks |> Enum.reverse() |> IO.iodata_to_binary()
+  end
+
+  defp materialize_line(rev_chunks, data, start, len) do
+    piece = binary_part(data, start, len)
+    [piece | rev_chunks] |> Enum.reverse() |> IO.iodata_to_binary()
+  end
 
   defp process_line("", %__MODULE__{data_lines: []} = parser) do
     {:ok, %{parser | event_type: nil, event_retry: nil, event_bytes: 0}}
@@ -376,6 +395,8 @@ defmodule AB.HTTPC.SSE.Parser do
   defp apply_field(_unknown, _value, parser), do: {:ok, parser}
 
   defp parse_ascii_digits(<<>>), do: :error
+
+  defp parse_ascii_digits(value) when byte_size(value) > @max_retry_digits, do: :error
 
   defp parse_ascii_digits(value) do
     if all_ascii_digits?(value) do
