@@ -14,15 +14,14 @@ A rung can start when every rung it needs is merged. Rungs in the same wave can 
 | W3 | 4 Journal · 6 HTTP client · 14 HTTP server · 20 Code index · 21 Syntax highlighting | 5 |
 | W4 | 7 Model provider · 8 Tools and security · 9 Workspace · 12 Forge adapter · 15 UI shell · 17 MCP · 26 Language-server plugins | 7 |
 | W5 | 10 Native agent engine · 23 Explorer browser and components · 25 Summaries | 3 |
-| W6 | 11 Harness plugins · 24 Explorer visualizations · 27 Desktop shell | 3 |
-| W7 | 13 Minimal factory | 1 |
-| W8 | 16 Factory console · 18 Team runtime | 2 |
-| W9 | 28 Releases | 1 |
-**Milestone 1 critical paths:** three chains of the same length (8 rungs, waves W0 to W7): 0 → 1 → 3 → 6 → 7 → 10 → 11 → 13, 0 → 1 → 5 → 6 → 7 → 10 → 11 → 13, and 0 → 1 → 3 → 4 → 8 → 10 → 11 → 13. Rung 2 (needed by 8, 9 and 12) is one wave short of critical. Rungs 2 and 4 each block three or more M1 rungs, so staff them as early as rung 6.
+| W6 | 11 Harness plugins · 13 Minimal factory · 24 Explorer visualizations · 27 Desktop shell | 4 |
+| W7 | 16 Factory console · 18 Team runtime | 2 |
+| W8 | 28 Releases | 1 |
+**Milestone 1 critical paths:** three chains of seven rungs (waves W0 to W6): 0 → 1 → 3 → 6 → 7 → 10 → 13, 0 → 1 → 5 → 6 → 7 → 10 → 13, and 0 → 1 → 3 → 4 → 8 → 10 → 13. Rung 2 (needed by 8, 9 and 12) is one wave short of critical.
 
 **After milestone 1:** 13 → 16 → 28 (rung 16 also needs 15, which needs 14).
 
-**Focus (owner, 2026-11-28):** milestone 1 only. Lanes E and F are frozen until rung 13 merges; rung 14 is parked on its branch. Proposed, not yet decided: take rung 11 out of rung 13's Needs, so milestone 1 runs on the native engine and the harness plugins move to milestone 2.
+**Focus (owner, 2026-11-28):** milestone 1 only. Lanes E and F are frozen until rung 13 merges; rung 14 is parked on its branch. Milestone 1 runs on the native engine. Harness plugins move to milestone 2.
 
 ## Lanes
 
@@ -33,7 +32,7 @@ A lane is a sequence of related rungs that one worker can carry, so context stay
 | A Platform and workspace | 1 → 2 → 9 | M1 |
 | B Data and state | 3 → 4, 5 | M1 |
 | C Network and models | 6 → 7, 12, 17 | M1, M2 |
-| D Agents and factory | 8 → 10 → 11 → 13 → 18 | M1, M3 |
+| D Agents and factory | 8 → 10 → 13 → 18, 10 → 11 | M1, M2, M3 |
 | E UI | 14 → 15 → 16, 27 | M2, M4 |
 | F Code explorer | 19, 22, 21 → 20 → 23 → 24, 25, 26 | M4 |
 | Integration | 0, 28 | M1, M6 |
