@@ -882,6 +882,34 @@ function Connect-Channel([int]$port) {
     }
 }
 
+$script:cleanEnvAllowList = @(
+    'PATH', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP',
+    'HOME', 'USERPROFILE', 'LANG', 'LC_ALL',
+    'SystemDrive', 'windir', 'ProgramData', 'ProgramFiles',
+    'APPDATA', 'LOCALAPPDATA'
+)
+
+function Apply-TargetEnvironment($start, [string]$envMode, $overrides) {
+    if ($envMode -ceq 'clean') {
+        $kept = [Collections.Generic.Dictionary[string, string]]::new(
+            [StringComparer]::OrdinalIgnoreCase
+        )
+        foreach ($name in $script:cleanEnvAllowList) {
+            $val = [Environment]::GetEnvironmentVariable($name)
+            if ($null -ne $val) {
+                $kept[$name] = $val
+            }
+        }
+        $start.Environment.Clear()
+        foreach ($entry in $kept.GetEnumerator()) {
+            $start.Environment[$entry.Key] = $entry.Value
+        }
+    }
+    foreach ($pair in $overrides) {
+        $start.Environment[$pair[0]] = $pair[1]
+    }
+}
+
 function Start-Worker {
     $port = [int]$env:AB_PROCESS_PORT
     $token = $env:AB_PROCESS_TOKEN
@@ -914,10 +942,21 @@ function Start-Worker {
         }
         $start.Arguments = $arguments -join ' '
         $count = Read-Count $inputStream $controlRead $clock
+        $overrides = [Collections.Generic.List[object]]::new()
         for ($i = 0; $i -lt $count; $i++) {
             $pair = (Read-Field $inputStream $controlRead $clock) -split '=', 2
-            $start.EnvironmentVariables[$pair[0]] = $pair[1]
+            if ($pair.Count -ne 2) { throw 'Invalid env entry' }
+            $overrides.Add($pair)
         }
+        $cwd = Read-Field $inputStream $controlRead $clock
+        $envMode = Read-Field $inputStream $controlRead $clock
+        if ($envMode -cne 'inherit' -and $envMode -cne 'clean') {
+            throw 'Invalid env mode'
+        }
+        if ($cwd.Length -gt 0) {
+            $start.WorkingDirectory = $cwd
+        }
+        Apply-TargetEnvironment $start $envMode $overrides
     } catch {
         Record-Cleanup $lease 'not_launched'
         throw

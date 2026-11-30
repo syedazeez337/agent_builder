@@ -39,15 +39,23 @@ current_shell_pid_into() {
 }
 
 find_tool() {
-    local name=$1 found candidate
-    found=$(command -v "$name" 2>/dev/null || :)
-    if [[ -n $found && -x $found ]]; then
-        printf '%s\n' "$found"
-        return 0
-    fi
+    local name=$1 candidate dir
+    local -a path_dirs=()
     shift
+    if [[ -n ${PATH:-} ]]; then
+        local IFS=:
+        read -ra path_dirs <<< "$PATH"
+        for dir in "${path_dirs[@]}"; do
+            [[ $dir == /* ]] || continue
+            candidate="${dir%/}/$name"
+            if [[ -f $candidate && -x $candidate ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        done
+    fi
     for candidate in "$@"; do
-        if [[ -x $candidate ]]; then
+        if [[ $candidate == /* && -f $candidate && -x $candidate ]]; then
             printf '%s\n' "$candidate"
             return 0
         fi
@@ -1809,21 +1817,53 @@ prelaunch_abort() {
 # contains '=', invoke nice -n 0 -- via env so minimal hosts without perl or
 # python3 still handle readonly variables like UID without hitting Bash export.
 exec_target() {
-    if [[ -n $env_bin && ${command[0]} != *=* ]]; then
-        exec "$env_bin" --default-signal=PIPE -- "${overrides[@]}" "${command[@]}"
-    elif [[ -n $env_bin && -n $nice_bin && $nice_bin != *=* ]]; then
-        exec "$env_bin" --default-signal=PIPE -- "${overrides[@]}" "$nice_bin" -n 0 -- "${command[@]}"
-    elif [[ -n $perl_bin ]]; then
-        exec "$perl_bin" -e '$SIG{PIPE} = "DEFAULT"; my $n = shift @ARGV; for (1..$n) { my ($k, $v) = split(/=/, shift(@ARGV), 2); $ENV{$k} = $v; } my $p = shift @ARGV; exec { $p } $p, @ARGV or exit 126;' -- "${#overrides[@]}" "${overrides[@]}" "${command[@]}"
-    elif [[ -n $python_bin ]]; then
-        exec "$python_bin" -I -c 'import os, signal, sys; signal.signal(signal.SIGPIPE, signal.SIG_DFL); n = int(sys.argv[1]); [os.environ.__setitem__(*item.split("=", 1)) for item in sys.argv[2:2+n]]; cmd = sys.argv[2+n:]; os.execv(cmd[0], cmd)' "${#overrides[@]}" "${overrides[@]}" "${command[@]}"
-    elif [[ -n $plain_env_bin && ${command[0]} != *=* ]]; then
-        exec "$plain_env_bin" "${overrides[@]}" "${command[@]}"
-    elif [[ -n $plain_env_bin && -n $nice_bin && $nice_bin != *=* ]]; then
-        exec "$plain_env_bin" "${overrides[@]}" "$nice_bin" -n 0 -- "${command[@]}"
+    local mode=${env_mode:-inherit}
+    local name field
+    local -a target_env=()
+    if [[ -n ${target_cwd:-} ]]; then
+        cd -- "$target_cwd" || exit 126
+    fi
+    if [[ $mode == clean ]]; then
+        for name in PATH SYSTEMROOT COMSPEC PATHEXT TEMP TMP HOME USERPROFILE LANG LC_ALL; do
+            if [[ -n ${!name+x} ]]; then
+                target_env+=("$name=${!name}")
+            fi
+        done
+        if (( ${#overrides[@]} > 0 )); then
+            target_env+=("${overrides[@]}")
+        fi
+        if [[ -n $env_bin && ${command[0]} != *=* ]]; then
+            exec "$env_bin" -i --default-signal=PIPE -- "${target_env[@]}" "${command[@]}"
+        elif [[ -n $env_bin && -n $nice_bin && $nice_bin != *=* ]]; then
+            exec "$env_bin" -i --default-signal=PIPE -- "${target_env[@]}" "$nice_bin" -n 0 -- "${command[@]}"
+        elif [[ -n $plain_env_bin && -n $perl_bin && $perl_bin != *=* ]]; then
+            exec "$plain_env_bin" -i "$perl_bin" -e '$SIG{PIPE} = "DEFAULT"; my $n = shift @ARGV; %ENV = (); for (1..$n) { my ($k, $v) = split(/=/, shift(@ARGV), 2); $ENV{$k} = $v; } my $p = shift @ARGV; exec { $p } $p, @ARGV or exit 126;' -- "${#target_env[@]}" "${target_env[@]}" "${command[@]}"
+        elif [[ -n $plain_env_bin && -n $python_bin && $python_bin != *=* ]]; then
+            exec "$plain_env_bin" -i "$python_bin" -I -c 'import os, signal, sys; signal.signal(signal.SIGPIPE, signal.SIG_DFL); n = int(sys.argv[1]); os.environ.clear(); [os.environ.__setitem__(*item.split("=", 1)) for item in sys.argv[2:2+n]]; cmd = sys.argv[2+n:]; os.execv(cmd[0], cmd)' "${#target_env[@]}" "${target_env[@]}" "${command[@]}"
+        elif [[ -n $plain_env_bin && ${command[0]} != *=* ]]; then
+            exec "$plain_env_bin" -i "${target_env[@]}" "${command[@]}"
+        elif [[ -n $plain_env_bin && -n $nice_bin && $nice_bin != *=* ]]; then
+            exec "$plain_env_bin" -i "${target_env[@]}" "$nice_bin" -n 0 -- "${command[@]}"
+        else
+            exit 126
+        fi
     else
-        for field in "${overrides[@]}"; do export "$field" || exit 126; done
-        exec "${command[@]}"
+        if [[ -n $env_bin && ${command[0]} != *=* ]]; then
+            exec "$env_bin" --default-signal=PIPE -- "${overrides[@]}" "${command[@]}"
+        elif [[ -n $env_bin && -n $nice_bin && $nice_bin != *=* ]]; then
+            exec "$env_bin" --default-signal=PIPE -- "${overrides[@]}" "$nice_bin" -n 0 -- "${command[@]}"
+        elif [[ -n $perl_bin ]]; then
+            exec "$perl_bin" -e '$SIG{PIPE} = "DEFAULT"; my $n = shift @ARGV; for (1..$n) { my ($k, $v) = split(/=/, shift(@ARGV), 2); $ENV{$k} = $v; } my $p = shift @ARGV; exec { $p } $p, @ARGV or exit 126;' -- "${#overrides[@]}" "${overrides[@]}" "${command[@]}"
+        elif [[ -n $python_bin ]]; then
+            exec "$python_bin" -I -c 'import os, signal, sys; signal.signal(signal.SIGPIPE, signal.SIG_DFL); n = int(sys.argv[1]); [os.environ.__setitem__(*item.split("=", 1)) for item in sys.argv[2:2+n]]; cmd = sys.argv[2+n:]; os.execv(cmd[0], cmd)' "${#overrides[@]}" "${overrides[@]}" "${command[@]}"
+        elif [[ -n $plain_env_bin && ${command[0]} != *=* ]]; then
+            exec "$plain_env_bin" "${overrides[@]}" "${command[@]}"
+        elif [[ -n $plain_env_bin && -n $nice_bin && $nice_bin != *=* ]]; then
+            exec "$plain_env_bin" "${overrides[@]}" "$nice_bin" -n 0 -- "${command[@]}"
+        else
+            for field in "${overrides[@]}"; do export "$field" || exit 126; done
+            exec "${command[@]}"
+        fi
     fi
 }
 
@@ -1844,6 +1884,7 @@ write_child_members() {
 
 worker() {
     local id=$1 group port token field count i target status=
+    local target_cwd= env_mode=inherit spawn_failed=0
     local lease=${AB_PROCESS_LEASE:-}
     local pump_pid= pump_start= pump_done= line= pg= my_start=
     local wrap_pid= wrap_start= target_pid= target_start= mon_pid= mon_start=
@@ -1887,8 +1928,15 @@ worker() {
         read_field field || prelaunch_abort
         overrides+=("$field")
     done
+    read_field target_cwd && read_field env_mode || prelaunch_abort
+    [[ $env_mode == inherit || $env_mode == clean ]] || prelaunch_abort
 
     if [[ ! -f $target || ! -x $target ]]; then
+        printf 'NO_TARGET SPAWN\n' 2>/dev/null || :
+        { exec 3<&- 5>&-; } 2>/dev/null || :
+        exit 0
+    fi
+    if [[ -n $target_cwd ]] && ! ( cd -- "$target_cwd" ) 2>/dev/null; then
         printf 'NO_TARGET SPAWN\n' 2>/dev/null || :
         { exec 3<&- 5>&-; } 2>/dev/null || :
         exit 0
@@ -1923,8 +1971,16 @@ worker() {
                 printf 'WRAP %s %s\n' "$wrap_pid" "$wrap_start" >&9 2>/dev/null || :
             fi
             (
+                if [[ -n ${target_cwd:-} ]]; then
+                    if ! cd -- "$target_cwd" 2>/dev/null; then
+                        printf 'TARGET_SPAWN\n' >&9 2>/dev/null || :
+                        exit 126
+                    fi
+                    target_cwd=
+                fi
+                exec 9>&-
                 exec_target
-            ) <&0 >&5 2>&1 5>&- 9>&- &
+            ) <&0 >&5 2>&1 5>&- &
             target_pid=$!
             target_start=$(start_time "$target_pid" 2>/dev/null || :)
             if [[ -n $target_pid && -n $target_start ]]; then
@@ -1962,7 +2018,7 @@ worker() {
                         input_sent=1
                         printf 'INPUT\n' >&8 2>/dev/null || :
                     fi
-                    if [[ -n $status ]]; then
+                    if [[ -n $status || $spawn_failed -eq 1 ]]; then
                         break
                     fi
                     ;;
@@ -1995,7 +2051,18 @@ worker() {
                         input_sent=1
                         printf 'INPUT\n' >&8 2>/dev/null || :
                     fi
-                    if [[ -n $status ]]; then
+                    if [[ -n $status || $spawn_failed -eq 1 ]]; then
+                        break
+                    fi
+                    ;;
+                TARGET_SPAWN)
+                    spawn_failed=1
+                    target_seen=1
+                    if (( ! input_sent )); then
+                        input_sent=1
+                        printf 'INPUT\n' >&8 2>/dev/null || :
+                    fi
+                    if [[ -n $pump_pid || -n $pump_done ]]; then
                         break
                     fi
                     ;;
@@ -2012,7 +2079,7 @@ worker() {
                     ;;
             esac
         done
-        if [[ -n $status ]]; then
+        if [[ -n $status || $spawn_failed -eq 1 ]]; then
             if [[ -z $pump_done && -n $pump_pid ]]; then
                 pg=$(LC_ALL=C /bin/ps -p "$pump_pid" -o pgid= 2>/dev/null)
                 if [[ ${pg// /} == "$$" ]]; then
@@ -2022,7 +2089,11 @@ worker() {
                     done
                 fi
             fi
-            printf 'EXIT %s\n' "$status" >&8 2>/dev/null || :
+            if (( spawn_failed )); then
+                printf 'SPAWN\n' >&8 2>/dev/null || :
+            else
+                printf 'EXIT %s\n' "$status" >&8 2>/dev/null || :
+            fi
             exec 8>&-
             while :; do /bin/sleep 60; done
         fi

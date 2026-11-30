@@ -29,6 +29,23 @@ manage input. Retry a write that returns `:stdin_busy` after startup finishes.
 Reads pull data from the OS. A job whose caller stops reading can block its
 target on output until the job deadline or cancellation.
 
+Pass `cwd: path` to start the target in an existing directory. `path` must be
+an absolute path without `..` traversal segments, validated through
+`AB.Platform.Path` and checked as an existing directory inside the bounded
+admission starter, or `AB.Process.start/2` returns `{:error, :invalid_cwd}`
+before launch. If the helper cannot enter `cwd` at launch (for example,
+missing Unix search permission), the stream fails with `{:error, :spawn_failed}`.
+
+Pass `env_mode: :clean` to start the target with a minimal environment instead
+of inheriting the BEAM's environment (the default is `:inherit`). In `:clean`
+mode, the target receives only the allow-listed variables that are set in the
+helper environment, followed by any explicit overrides in `launch.env`:
+
+- Common allow-list: `PATH`, `SYSTEMROOT`, `COMSPEC`, `PATHEXT`, `TEMP`,
+  `TMP`, `HOME`, `USERPROFILE`, `LANG`, `LC_ALL`
+- Additional Windows allow-list: `SystemDrive`, `windir`, `ProgramData`,
+  `ProgramFiles`, `APPDATA`, `LOCALAPPDATA`
+
 ## Lifecycle and recovery
 
 The app supervises a node guardian and up to 32 temporary job state
