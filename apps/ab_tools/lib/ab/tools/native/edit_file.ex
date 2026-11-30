@@ -1,0 +1,164 @@
+defmodule AB.Tools.Native.EditFile do
+  @moduledoc """
+  Native `edit_file` tool for snapshot-checked, line-ending-preserving edits.
+
+  Supports two mutually exclusive edit modes:
+
+    * Exact string replacement via `"old_string"` and `"new_string"` (with
+      optional `"replace_all"`).
+    * Line range replacement via 1-based inclusive `"start_line"`, `"end_line"`,
+      and `"new_string"`.
+
+  Edits to the same canonical path are serialized inside the BEAM via
+  `AB.Tools.Native.PathLock`, file reads and replacement outputs are bounded
+  before allocation, and the snapshot tag is re-checked immediately before
+  publishing through `AB.Platform.Files.write/2`. If the snapshot does not
+  match, returns `{:error, :stale_snapshot}` without changing the file.
+  """
+
+  @behaviour AB.Tools.Tool
+
+  alias AB.Observe.Clock
+  alias AB.Platform.Files
+  alias AB.Tools.{Context, Tool}
+  alias AB.Tools.Native.{Lines, PathGuard, PathLock}
+
+  @default_max_file_bytes 2 * 1024 * 1024
+
+  @doc "Returns the registered tool name (`\"edit_file\"`)."
+  @spec name() :: String.t()
+  @impl AB.Tools.Tool
+  def name, do: "edit_file"
+
+  @doc "Returns the model-facing description of `edit_file`."
+  @spec description() :: String.t()
+  @impl AB.Tools.Tool
+  def description do
+    "Edit an existing UTF-8 file by exact string match or 1-based line range. " <>
+      "Requires the current snapshot tag from read_file and preserves line endings."
+  end
+
+  @doc "Returns the Draft 2020-12 input JSON Schema for `edit_file`."
+  @spec input_schema() :: AB.Data.Schema.raw_schema()
+  @impl AB.Tools.Tool
+  def input_schema do
+    %{
+      "type" => "object",
+      "required" => ["path", "snapshot", "new_string"],
+      "additionalProperties" => false,
+      "properties" => %{
+        "path" => %{"type" => "string", "minLength" => 1},
+        "snapshot" => %{"type" => "string", "minLength" => 1},
+        "old_string" => %{"type" => "string", "minLength" => 1},
+        "new_string" => %{"type" => "string"},
+        "start_line" => %{"type" => "integer", "minimum" => 1},
+        "end_line" => %{"type" => "integer", "minimum" => 1},
+        "replace_all" => %{"type" => "boolean"}
+      }
+    }
+  end
+
+  @doc "Returns the effect class (`:write`)."
+  @spec effect_class() :: Tool.effect_class()
+  @impl AB.Tools.Tool
+  def effect_class, do: :write
+
+  @doc "Returns the path fields enforced by `AB.Tools.Policy` (`[\"path\"]`)."
+  @spec path_fields() :: [String.t()]
+  @impl AB.Tools.Tool
+  def path_fields, do: ["path"]
+
+  @doc "Returns `false` because `edit_file` returns structured write metadata only."
+  @spec untrusted_output?() :: boolean()
+  @impl AB.Tools.Tool
+  def untrusted_output?, do: false
+
+  @doc """
+  Serializes on the canonical target path, verifies the snapshot tag, applies
+  the edit while preserving line endings, re-checks the snapshot immediately
+  before publishing, and writes atomically via `AB.Platform.Files.write/2`.
+  """
+  @spec call(map(), Context.t(), Tool.deadline_ms()) :: Tool.call_result()
+  @impl AB.Tools.Tool
+  def call(input, %Context{} = context, deadline) do
+    path = Map.fetch!(input, "path")
+    snapshot = Map.fetch!(input, "snapshot")
+    max_bytes = max_file_bytes(context)
+
+    with :ok <- check_deadline(context.clock, deadline),
+         {:ok, mode} <- parse_edit_mode(input),
+         {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
+         :ok <- check_size(stat.size, max_bytes) do
+      PathLock.with_lock(canonical, deadline, context.clock, fn ->
+        perform_locked_edit(canonical, snapshot, mode, max_bytes, context, deadline)
+      end)
+    end
+  end
+
+  defp perform_locked_edit(canonical, snapshot, mode, max_bytes, context, deadline) do
+    with :ok <- check_deadline(context.clock, deadline),
+         {:ok, current_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
+         :ok <- Lines.verify_snapshot(current_bytes, snapshot),
+         :ok <- ensure_text(current_bytes),
+         {:ok, updated_bytes, replacements} <- apply_edit(current_bytes, mode, max_bytes),
+         :ok <- check_size(byte_size(updated_bytes), max_bytes),
+         {:ok, recheck_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
+         :ok <- Lines.verify_snapshot(recheck_bytes, snapshot),
+         {:ok, _written_path} <- Files.write(canonical, updated_bytes) do
+      {:ok,
+       %{
+         "path" => PathGuard.display_path(canonical, context.worktree),
+         "snapshot" => Lines.snapshot_tag(updated_bytes),
+         "bytes_written" => byte_size(updated_bytes),
+         "replacements" => replacements,
+         "line_ending" => Atom.to_string(Lines.detect_line_ending(updated_bytes))
+       }}
+    end
+  end
+
+  defp max_file_bytes(%Context{metadata: meta}) do
+    case Map.get(meta, :max_file_bytes) do
+      n when is_integer(n) and n > 0 -> min(n, @default_max_file_bytes)
+      _other -> @default_max_file_bytes
+    end
+  end
+
+  defp check_deadline(clock, deadline) do
+    if Clock.remaining(clock, deadline) > 0, do: :ok, else: {:error, :timeout}
+  end
+
+  defp parse_edit_mode(input) do
+    has_old? = Map.has_key?(input, "old_string")
+    has_start? = Map.has_key?(input, "start_line")
+    has_end? = Map.has_key?(input, "end_line")
+    new_string = Map.fetch!(input, "new_string")
+
+    cond do
+      has_old? and not has_start? and not has_end? ->
+        replace_all? = Map.get(input, "replace_all", false)
+        {:ok, {:string, Map.fetch!(input, "old_string"), new_string, replace_all?}}
+
+      not has_old? and has_start? and has_end? ->
+        {:ok,
+         {:lines, Map.fetch!(input, "start_line"), Map.fetch!(input, "end_line"), new_string}}
+
+      true ->
+        {:error, :invalid_edit_mode}
+    end
+  end
+
+  defp apply_edit(bytes, {:string, old_string, new_string, replace_all?}, max_bytes) do
+    Lines.replace_string(bytes, old_string, new_string, replace_all?, max_bytes)
+  end
+
+  defp apply_edit(bytes, {:lines, start_line, end_line, new_string}, max_bytes) do
+    Lines.replace_line_range(bytes, start_line, end_line, new_string, max_bytes)
+  end
+
+  defp check_size(size, max_bytes) when size <= max_bytes, do: :ok
+  defp check_size(_size, _max_bytes), do: {:error, :file_too_large}
+
+  defp ensure_text(bytes) do
+    if Lines.text_file?(bytes), do: :ok, else: {:error, :binary_file}
+  end
+end
