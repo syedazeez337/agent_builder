@@ -344,8 +344,9 @@ defmodule AB.Factory.Workflow do
       {:ok, :removed} ->
         :ok
 
-      {:error, :dirty_worktree} ->
-        with {:ok, %{path: path}} <- verification_tree(ctx.workspace, id, head),
+      {:error, reason} when reason in [:dirty_worktree, :worktree_head_changed] ->
+        with {:ok, path} <- verification_path(ctx.workspace, id, head, reason),
+             {:ok, _} <- Exec.git(path, ["checkout", "--force", "--detach", head]),
              {:ok, _} <- Exec.git(path, ["reset", "--hard", head]),
              {:ok, _} <- Exec.git(path, ["clean", "-ffdx", "--", "."]),
              {:ok, :removed} <- Workspace.remove(ctx.workspace, id),
@@ -357,6 +358,14 @@ defmodule AB.Factory.Workflow do
   end
 
   defp cleanup_verification(_, _, _), do: :ok
+
+  defp verification_path(workspace, id, _head, :worktree_head_changed) do
+    Workspace.worktree_path(workspace, id)
+  end
+
+  defp verification_path(workspace, id, head, :dirty_worktree) do
+    with {:ok, %{path: path}} <- verification_tree(workspace, id, head), do: {:ok, path}
+  end
 
   defp verification_tree(workspace, id, head) do
     case Workspace.lookup(workspace, id) do

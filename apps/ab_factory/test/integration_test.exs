@@ -186,6 +186,28 @@ defmodule AB.Factory.IntegrationTest do
     assert_verification_removed(fixture, 1)
   end
 
+  @tag check: [
+         "git",
+         "-c",
+         "user.name=Check",
+         "-c",
+         "user.email=check@example.com",
+         "commit",
+         "--allow-empty",
+         "-m",
+         "check moved head"
+       ]
+  test "a check that moves HEAD fails verification and removes the worktree", ctx do
+    {fixture, id} = fixture(ctx)
+
+    assert {:ok, [%{id: ^id, phase: :failed, reason: "verification_tree_changed"}]} =
+             Factory.run(fixture.root, fixture.opts)
+
+    assert model_starts() == %{"worker-model" => 1}
+    assert FakeGitHub.requests(fixture.server) == []
+    assert_verification_removed(fixture, 1)
+  end
+
   for step <- [
         :worktree,
         :worker,

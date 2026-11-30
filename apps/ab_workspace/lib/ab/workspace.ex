@@ -82,6 +82,11 @@ defmodule AB.Workspace do
   def lookup(%__MODULE__{git: git, root: root}, issue),
     do: locked(git, :lookup, fn -> Worktrees.lookup(git, root, issue) end)
 
+  @doc "Returns the deterministic filesystem path for an issue worktree without validating HEAD."
+  @spec worktree_path(t(), String.t()) :: {:ok, String.t()} | {:error, term()}
+  # Pure path derivation from root and issue ID; no repository lock is needed.
+  def worktree_path(%__MODULE__{root: root}, issue), do: Worktrees.issue_path(root, issue)
+
   @doc """
   Removes a clean private worktree. An already removed worktree is a success.
 
