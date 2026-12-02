@@ -476,7 +476,7 @@ defmodule AB.AgentTest do
         tool("read", "read_file", %{"path" => input})
 
       [_, _, ["tool_result", "read", result]], _ ->
-        if permitted?, do: assert(result =~ "scoped"), else: assert(result == "Tool rejected.")
+        if permitted?, do: assert(result =~ "scoped"), else: assert(result =~ "Tool rejected:")
         done()
     end
 
