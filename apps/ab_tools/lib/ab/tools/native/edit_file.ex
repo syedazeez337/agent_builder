@@ -90,13 +90,14 @@ defmodule AB.Tools.Native.EditFile do
          {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
          :ok <- check_size(stat.size, max_bytes) do
       PathLock.with_lock(canonical, deadline, context.clock, fn ->
-        perform_locked_edit(canonical, snapshot, mode, max_bytes, context, deadline)
+        perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline)
       end)
     end
   end
 
-  defp perform_locked_edit(canonical, snapshot, mode, max_bytes, context, deadline) do
+  defp perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline) do
     with :ok <- check_deadline(context.clock, deadline),
+         :ok <- reverify_canonical(path, canonical, context),
          {:ok, current_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
          :ok <- Lines.verify_snapshot(current_bytes, snapshot),
          :ok <- ensure_text(current_bytes),
@@ -113,6 +114,14 @@ defmodule AB.Tools.Native.EditFile do
          "replacements" => replacements,
          "line_ending" => Atom.to_string(Lines.detect_line_ending(updated_bytes))
        }}
+    end
+  end
+
+  defp reverify_canonical(path, canonical, context) do
+    case PathGuard.verify_existing_file(path, context) do
+      {:ok, ^canonical, _stat} -> :ok
+      {:ok, _other, _stat} -> {:error, :path_changed}
+      {:error, _reason} = error -> error
     end
   end
 

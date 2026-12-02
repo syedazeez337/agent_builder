@@ -159,6 +159,7 @@ defmodule AB.Provider.HTTP do
 
       remaining ->
         opts = [
+          open_timeout: remaining,
           request_timeout: remaining,
           chunk_timeout: config.chunk_timeout,
           client: config.client,

@@ -418,6 +418,34 @@ defmodule AB.Tools.Native.ShellTest do
     assert Shell.untrusted_output?() == true
   end
 
+  test "shell redacts secrets straddling the max_output_bytes truncation boundary",
+       %{reg: reg, task_sup: task_sup, bound: bound, context: context} do
+    # 54 bytes of padding + space + 40-byte token straddling max_output_bytes: 72
+    eval =
+      "io:put_chars(lists:duplicate(54, $A) ++ \" ghp_\" ++ lists:duplicate(36, $X) ++ \" TAIL\"), init:stop()."
+
+    assert {:ok, %Result{output: %Untrusted{content: out}}} =
+             Tools.dispatch(
+               bound,
+               "shell",
+               %{
+                 "command" => "erl",
+                 "args" => ["-noshell", "-eval", eval],
+                 "cwd" => ".",
+                 "max_output_bytes" => 72
+               },
+               context,
+               registry: reg,
+               task_supervisor: task_sup
+             )
+
+    assert out["truncated"] == true
+    assert byte_size(out["output"]) <= 72
+    refute String.contains?(out["output"], "ghp_")
+    refute String.contains?(out["output"], "XXXXX")
+    assert String.contains?(out["output"], "[REDACTED]")
+  end
+
   defp restore_env(key, nil), do: System.delete_env(key)
   defp restore_env(key, value), do: System.put_env(key, value)
 end

@@ -278,8 +278,12 @@ defmodule AB.Tools.Native.Shell do
 
       case AB.Process.next(job, wait_ms) do
         {:ok, {:data, chunk}} ->
+          # Keep a 4 KiB redaction margin past max_output_bytes so secrets or PEM
+          # blocks straddling the truncation boundary are redacted before slicing.
+          buffer_limit = min(max_output_bytes + 4_096, @hard_process_output_bytes)
+
           {next_chunks, next_kept, next_truncated?} =
-            append_bounded(chunks, bytes_kept, chunk, max_output_bytes, truncated?)
+            append_bounded(chunks, bytes_kept, chunk, buffer_limit, truncated?)
 
           drain_job(
             job,
@@ -300,15 +304,22 @@ defmodule AB.Tools.Native.Shell do
             |> IO.iodata_to_binary()
             |> sanitize_utf8()
 
-          redacted_output = Redact.redact_string(raw_output, context)
+          redacted_full = Redact.redact_string(raw_output, context)
+
+          {redacted_output, final_truncated?} =
+            truncate_utf8(
+              redacted_full,
+              max_output_bytes,
+              truncated? or bytes_kept > max_output_bytes
+            )
 
           {:ok,
            %{
              "exit_code" => exit_code,
              "output" => redacted_output,
-             "truncated" => truncated?,
+             "truncated" => final_truncated?,
              "bytes_read" => total_bytes,
-             "bytes_returned" => bytes_kept,
+             "bytes_returned" => byte_size(redacted_output),
              "cwd" => cwd
            }}
 
@@ -344,6 +355,24 @@ defmodule AB.Tools.Native.Shell do
       true ->
         prefix = binary_part(chunk, 0, room)
         {[prefix | chunks], max_output_bytes, true}
+    end
+  end
+
+  defp truncate_utf8(binary, max_bytes, truncated?) when byte_size(binary) <= max_bytes do
+    {binary, truncated?}
+  end
+
+  defp truncate_utf8(binary, max_bytes, _truncated?) do
+    slice = binary_part(binary, 0, max_bytes)
+    {trim_incomplete_utf8(slice), true}
+  end
+
+  defp trim_incomplete_utf8(binary) do
+    if String.valid?(binary) do
+      binary
+    else
+      size = byte_size(binary)
+      if size <= 1, do: "", else: trim_incomplete_utf8(binary_part(binary, 0, size - 1))
     end
   end
 

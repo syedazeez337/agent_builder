@@ -9,7 +9,7 @@ defmodule AB.Factory.Workflow do
   alias AB.Workspace.Receipt
 
   @timeout 5_000
-  @agent_wait 320_000
+  @agent_wait 930_000
   @round_limit 1
   @terminal [:merged, :held_for_owner, :failed]
 

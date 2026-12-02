@@ -306,20 +306,26 @@ defmodule AB.Tools.Native.PathGuard do
   defp follow_symlink(current, candidate, rest, hops) do
     case File.read_link(candidate) do
       {:ok, raw_target} ->
-        target = clean_link_target(raw_target)
+        os = Platform.os_family()
+        target = clean_link_target(raw_target, os)
 
-        resolved_target =
-          case Path.type(target) do
-            :absolute -> ABPath.normalize(target)
-            :relative -> ABPath.normalize(Path.join(current, target))
-            :volumerelative -> {:error, :symlink_escape}
-          end
-
-        with {:ok, norm_target} <- resolved_target,
-             {:ok, new_root, target_segs} <- split_root(norm_target) do
-          walk(new_root, target_segs ++ rest, hops + 1)
+        if unsafe_link_target?(raw_target, os) or unsafe_link_target?(target, os) do
+          {:error, :symlink_escape}
         else
-          _other -> {:error, :symlink_escape}
+          resolved_target =
+            case Path.type(target) do
+              :absolute -> ABPath.normalize(target)
+              :relative -> ABPath.normalize(Path.join(current, target))
+              :volumerelative -> {:error, :symlink_escape}
+            end
+
+          with {:ok, norm_target} <- resolved_target,
+               false <- unsafe_link_target?(norm_target, os),
+               {:ok, new_root, target_segs} <- split_root(norm_target) do
+            walk(new_root, target_segs ++ rest, hops + 1)
+          else
+            _other -> {:error, :symlink_escape}
+          end
         end
 
       {:error, _reason} ->
@@ -327,14 +333,49 @@ defmodule AB.Tools.Native.PathGuard do
     end
   end
 
-  defp clean_link_target(target) when is_binary(target) do
-    if Platform.os_family() == :windows do
-      target
-      |> String.replace_prefix("\\\\?\\", "")
-      |> String.replace_prefix("\\??\\", "")
-      |> String.replace_prefix("//?/", "")
+  @doc false
+  @spec clean_link_target(String.t(), Platform.os_family()) :: String.t()
+  def clean_link_target(target, os \\ Platform.os_family()) when is_binary(target) do
+    if os == :windows do
+      down = String.downcase(target)
+
+      cond do
+        String.starts_with?(down, "\\\\?\\unc\\") ->
+          "//" <> binary_part(target, 8, byte_size(target) - 8)
+
+        String.starts_with?(down, "\\??\\unc\\") ->
+          "//" <> binary_part(target, 8, byte_size(target) - 8)
+
+        String.starts_with?(down, "//?/unc/") ->
+          "//" <> binary_part(target, 8, byte_size(target) - 8)
+
+        true ->
+          target
+          |> String.replace_prefix("\\\\?\\", "")
+          |> String.replace_prefix("\\??\\", "")
+          |> String.replace_prefix("//?/", "")
+      end
     else
       target
+    end
+  end
+
+  @doc false
+  @spec unsafe_link_target?(String.t(), Platform.os_family()) :: boolean()
+  def unsafe_link_target?(path, os \\ Platform.os_family()) when is_binary(path) do
+    if os == :windows do
+      down = String.downcase(path)
+
+      String.starts_with?(down, "\\\\?\\unc\\") or
+        String.starts_with?(down, "\\??\\unc\\") or
+        String.starts_with?(down, "//?/unc/") or
+        String.starts_with?(down, "\\\\?\\globalroot\\") or
+        String.starts_with?(down, "\\??\\globalroot\\") or
+        String.starts_with?(down, "//?/globalroot/") or
+        ((String.starts_with?(path, "\\\\") or String.starts_with?(path, "//")) and
+           not String.starts_with?(path, "\\\\?\\") and not String.starts_with?(path, "//?/"))
+    else
+      false
     end
   end
 

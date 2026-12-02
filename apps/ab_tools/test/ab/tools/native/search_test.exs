@@ -389,6 +389,76 @@ defmodule AB.Tools.Native.SearchTest do
              )
   end
 
+  test "search ignores hostile .git/config core.fsmonitor and UNC gitdir/commondir targets",
+       ctx do
+    base = Path.dirname(ctx.plain)
+    canary = Path.join(base, "fsmonitor_canary.txt")
+
+    # Use the real initialized+committed repo (ctx.repo) so git loads the index
+    # and would execute core.fsmonitor if -c core.fsmonitor=false were missing.
+    config_path = Path.join(ctx.repo, ".git/config")
+    orig_config = File.read!(config_path)
+    on_exit(fn -> File.write!(config_path, orig_config) end)
+
+    File.write!(
+      config_path,
+      orig_config <>
+        "\n[core]\n\tfsmonitor = erl -noshell -eval \"file:write_file(\\\"#{String.replace(canary, "\\", "/")}\\\", <<\\\"pwned\\\">>), init:stop().\"\n"
+    )
+
+    repo_ctx = build_context(ctx, ctx.repo)
+
+    assert {:ok, %Result{output: %Untrusted{content: out}}} =
+             Tools.dispatch(
+               ctx.bound_journal,
+               "search",
+               %{"path" => "."},
+               repo_ctx,
+               registry: ctx.registry,
+               task_supervisor: ctx.task_sup
+             )
+
+    assert out["backend"] == "git"
+    assert out["files"] != []
+    refute File.exists?(canary)
+
+    # Hostile UNC gitdir: and UNC commondir must fall back to walker.
+    unc_repo = Path.join(base, "unc_gitfile_repo")
+    File.mkdir_p!(unc_repo)
+    File.write!(Path.join(unc_repo, ".git"), "gitdir: //127.0.0.1/share/evil\n")
+    File.write!(Path.join(unc_repo, "note.txt"), "unc_safe_needle\n")
+    unc_ctx = build_context(ctx, unc_repo)
+
+    assert {:ok, %Result{output: %Untrusted{content: unc_out}}} =
+             Tools.dispatch(
+               ctx.bound_journal,
+               "search",
+               %{"path" => ".", "query" => "unc_safe_needle"},
+               unc_ctx,
+               registry: ctx.registry,
+               task_supervisor: ctx.task_sup
+             )
+
+    assert unc_out["backend"] == "walker"
+    assert Enum.any?(unc_out["matches"], &(&1["text"] == "unc_safe_needle"))
+
+    # PathGuard NT-form UNC & GLOBALROOT symlink target checks (cross-OS unit test).
+    assert AB.Tools.Native.PathGuard.unsafe_link_target?("\\\\host\\share\\x", :windows)
+    assert AB.Tools.Native.PathGuard.unsafe_link_target?("//host/share/x", :windows)
+    assert AB.Tools.Native.PathGuard.unsafe_link_target?("\\\\?\\UNC\\host\\share\\x", :windows)
+    assert AB.Tools.Native.PathGuard.unsafe_link_target?("\\??\\UNC\\host\\share\\x", :windows)
+
+    assert AB.Tools.Native.PathGuard.unsafe_link_target?(
+             "\\\\?\\GLOBALROOT\\Device\\Mup\\h\\s",
+             :windows
+           )
+
+    refute AB.Tools.Native.PathGuard.unsafe_link_target?("C:\\worktree\\file.txt", :windows)
+
+    assert AB.Tools.Native.PathGuard.clean_link_target("\\??\\UNC\\host\\share\\x", :windows) ==
+             "//host\\share\\x"
+  end
+
   defp restore_env(key, nil), do: System.delete_env(key)
   defp restore_env(key, value), do: System.put_env(key, value)
 
