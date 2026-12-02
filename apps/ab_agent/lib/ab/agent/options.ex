@@ -11,6 +11,7 @@ defmodule AB.Agent.Options do
   alias AB.Tools.Redact
 
   @gateways [
+    {"openrouter", "OPENROUTER_API_KEY", "OPENROUTER_MODEL"},
     {"numes", "NUMES_API_KEY", "NUMES_MODEL"},
     {"crowllm", "CROWLLM_API_KEY", "CROWLLM_MODEL"}
   ]
@@ -20,14 +21,16 @@ defmodule AB.Agent.Options do
   defstruct [:initial, :runtime]
 
   @limits [
-    max_turns: {32, 1_000},
-    max_tokens: {100_000, 100_000_000},
-    context_tokens: {16_000, 128_000},
-    wall_ms: {300_000, 86_400_000}
+    max_turns: {48, 1_000},
+    max_tokens: {2_000_000, 100_000_000},
+    context_tokens: {64_000, 128_000},
+    wall_ms: {900_000, 86_400_000},
+    turn_timeout_ms: {180_000, 600_000},
+    max_output_tokens: {16_384, 65_536}
   ]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model instruction_files skill_files max_cost_nano_usd
-             clock notify on_event adapter provider_options)a
+          ~w(root worktree task provider model instruction_files skill_files system_prompt
+             max_cost_nano_usd clock notify on_event adapter provider_options)a
 
   def prepare(opts) do
     with true <- Keyword.keyword?(opts),
@@ -58,6 +61,7 @@ defmodule AB.Agent.Options do
            adapter: adapter,
            provider_options: Keyword.delete(provider_options, :api_key),
            target_timeouts: timeouts,
+           openrouter_endpoint: endpoint_override("OPENROUTER_ENDPOINT"),
            numes_endpoint:
              endpoint_override("NUMES_ENDPOINT") || "https://api.numes.ai/api/v1/chat/completions",
            crowllm_endpoint: endpoint_override("CROWLLM_ENDPOINT")
@@ -97,9 +101,11 @@ defmodule AB.Agent.Options do
     provider = Keyword.get(opts, :provider, :mock)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
+    system_prompt = Keyword.get(opts, :system_prompt)
     cost = Keyword.get(opts, :max_cost_nano_usd)
 
     with true <- text?(task, 16_384),
+         true <- is_nil(system_prompt) or text?(system_prompt, 8_192),
          {:ok, model, failover_models} <- models(provider, opts),
          true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
          true <- paths?(instructions) and paths?(skills),
@@ -111,10 +117,15 @@ defmodule AB.Agent.Options do
          ^failover_models <- Redact.redact(failover_models, secrets),
          expires_at = Clock.system_time(runtime.clock) + limits["wall_ms"],
          {:ok, context} <- Files.instructions(worktree, instructions, skills, secrets) do
+      system_msgs =
+        if is_binary(system_prompt),
+          do: [["system", Redact.redact_string(system_prompt, secrets)]],
+          else: []
+
       {:ok,
        %{
          "version" => 1,
-         "base" => context ++ [["user", Redact.redact_string(task, secrets)]],
+         "base" => system_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
          "model" => model,
@@ -144,6 +155,8 @@ defmodule AB.Agent.Options do
         target(name, models[name], runtime)
       end
 
+    retry_429? = length(configured) == 1
+
     targets =
       Enum.with_index(configured, fn opts, index ->
         name = Keyword.fetch!(opts, :name)
@@ -153,6 +166,7 @@ defmodule AB.Agent.Options do
         {Gateway,
          Keyword.merge(opts,
            timeout_ms: limit,
+           retry_429?: retry_429?,
            agent_gateway: {name, runtime.clock, deadline, callback}
          )}
       end)
@@ -187,7 +201,7 @@ defmodule AB.Agent.Options do
   end
 
   def secrets do
-    ["NUMES_API_KEY", "CROWLLM_API_KEY", "ANTHROPIC_API_KEY"]
+    ["OPENROUTER_API_KEY", "NUMES_API_KEY", "CROWLLM_API_KEY", "ANTHROPIC_API_KEY"]
     |> Enum.map(&System.get_env/1)
     |> Enum.filter(&(is_binary(&1) and &1 != ""))
   end
@@ -204,6 +218,14 @@ defmodule AB.Agent.Options do
 
   defp preset("anthropic", _),
     do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
+
+  defp target("openrouter", model, runtime) do
+    {OpenAICompatible, opts} = OpenAICompatible.openrouter_target(model)
+
+    if runtime.openrouter_endpoint,
+      do: Keyword.put(opts, :endpoint, runtime.openrouter_endpoint),
+      else: opts
+  end
 
   defp target("numes", model, runtime) do
     [name: :numes, model: model, api_key_env: "NUMES_API_KEY", endpoint: runtime.numes_endpoint]
@@ -226,7 +248,9 @@ defmodule AB.Agent.Options do
 
   defp valid_target_timeouts?(timeouts) do
     is_map(timeouts) and
-      Enum.all?(timeouts, fn {name, ms} -> name in [:numes, :crowllm] and ms in 1..60_000 end)
+      Enum.all?(timeouts, fn {name, ms} ->
+        name in [:openrouter, :numes, :crowllm] and ms in 1..600_000
+      end)
   end
 
   defp models(:failover, opts) do

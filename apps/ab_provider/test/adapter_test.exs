@@ -655,6 +655,71 @@ defmodule AB.Provider.AdapterTest do
     {server, [endpoint: TestServer.info(server).url, api_key: "fixture-key"]}
   end
 
+  test "OpenRouter target and trailing empty-delta usage SSE chunk" do
+    {OpenAICompatible, target_opts} =
+      OpenAICompatible.openrouter_target("deepseek/deepseek-v4.1-flash-1017")
+
+    assert target_opts[:name] == :openrouter
+    assert target_opts[:base_url] == "https://openrouter.ai/api/v1"
+    assert target_opts[:api_key_env] == "OPENROUTER_API_KEY"
+    assert target_opts[:include_usage] == true
+
+    usage_chunk =
+      "data: " <>
+        JSON.encode!(%{
+          "choices" => [
+            %{
+              "index" => 0,
+              "delta" => %{"content" => "", "role" => "assistant"},
+              "finish_reason" => "stop"
+            }
+          ],
+          "usage" => %{
+            "prompt_tokens" => 35,
+            "completion_tokens" => 14,
+            "cost" => 0.0000273
+          }
+        }) <> "\n\n"
+
+    {_server, opts} =
+      serve(fn _ ->
+        sse([
+          chat_event(%{"content" => "BLUE", "role" => "assistant"}, nil),
+          chat_event(%{"content" => "", "role" => "assistant"}, "stop"),
+          usage_chunk,
+          "data: [DONE]\n\n"
+        ])
+      end)
+
+    assert {:ok, %Result{content: ["BLUE"], stop_reason: :end_turn, usage: usage}} =
+             OpenAICompatible.turn(request(), opts)
+
+    assert usage.input_tokens == 35
+    assert usage.output_tokens == 14
+    assert usage.provider_reported_cost == 0.0000273
+
+    # Trailing non-empty content after finish_reason must still be rejected.
+    bad_chunk =
+      "data: " <>
+        JSON.encode!(%{
+          "choices" => [
+            %{"index" => 0, "delta" => %{"content" => "EXTRA"}, "finish_reason" => "stop"}
+          ]
+        }) <> "\n\n"
+
+    {_bad_server, bad_opts} =
+      serve(fn _ ->
+        sse([
+          chat_event(%{"content" => "BLUE"}, "stop"),
+          bad_chunk,
+          "data: [DONE]\n\n"
+        ])
+      end)
+
+    assert {:error, %Error{reason: :malformed_stream}} =
+             OpenAICompatible.turn(request(), bad_opts)
+  end
+
   defp http_fault(server, point, action) do
     host = TestServer.info(server).host_key
 

@@ -22,6 +22,19 @@ defmodule AB.Provider.OpenAICompatible do
     HTTP.run(__MODULE__, request, opts, &build/2, &decode/2, {:choices, MapSet.new(), false})
   end
 
+  @doc "Returns an OpenRouter failover target for the supplied model ID."
+  @spec openrouter_target(String.t()) :: AB.Provider.Failover.target()
+  def openrouter_target(model) do
+    {__MODULE__,
+     [
+       name: :openrouter,
+       base_url: "https://openrouter.ai/api/v1",
+       api_key_env: "OPENROUTER_API_KEY",
+       model: model,
+       include_usage: true
+     ]}
+  end
+
   @doc "Returns a CrowLLM failover target for the supplied model ID."
   @spec crowllm_target(String.t()) :: AB.Provider.Failover.target()
   def crowllm_target(model) do
@@ -175,6 +188,21 @@ defmodule AB.Provider.OpenAICompatible do
 
   defp dispatch(%{"choices" => []} = payload, phase, _retry) do
     with {:ok, events} <- usage(Map.get(payload, "usage")), do: {:next, events, phase}
+  end
+
+  # OpenRouter backends (for example BaseTen) emit a trailing usage chunk that
+  # repeats an empty-delta choice with finish_reason after the stop chunk.
+  defp dispatch(
+         %{"choices" => [%{"index" => 0, "delta" => delta}]} = payload,
+         {:await_done, _stop} = phase,
+         _retry
+       )
+       when is_map(delta) do
+    if error_frame_has_output?(payload) do
+      Turn.malformed()
+    else
+      with {:ok, events} <- usage(Map.get(payload, "usage")), do: {:next, events, phase}
+    end
   end
 
   defp dispatch(

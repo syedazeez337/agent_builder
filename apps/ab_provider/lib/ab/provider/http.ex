@@ -115,7 +115,7 @@ defmodule AB.Provider.HTTP do
 
   defp options(opts) do
     timeout = Keyword.get(opts, :timeout_ms, 60_000)
-    chunk = Keyword.get(opts, :chunk_timeout_ms, 15_000)
+    chunk = Keyword.get(opts, :chunk_timeout_ms, 45_000)
     retries = Keyword.get(opts, :max_retries, 1)
 
     if is_integer(timeout) and timeout in 1..600_000 and

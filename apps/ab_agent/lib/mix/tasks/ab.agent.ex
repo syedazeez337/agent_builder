@@ -18,7 +18,25 @@ defmodule Mix.Tasks.Ab.Agent do
   alias AB.Agent
   alias AB.Agent.{Result, Server}
 
-  @switches [worktree: :string, task: :string, provider: :string, model: :string]
+  @switches [
+    worktree: :string,
+    task: :string,
+    provider: :string,
+    model: :string,
+    max_turns: :integer,
+    max_tokens: :integer,
+    context_tokens: :integer,
+    wall_ms: :integer,
+    turn_timeout_ms: :integer,
+    system_prompt: :string
+  ]
+  @default_system_prompt """
+  You are a focused software engineering agent working inside a local git worktree.
+  Read the relevant code with read_file and search, then apply targeted changes with
+  edit_file (passing the snapshot hash returned by read_file) or create_file. Verify
+  your changes with the project's test suite via shell, keep edits minimal, and stop
+  once the task is complete and verified.
+  """
   @max_wait 86_430_000
   @max_restarts 3
   @restart_grace_ms 1_000
@@ -31,6 +49,8 @@ defmodule Mix.Tasks.Ab.Agent do
       {opts, [], []} ->
         with {:ok, provider} <- provider(Keyword.get(opts, :provider, "failover")),
              true <- is_binary(opts[:task]) and is_binary(opts[:worktree]) do
+          opts = Keyword.put_new(opts, :system_prompt, String.trim(@default_system_prompt))
+
           start(fn runtime ->
             Agent.start(Keyword.merge(opts, [provider: provider] ++ runtime))
           end)

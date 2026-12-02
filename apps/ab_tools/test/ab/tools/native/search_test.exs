@@ -359,6 +359,36 @@ defmodule AB.Tools.Native.SearchTest do
            end)
   end
 
+  test "search accepts a single regular file path when query is given, and rejects without query",
+       ctx do
+    file_ctx = build_context(ctx, ctx.plain)
+
+    assert {:ok, %Result{output: %Untrusted{content: out}}} =
+             Tools.dispatch(
+               ctx.bound_journal,
+               "search",
+               %{"path" => "src/alpha.txt", "query" => "needle_here"},
+               file_ctx,
+               registry: ctx.registry,
+               task_supervisor: ctx.task_sup
+             )
+
+    assert out["mode"] == "grep"
+    assert [match] = out["matches"]
+    assert match["line"] == 3
+    assert match["text"] == "needle_here"
+
+    assert {:error, {:tool_failed, %Untrusted{content: :enotdir}, _}} =
+             Tools.dispatch(
+               ctx.bound_journal,
+               "search",
+               %{"path" => "src/alpha.txt"},
+               file_ctx,
+               registry: ctx.registry,
+               task_supervisor: ctx.task_sup
+             )
+  end
+
   defp restore_env(key, nil), do: System.delete_env(key)
   defp restore_env(key, value), do: System.put_env(key, value)
 

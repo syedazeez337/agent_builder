@@ -13,9 +13,9 @@ defmodule AB.Harness do
   """
 
   alias AB.Harness.{Brief, Plugin, Result, Runner}
-  alias AB.Harness.Plugins.{Agy, ClaudeCode, Codex, Native}
+  alias AB.Harness.Plugins.{Agy, ClaudeCode, Codex, Native, OpenCode}
 
-  @builtin_plugins [Native, ClaudeCode, Codex, Agy]
+  @builtin_plugins [Native, ClaudeCode, Codex, Agy, OpenCode]
 
   @doc "Returns the built-in plugin modules."
   @spec plugins() :: [module()]
@@ -32,6 +32,8 @@ defmodule AB.Harness do
   def resolve_plugin(:codex), do: {:ok, Codex}
   def resolve_plugin("agy"), do: {:ok, Agy}
   def resolve_plugin(:agy), do: {:ok, Agy}
+  def resolve_plugin("opencode"), do: {:ok, OpenCode}
+  def resolve_plugin(:opencode), do: {:ok, OpenCode}
 
   def resolve_plugin(mod) when is_atom(mod) do
     if Code.ensure_loaded?(mod) and function_exported?(mod, :id, 0) and

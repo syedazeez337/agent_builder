@@ -405,7 +405,7 @@ defmodule AB.AgentTest do
         tool("write", "write_file", %{"path" => "../outside.txt", "content" => "x"})
 
       [_, _, ["tool_result", "write", text]], _ ->
-        assert text == "Tool rejected."
+        assert text =~ "Tool rejected:"
         done()
     end
 
@@ -539,7 +539,7 @@ defmodule AB.AgentTest do
 
   defp file_script([["user", _], ["assistant", [_]], ["tool_result", "read", text]], _) do
     assert text =~ "UNTRUSTED_DATA"
-    assert text =~ "seed\n"
+    assert text =~ "seed"
     tool("write", "write_file", %{"path" => "out.txt", "content" => "seed copied\n"})
   end
 
