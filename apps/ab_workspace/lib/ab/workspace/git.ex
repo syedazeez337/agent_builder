@@ -211,6 +211,14 @@ defmodule AB.Workspace.Git do
     }
 
     settings =
+      Enum.reduce(["SSL_CERT_FILE", "SSL_CERT_DIR"], settings, fn key, acc ->
+        case System.get_env(key) do
+          val when is_binary(val) and val != "" -> Map.put(acc, key, val)
+          _ -> acc
+        end
+      end)
+
+    settings =
       if protocol == "ssh" do
         case System.get_env("SSH_AUTH_SOCK") do
           sock when is_binary(sock) and sock != "" -> Map.put(settings, "SSH_AUTH_SOCK", sock)

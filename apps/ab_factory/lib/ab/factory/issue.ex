@@ -4,7 +4,7 @@ defmodule AB.Factory.Issue do
 
   alias AB.Factory.{Ledger, Workflow}
 
-  @deadline 1_800_000
+  @deadline 2_400_000
   @phase_timeout 5_000
 
   @spec run(map(), String.t()) :: {:ok, Ledger.projection()} | {:error, term()}

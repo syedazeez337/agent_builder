@@ -592,9 +592,8 @@ defmodule AB.Tools.Native.Search do
          false <- unc_path?(target),
          {:ok, git_dir} <- resolve_relative_or_abs(repo_root, target),
          false <- unc_path?(git_dir),
-         {:ok, %File.Stat{type: :directory}} <- PathGuard.safe_stat(git_dir) do
-      common_dir = resolve_common_dir(git_dir)
-
+         {:ok, %File.Stat{type: :directory}} <- PathGuard.safe_stat(git_dir),
+         {:ok, common_dir} <- resolve_common_dir(git_dir) do
       {:ok,
        %{
          repo_root: repo_root,
@@ -619,11 +618,23 @@ defmodule AB.Tools.Native.Search do
   defp resolve_common_dir(git_dir) do
     commondir_file = Path.join(git_dir, "commondir")
 
-    with {:ok, raw} <- PathGuard.read_bounded(commondir_file, @max_gitfile_bytes),
-         {:ok, common_dir} <- resolve_relative_or_abs(git_dir, String.trim(raw)) do
-      common_dir
-    else
-      _other -> git_dir
+    case PathGuard.read_bounded(commondir_file, @max_gitfile_bytes) do
+      {:ok, raw} ->
+        target = String.trim(raw)
+
+        with false <- unc_path?(target),
+             {:ok, common_dir} <- resolve_relative_or_abs(git_dir, target),
+             false <- unc_path?(common_dir) do
+          {:ok, common_dir}
+        else
+          _ -> :error
+        end
+
+      {:error, :enoent} ->
+        {:ok, git_dir}
+
+      _other ->
+        :error
     end
   end
 
