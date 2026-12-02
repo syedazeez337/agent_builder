@@ -77,9 +77,14 @@ defmodule AB.Harness.Plugins.OpenCode do
 
       {:ok, %{"type" => "step_finish", "part" => %{"reason" => reason} = part}}
       when is_binary(reason) ->
-        usage = normalize_usage(part["tokens"], state.usage)
+        usage = accumulate_usage(part["tokens"], state.usage)
         next = %{state | usage: usage}
-        next = if reason == "stop", do: %{next | status: :completed}, else: next
+
+        next =
+          if reason == "stop" and state.status != :failed,
+            do: %{next | status: :completed},
+            else: next
+
         {next, [Event.new(:status, state.plugin, state.run_id, %{"reason" => reason})]}
 
       {:ok, %{"type" => "error"} = msg} ->
@@ -102,20 +107,37 @@ defmodule AB.Harness.Plugins.OpenCode do
   defp extract_error_message(%{"message" => m}) when is_binary(m) and m != "", do: m
   defp extract_error_message(_), do: "opencode execution failed"
 
-  defp normalize_usage(%{} = tokens, _fallback) do
+  defp accumulate_usage(%{} = tokens, prev) do
+    prev_map = if is_map(prev), do: prev, else: %{}
+
     %{}
-    |> maybe_put_int("input_tokens", tokens["input"] || tokens["input_tokens"])
-    |> maybe_put_int("output_tokens", tokens["output"] || tokens["output_tokens"])
+    |> add_int(
+      "input_tokens",
+      prev_map["input_tokens"],
+      tokens["input"] || tokens["input_tokens"]
+    )
+    |> add_int(
+      "output_tokens",
+      prev_map["output_tokens"],
+      tokens["output"] || tokens["output_tokens"]
+    )
     |> case do
-      empty when map_size(empty) == 0 -> nil
+      empty when map_size(empty) == 0 -> prev
       map -> map
     end
   end
 
-  defp normalize_usage(_other, fallback), do: fallback
+  defp accumulate_usage(_other, fallback), do: fallback
 
-  defp maybe_put_int(map, key, val) when is_integer(val) and val >= 0, do: Map.put(map, key, val)
-  defp maybe_put_int(map, _key, _val), do: map
+  defp add_int(map, key, prev, val) when is_integer(val) and val >= 0 do
+    base = if is_integer(prev) and prev >= 0, do: prev, else: 0
+    Map.put(map, key, base + val)
+  end
+
+  defp add_int(map, key, prev, _val) when is_integer(prev) and prev >= 0,
+    do: Map.put(map, key, prev)
+
+  defp add_int(map, _key, _prev, _val), do: map
 
   defp string_or(val, _fallback) when is_binary(val) and byte_size(val) > 0, do: val
   defp string_or(_val, fallback), do: fallback

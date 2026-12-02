@@ -70,6 +70,44 @@ defmodule AB.Agent.RealRepoFixesTest do
              )
 
     assert Elixir.Agent.get(counter2, & &1) == 1
+
+    # Retry exhaustion: stops after 1 initial attempt + 3 retries.
+    counter3 = start_supervised!({Elixir.Agent, fn -> 0 end}, id: :c3)
+    sleeps3 = start_supervised!({Elixir.Agent, fn -> [] end}, id: :s3)
+
+    assert {:error, %Error{status: 429, type: :rate_limited}} =
+             Gateway.turn(
+               req,
+               Keyword.merge(opts,
+                 retry_429?: true,
+                 counter_agent: counter3,
+                 retry_sleep: fn ms -> Elixir.Agent.update(sleeps3, &[ms | &1]) end,
+                 fail_times: 10
+               )
+             )
+
+    assert Elixir.Agent.get(counter3, & &1) == 4
+    assert length(Elixir.Agent.get(sleeps3, & &1)) == 3
+
+    # Deadline-capped delay: when remaining <= 1_000ms, delay == 0 and returns immediately.
+    counter4 = start_supervised!({Elixir.Agent, fn -> 0 end}, id: :c4)
+    sleeps4 = start_supervised!({Elixir.Agent, fn -> [] end}, id: :s4)
+    tight_deadline = Clock.monotonic_time(clock) + 500
+
+    assert {:error, %Error{status: 429, type: :rate_limited}} =
+             Gateway.turn(
+               req,
+               Keyword.merge(opts,
+                 retry_429?: true,
+                 counter_agent: counter4,
+                 retry_sleep: fn ms -> Elixir.Agent.update(sleeps4, &[ms | &1]) end,
+                 fail_times: 5,
+                 agent_gateway: {:openrouter, clock, tight_deadline, fn _ -> :ok end}
+               )
+             )
+
+    assert Elixir.Agent.get(counter4, & &1) == 1
+    assert Elixir.Agent.get(sleeps4, & &1) == []
   end
 
   test "AB.Agent runs native read_file, edit_file, search, shell, system_prompt, and safe rejections",
@@ -118,13 +156,30 @@ defmodule AB.Agent.RealRepoFixesTest do
                    "old_string" => "needle",
                    "new_string" => "updated_needle"
                  }
+               },
+               %{
+                 "id" => "c4",
+                 "tool" => "search",
+                 "arguments" => %{"path" => "hello.txt", "query" => "updated_needle"}
+               },
+               %{
+                 "id" => "c5",
+                 "tool" => "shell",
+                 "arguments" => %{"command" => "git", "args" => ["--version"], "cwd" => "."}
+               },
+               %{
+                 "id" => "c6",
+                 "tool" => "read_file",
+                 "arguments" => %{"path" => "does_not_exist.txt"}
                }
              ],
              stop_reason: :tool_use,
              usage: %AB.Provider.Usage{input_tokens: 10, output_tokens: 5}
            }}
 
-        _ ->
+        6 ->
+          send(test_pid, {:extra_results, Enum.drop(tool_results, 2)})
+
           {:ok,
            %AB.Provider.Result{
              content: ["Done."],
@@ -155,7 +210,73 @@ defmodule AB.Agent.RealRepoFixesTest do
     assert read_res =~ "\"snapshot\":\"sha256:"
     assert rej_res =~ "Tool rejected:"
     assert rej_res =~ "path_outside_scope"
+    assert_receive {:extra_results, [edit_res, search_res, shell_res, fail_res]}
+    assert edit_res =~ "\"snapshot\":\"sha256:"
+    assert search_res =~ "updated_needle"
+    assert shell_res =~ "git version"
+    assert fail_res =~ "Tool error:"
+    assert fail_res =~ "enoent"
     assert File.read!(Path.join(worktree, "hello.txt")) == "line1\nupdated_needle\nline3\n"
+  end
+
+  test "AB.Agent accepts :max_tokens compaction summaries", %{tmp_dir: root} do
+    worktree = Path.join(root, "wt_cmp")
+    journal_root = Path.join(root, "j_cmp")
+    File.mkdir_p!(worktree)
+    File.write!(Path.join(worktree, "a.txt"), String.duplicate("x", 300))
+
+    test_pid = self()
+    turns = start_supervised!({Elixir.Agent, fn -> 0 end}, id: :cmp_turns)
+
+    script = fn messages, _opts ->
+      n = Elixir.Agent.get_and_update(turns, fn c -> {c + 1, c + 1} end)
+
+      case messages do
+        [["user", "Summarise the following history briefly" <> _]] ->
+          send(test_pid, :compacted)
+
+          {:ok,
+           %AB.Provider.Result{
+             content: ["Truncated summary of work so far."],
+             stop_reason: :max_tokens,
+             usage: %AB.Provider.Usage{input_tokens: 20, output_tokens: 10}
+           }}
+
+        _ when n <= 2 ->
+          {:ok,
+           %AB.Provider.Result{
+             content: [
+               %{"id" => "r#{n}", "tool" => "read_file", "arguments" => %{"path" => "a.txt"}}
+             ],
+             stop_reason: :tool_use,
+             usage: %AB.Provider.Usage{input_tokens: 20, output_tokens: 10}
+           }}
+
+        _ ->
+          {:ok,
+           %AB.Provider.Result{
+             content: ["Finished after compaction."],
+             stop_reason: :end_turn,
+             usage: %AB.Provider.Usage{input_tokens: 20, output_tokens: 10}
+           }}
+      end
+    end
+
+    adapter = build_script_adapter(script)
+
+    {:ok, id, _pid} =
+      Agent.start(
+        root: journal_root,
+        worktree: worktree,
+        task: "Read twice then finish",
+        context_tokens: 120,
+        provider: :mock,
+        adapter: adapter,
+        notify: self()
+      )
+
+    assert_receive {:ab_agent_result, ^id, %Result{status: :completed}}, 10_000
+    assert_receive :compacted
   end
 
   test "AB.Agent.Options selects OpenRouter when OPENROUTER_API_KEY and OPENROUTER_MODEL are set",

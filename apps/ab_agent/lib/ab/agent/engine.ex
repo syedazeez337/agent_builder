@@ -514,11 +514,25 @@ defmodule AB.Agent.Engine do
   defp format_live_output(output) when is_binary(output), do: output
   defp format_live_output(output), do: JSON.encode!(output)
 
-  defp format_live_error(%Untrusted{content: content}),
-    do: "Tool error: " <> inspect(content, limit: 20, printable_limit: 512)
+  defp format_live_error(%Untrusted{} = envelope) do
+    text = format_error_value(Redact.redact(envelope.content, Options.secrets()))
+    "Tool error: " <> Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
+  end
 
-  defp format_live_error(other),
-    do: "Tool error: " <> inspect(other, limit: 20, printable_limit: 512)
+  defp format_live_error(other) do
+    "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()))
+  end
+
+  defp format_error_value(value) when is_binary(value), do: value
+  defp format_error_value(value) when is_atom(value), do: Atom.to_string(value)
+
+  defp format_error_value(value) when is_map(value) or is_list(value) do
+    JSON.encode!(value)
+  rescue
+    _ -> inspect(value, limit: 20, printable_limit: 512)
+  end
+
+  defp format_error_value(value), do: inspect(value, limit: 20, printable_limit: 512)
 
   defp format_rejection(reason) do
     safe = Redact.redact(reason, Options.secrets())
@@ -537,8 +551,19 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp tool_text(%{status: :failed, details: %{"error" => error}}) do
-    "Tool error: " <> if(is_binary(error), do: error, else: JSON.encode!(error))
+  defp tool_text(%{status: :failed, details: %{"error" => error} = details}) do
+    text = format_error_value(Redact.redact(error, Options.secrets()))
+
+    body =
+      case details do
+        %{"trust" => "untrusted", "source" => source, "nonce" => nonce} ->
+          Untrusted.to_prompt_text(%Untrusted{source: source, nonce: nonce, content: text})
+
+        _ ->
+          text
+      end
+
+    "Tool error: " <> body
   end
 
   defp tool_text(_), do: "Tool did not return a usable result."

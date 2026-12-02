@@ -39,7 +39,8 @@ defmodule AB.Agent.Gateway do
         {:error, %Error{outcome: :not_processed, status: 429, type: :rate_limited} = err}
         when retry_429? and attempt < @max_429_retries ->
           report.({:gateway_rejected, target, 429, :rate_limited})
-          delay = retry_wait_ms(err, remaining)
+          after_call_remaining = Clock.remaining(clock, deadline)
+          delay = retry_wait_ms(err, after_call_remaining)
 
           if delay > 0 do
             sleep_fn.(delay)
@@ -86,6 +87,8 @@ defmodule AB.Agent.Gateway do
 
     receive do
       {:gateway_retry_429, ^ref} -> :ok
+    after
+      ms + 100 -> :ok
     end
   end
 end
