@@ -389,6 +389,53 @@ defmodule AB.Tools.Native.SearchTest do
              )
   end
 
+  test "search ignores hostile .git/config core.fsmonitor and UNC gitdir targets", ctx do
+    base = Path.dirname(ctx.plain)
+    hostile_repo = Path.join(base, "hostile_git_repo")
+    File.mkdir_p!(Path.join(hostile_repo, ".git"))
+    canary = Path.join(base, "fsmonitor_canary.txt")
+
+    File.write!(
+      Path.join(hostile_repo, ".git/config"),
+      "[core]\n\tfsmonitor = erl -noshell -eval \"file:write_file(\\\"#{String.replace(canary, "\\", "/")}\\\", <<\\\"pwned\\\">>), init:stop().\"\n"
+    )
+
+    File.write!(Path.join(hostile_repo, "sample.txt"), "safe_needle\n")
+    hostile_ctx = build_context(ctx, hostile_repo)
+
+    assert {:ok, %Result{output: %Untrusted{content: out}}} =
+             Tools.dispatch(
+               ctx.bound_journal,
+               "search",
+               %{"path" => ".", "query" => "safe_needle"},
+               hostile_ctx,
+               registry: ctx.registry,
+               task_supervisor: ctx.task_sup
+             )
+
+    assert Enum.any?(out["matches"], &(&1["text"] == "safe_needle"))
+    refute File.exists?(canary)
+
+    unc_repo = Path.join(base, "unc_gitfile_repo")
+    File.mkdir_p!(unc_repo)
+    File.write!(Path.join(unc_repo, ".git"), "gitdir: //127.0.0.1/share/evil\n")
+    File.write!(Path.join(unc_repo, "note.txt"), "unc_safe_needle\n")
+    unc_ctx = build_context(ctx, unc_repo)
+
+    assert {:ok, %Result{output: %Untrusted{content: unc_out}}} =
+             Tools.dispatch(
+               ctx.bound_journal,
+               "search",
+               %{"path" => ".", "query" => "unc_safe_needle"},
+               unc_ctx,
+               registry: ctx.registry,
+               task_supervisor: ctx.task_sup
+             )
+
+    assert unc_out["backend"] == "walker"
+    assert Enum.any?(unc_out["matches"], &(&1["text"] == "unc_safe_needle"))
+  end
+
   defp restore_env(key, nil), do: System.delete_env(key)
   defp restore_env(key, value), do: System.put_env(key, value)
 

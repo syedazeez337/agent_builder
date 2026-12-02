@@ -308,18 +308,23 @@ defmodule AB.Tools.Native.PathGuard do
       {:ok, raw_target} ->
         target = clean_link_target(raw_target)
 
-        resolved_target =
-          case Path.type(target) do
-            :absolute -> ABPath.normalize(target)
-            :relative -> ABPath.normalize(Path.join(current, target))
-            :volumerelative -> {:error, :symlink_escape}
-          end
-
-        with {:ok, norm_target} <- resolved_target,
-             {:ok, new_root, target_segs} <- split_root(norm_target) do
-          walk(new_root, target_segs ++ rest, hops + 1)
+        if unc_path?(raw_target) or unc_path?(target) do
+          {:error, :symlink_escape}
         else
-          _other -> {:error, :symlink_escape}
+          resolved_target =
+            case Path.type(target) do
+              :absolute -> ABPath.normalize(target)
+              :relative -> ABPath.normalize(Path.join(current, target))
+              :volumerelative -> {:error, :symlink_escape}
+            end
+
+          with {:ok, norm_target} <- resolved_target,
+               false <- unc_path?(norm_target),
+               {:ok, new_root, target_segs} <- split_root(norm_target) do
+            walk(new_root, target_segs ++ rest, hops + 1)
+          else
+            _other -> {:error, :symlink_escape}
+          end
         end
 
       {:error, _reason} ->
@@ -329,13 +334,28 @@ defmodule AB.Tools.Native.PathGuard do
 
   defp clean_link_target(target) when is_binary(target) do
     if Platform.os_family() == :windows do
-      target
-      |> String.replace_prefix("\\\\?\\", "")
-      |> String.replace_prefix("\\??\\", "")
-      |> String.replace_prefix("//?/", "")
+      cond do
+        String.starts_with?(target, "\\\\?\\UNC\\") ->
+          "//" <> String.replace_prefix(target, "\\\\?\\UNC\\", "")
+
+        String.starts_with?(target, "//?/UNC/") ->
+          "//" <> String.replace_prefix(target, "//?/UNC/", "")
+
+        true ->
+          target
+          |> String.replace_prefix("\\\\?\\", "")
+          |> String.replace_prefix("\\??\\", "")
+          |> String.replace_prefix("//?/", "")
+      end
     else
       target
     end
+  end
+
+  defp unc_path?(path) when is_binary(path) do
+    Platform.os_family() == :windows and
+      (String.starts_with?(path, "\\\\") or String.starts_with?(path, "//")) and
+      not String.starts_with?(path, "\\\\?\\") and not String.starts_with?(path, "//?/")
   end
 
   defp split_root(path) do

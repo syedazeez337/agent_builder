@@ -284,6 +284,12 @@ defmodule AB.Tools.Native.Search do
       "--git-dir=" <> git_dir,
       "--work-tree=" <> repo_root,
       "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.hooksPath=" <> null_device(),
+      "-c",
+      "protocol.file.allow=never",
+      "-c",
       "core.quotepath=false",
       "-c",
       "grep.column=false",
@@ -302,6 +308,7 @@ defmodule AB.Tools.Native.Search do
            env = git_clean_env(repo_info, context, launch.env),
            {:ok, job} <-
              AB.Process.start(%{launch | env: env},
+               env_mode: :clean,
                timeout: clamp_timeout(remaining),
                max_output_bytes: @max_git_output_bytes,
                format: :bytes,
@@ -499,6 +506,8 @@ defmodule AB.Tools.Native.Search do
       "GIT_COMMON_DIR" => repo_info.common_dir,
       "GIT_INDEX_FILE" => repo_info.index_file,
       "GIT_OBJECT_DIRECTORY" => repo_info.objects_dir,
+      "GIT_CONFIG_GLOBAL" => null_device(),
+      "GIT_CONFIG_SYSTEM" => null_device(),
       "GIT_CONFIG_NOSYSTEM" => "1",
       "GIT_CONFIG_COUNT" => "0",
       "GIT_PAGER" => "cat",
@@ -580,7 +589,9 @@ defmodule AB.Tools.Native.Search do
     with {:ok, raw} <- PathGuard.read_bounded(dot_git, @max_gitfile_bytes),
          "gitdir:" <> rest <- String.trim(raw),
          target = String.trim(rest),
+         false <- unc_path?(target),
          {:ok, git_dir} <- resolve_relative_or_abs(repo_root, target),
+         false <- unc_path?(git_dir),
          {:ok, %File.Stat{type: :directory}} <- PathGuard.safe_stat(git_dir) do
       common_dir = resolve_common_dir(git_dir)
 
@@ -595,6 +606,14 @@ defmodule AB.Tools.Native.Search do
     else
       _other -> :error
     end
+  end
+
+  defp null_device do
+    if AB.Platform.os_family() == :windows, do: "NUL", else: "/dev/null"
+  end
+
+  defp unc_path?(path) when is_binary(path) do
+    String.starts_with?(path, "//") or String.starts_with?(path, "\\\\")
   end
 
   defp resolve_common_dir(git_dir) do

@@ -131,6 +131,7 @@ defmodule AB.Workspace.Git do
          remaining when remaining > 0 <- Clock.remaining(git.clock, deadline),
          {:ok, job} <-
            AB.Process.start(%{launch | env: env},
+             env_mode: :clean,
              timeout: remaining,
              format: :bytes,
              max_output_bytes: @max_output
@@ -209,16 +210,26 @@ defmodule AB.Workspace.Git do
       "LC_ALL" => "C"
     }
 
+    settings =
+      if protocol == "ssh" do
+        case System.get_env("SSH_AUTH_SOCK") do
+          sock when is_binary(sock) and sock != "" -> Map.put(settings, "SSH_AUTH_SOCK", sock)
+          _ -> settings
+        end
+      else
+        settings
+      end
+
     unexpected? =
       Enum.any?(System.get_env(), fn {key, _value} ->
-        key = if match?({:win32, _}, :os.type()), do: String.upcase(key), else: key
+        key = if AB.Platform.os_family() == :windows, do: String.upcase(key), else: key
         String.starts_with?(key, "GIT_") and not Map.has_key?(settings, key)
       end)
 
     if unexpected?, do: {:error, :unsafe_git_environment}, else: {:ok, Map.to_list(settings)}
   end
 
-  defp null_path, do: if(match?({:win32, _}, :os.type()), do: "NUL", else: "/dev/null")
+  defp null_path, do: if(AB.Platform.os_family() == :windows, do: "NUL", else: "/dev/null")
 
   defp outcome({:ok, {0, _}}), do: :ok
   defp outcome({:ok, {_code, _}}), do: :git_exit

@@ -698,6 +698,30 @@ defmodule AB.Provider.AdapterTest do
     assert usage.output_tokens == 14
     assert usage.provider_reported_cost == 0.0000273
 
+    # Slow TTFB exceeding ab_httpc's 80ms client receive_timeout still succeeds
+    # because AB.Provider.HTTP propagates open_timeout from timeout_ms.
+    tight_client = :"ab_provider_tight_ttfb_#{System.unique_integer([:positive])}"
+    start_supervised!({AB.HTTPC.Supervisor, name: tight_client, receive_timeout: 80})
+
+    {_slow_server, slow_opts} =
+      serve(fn _ ->
+        receive do
+        after
+          160 -> :ok
+        end
+
+        sse([
+          chat_event(%{"content" => "AFTER_THINKING", "role" => "assistant"}, "stop"),
+          "data: [DONE]\n\n"
+        ])
+      end)
+
+    assert {:ok, %Result{content: ["AFTER_THINKING"], stop_reason: :end_turn}} =
+             OpenAICompatible.turn(
+               request(),
+               Keyword.merge(slow_opts, client: tight_client, timeout_ms: 5_000)
+             )
+
     # Trailing non-empty content after finish_reason must still be rejected.
     bad_chunk =
       "data: " <>
