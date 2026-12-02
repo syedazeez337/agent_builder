@@ -57,10 +57,9 @@ defmodule AB.Factory.Ledger do
   end
 
   defp root_key(root) do
-    case AB.Platform.os_family() do
-      :windows -> :string.casefold(root)
-      :macos -> root |> String.normalize(:nfd) |> :string.casefold() |> String.normalize(:nfc)
-      _ -> root
+    case AB.Platform.Path.case_key(root) do
+      {:ok, key} -> key
+      {:error, _} -> root
     end
   end
 

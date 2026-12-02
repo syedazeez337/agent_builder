@@ -421,18 +421,7 @@ defmodule AB.Process.Admissions do
   end
 
   defp stat_cwd(path) do
-    if AB.Platform.os_family() == :windows do
-      Retry.run(
-        fn -> raw_stat(path) end,
-        [:eacces, :ebusy],
-        4,
-        10,
-        &:timer.sleep/1,
-        fn _, _, _ -> :ok end
-      )
-    else
-      raw_stat(path)
-    end
+    Retry.windows_fs(fn -> raw_stat(path) end)
   end
 
   # Bypass OTP's shared file_server_2 so a stalled mount only blocks this bounded starter.

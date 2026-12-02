@@ -53,24 +53,20 @@ defmodule AB.Tools.Native.Search do
     "ftp_proxy"
   ]
 
-  @credential_vars [
-    "NUMES_API_KEY",
-    "CROWLLM_API_KEY",
-    "OPENROUTER_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "AB_FORGE_READ_TOKEN",
-    "AB_FORGE_WRITE_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_TOKEN",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "HEX_API_KEY",
-    "NPM_TOKEN"
-  ]
+  @credential_vars AB.Platform.provider_secret_env_vars() ++
+                     AB.Platform.forge_secret_env_vars() ++
+                     [
+                       "OPENAI_API_KEY",
+                       "GEMINI_API_KEY",
+                       "GOOGLE_API_KEY",
+                       "GITHUB_TOKEN",
+                       "GH_TOKEN",
+                       "AWS_ACCESS_KEY_ID",
+                       "AWS_SECRET_ACCESS_KEY",
+                       "AWS_SESSION_TOKEN",
+                       "HEX_API_KEY",
+                       "NPM_TOKEN"
+                     ]
 
   @sensitive_substrings [
     "token",

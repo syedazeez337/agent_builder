@@ -201,7 +201,7 @@ defmodule AB.Agent.Options do
   end
 
   def secrets do
-    ["OPENROUTER_API_KEY", "NUMES_API_KEY", "CROWLLM_API_KEY", "ANTHROPIC_API_KEY"]
+    AB.Platform.provider_secret_env_vars()
     |> Enum.map(&System.get_env/1)
     |> Enum.filter(&(is_binary(&1) and &1 != ""))
   end

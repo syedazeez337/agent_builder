@@ -3,7 +3,7 @@ defmodule AB.Factory.Exec do
 
   alias AB.Platform.Executable
 
-  @secret_vars ~w(NUMES_API_KEY CROWLLM_API_KEY OPENROUTER_API_KEY ANTHROPIC_API_KEY AB_FORGE_READ_TOKEN AB_FORGE_WRITE_TOKEN)
+  @secret_vars AB.Platform.provider_secret_env_vars() ++ AB.Platform.forge_secret_env_vars()
   @git_limit 1_048_576
   @git_trace_vars ~w(GIT_TRACE GIT_TRACE_PACKET GIT_TRACE_CURL GIT_CURL_VERBOSE
                      GIT_TRACE2 GIT_TRACE2_EVENT GIT_TRACE2_PERF)
@@ -76,9 +76,31 @@ defmodule AB.Factory.Exec do
   end
 
   @spec check(String.t(), [String.t()]) :: :ok | {:error, term()}
+  def check(dir, ["mix" | args]), do: run_check_helper(dir, "mix", args)
+
   def check(dir, [command | args]) do
-    # AB.Process owns the whole process tree. The helper supplies the cwd
-    # to the check without changing the factory VM's working directory.
+    case Executable.resolve(command) do
+      {:ok, %{kind: :batch}} ->
+        run_check_helper(dir, command, args)
+
+      {:ok, executable} ->
+        with {:ok, launch} <- prepare_resolved(executable, args, [{"SSH_AUTH_SOCK", ""}]),
+             {:ok, _} <- run_launch(launch, 120_000, @git_limit, cwd: dir) do
+          :ok
+        end
+
+      {:error, reason} when reason in [:not_found, :enoent] ->
+        {:error, {:command_exit, 127}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp run_check_helper(dir, command, args) do
+    # On Windows, mix and .cmd/.bat shims cannot always run directly via
+    # AB.Platform.Executable; run them inside a bounded erl child so AB.Process
+    # still owns the full process tree without changing the factory VM cwd.
     helper = Path.join(Application.app_dir(:ab_factory, "priv"), "check.exs")
     encoded = [dir, command | args] |> JSON.encode!() |> Base.url_encode64(padding: false)
     elixir = Application.app_dir(:elixir, "ebin")
@@ -104,32 +126,38 @@ defmodule AB.Factory.Exec do
       encoded
     ]
 
-    case run("erl", argv, 120_000, @git_limit, [{"SSH_AUTH_SOCK", ""}]) do
+    case run("erl", argv, 120_000, @git_limit, [{"SSH_AUTH_SOCK", ""}], []) do
       {:ok, _} -> :ok
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp run(program, args, timeout, max_output, env) do
-    with {:ok, launch} <- prepare(program, args, env), do: run_launch(launch, timeout, max_output)
+  defp run(program, args, timeout, max_output, env, process_opts) do
+    with {:ok, launch} <- prepare(program, args, env),
+         do: run_launch(launch, timeout, max_output, process_opts)
   end
 
   defp prepare(program, args, env) do
     with {:ok, executable} <- Executable.resolve(program),
-         {:ok, launch} <- Executable.prepare(executable, args, "") do
+         do: prepare_resolved(executable, args, env)
+  end
+
+  defp prepare_resolved(executable, args, env) do
+    with {:ok, launch} <- Executable.prepare(executable, args, "") do
       {:ok, %{launch | env: launch.env ++ env ++ Enum.map(@secret_vars, &{&1, ""})}}
     end
   end
 
-  defp run_launch(launch, timeout, max_output) do
+  defp run_launch(launch, timeout, max_output, process_opts \\ []) do
     deadline = System.monotonic_time(:millisecond) + timeout
 
-    with {:ok, job} <-
-           AB.Process.start(launch,
-             timeout: timeout,
-             format: :bytes,
-             max_output_bytes: max_output
-           ) do
+    opts =
+      Keyword.merge(
+        [timeout: timeout, format: :bytes, max_output_bytes: max_output],
+        process_opts
+      )
+
+    with {:ok, job} <- AB.Process.start(launch, opts) do
       collect(job, deadline, [])
     end
   end

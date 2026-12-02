@@ -23,22 +23,10 @@ defmodule AB.Workspace.Git do
 
   @doc false
   @spec repository_key(String.t(), AB.Platform.os_family()) :: String.t()
-  def repository_key(repo, os \\ AB.Platform.os_family())
-
-  def repository_key(repo, :macos) do
-    # Match the normalization order used by PlatformPath.equal?/2.
-    {:ok, key} =
-      repo
-      |> String.normalize(:nfd)
-      |> :string.casefold()
-      |> String.normalize(:nfc)
-      |> PlatformPath.normalize()
-
+  def repository_key(repo, os \\ AB.Platform.os_family()) do
+    {:ok, key} = PlatformPath.case_key(repo, os)
     key
   end
-
-  def repository_key(repo, :windows), do: :string.casefold(repo)
-  def repository_key(repo, _os), do: repo
 
   @doc false
   @spec run(t(), atom(), [String.t()], keyword()) ::

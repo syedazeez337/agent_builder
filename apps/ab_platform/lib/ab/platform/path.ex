@@ -214,6 +214,29 @@ defmodule AB.Platform.Path do
     end
   end
 
+  @doc """
+  Returns a canonical lookup key for `path` matching the host OS path-equality
+  rules (case-folding on Windows; NFD -> casefold -> NFC + normalize on macOS).
+  """
+  @spec case_key(String.t(), Platform.os_family()) :: {:ok, String.t()} | {:error, term()}
+  def case_key(path, os \\ Platform.os_family()) when is_binary(path) do
+    case os do
+      :windows ->
+        {:ok, :string.casefold(path) |> IO.iodata_to_binary()}
+
+      :macos ->
+        path
+        |> String.normalize(:nfd)
+        |> :string.casefold()
+        |> IO.iodata_to_binary()
+        |> String.normalize(:nfc)
+        |> normalize()
+
+      _other ->
+        {:ok, path}
+    end
+  end
+
   defp case_sensitive(opts) do
     with true <- Keyword.keyword?(opts),
          {:ok, opts} <-

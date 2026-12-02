@@ -352,17 +352,11 @@ defmodule AB.Process.Transport do
   end
 
   defp remove(path) do
-    delete = fn ->
+    Retry.windows_fs(fn ->
       case File.rm(path) do
         {:error, :enoent} -> :ok
         result -> result
       end
-    end
-
-    if AB.Platform.os_family() == :windows do
-      Retry.run(delete, [:eacces, :ebusy], 4, 10, &:timer.sleep/1, fn _, _, _ -> :ok end)
-    else
-      delete.()
-    end
+    end)
   end
 end
