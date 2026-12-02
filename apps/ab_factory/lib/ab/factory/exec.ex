@@ -76,11 +76,33 @@ defmodule AB.Factory.Exec do
   end
 
   @spec check(String.t(), [String.t()]) :: :ok | {:error, term()}
-  def check(dir, ["mix" | args]) do
-    # On Windows, mix is a .bat wrapper; run Mix.CLI.main() inside a bounded erl
-    # child so AB.Process still owns the full process tree without cmd.exe.
+  def check(dir, ["mix" | args]), do: run_check_helper(dir, "mix", args)
+
+  def check(dir, [command | args]) do
+    case Executable.resolve(command) do
+      {:ok, %{kind: :batch}} ->
+        run_check_helper(dir, command, args)
+
+      {:ok, executable} ->
+        with {:ok, launch} <- prepare_resolved(executable, args, [{"SSH_AUTH_SOCK", ""}]),
+             {:ok, _} <- run_launch(launch, 120_000, @git_limit, cwd: dir) do
+          :ok
+        end
+
+      {:error, reason} when reason in [:not_found, :enoent] ->
+        {:error, {:command_exit, 127}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp run_check_helper(dir, command, args) do
+    # On Windows, mix and .cmd/.bat shims cannot always run directly via
+    # AB.Platform.Executable; run them inside a bounded erl child so AB.Process
+    # still owns the full process tree without changing the factory VM cwd.
     helper = Path.join(Application.app_dir(:ab_factory, "priv"), "check.exs")
-    encoded = [dir, "mix" | args] |> JSON.encode!() |> Base.url_encode64(padding: false)
+    encoded = [dir, command | args] |> JSON.encode!() |> Base.url_encode64(padding: false)
     elixir = Application.app_dir(:elixir, "ebin")
     lib = elixir |> Path.dirname() |> Path.dirname()
 
@@ -110,13 +132,6 @@ defmodule AB.Factory.Exec do
     end
   end
 
-  def check(dir, [command | args]) do
-    case run(command, args, 120_000, @git_limit, [{"SSH_AUTH_SOCK", ""}], cwd: dir) do
-      {:ok, _} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
   defp run(program, args, timeout, max_output, env, process_opts) do
     with {:ok, launch} <- prepare(program, args, env),
          do: run_launch(launch, timeout, max_output, process_opts)
@@ -124,7 +139,11 @@ defmodule AB.Factory.Exec do
 
   defp prepare(program, args, env) do
     with {:ok, executable} <- Executable.resolve(program),
-         {:ok, launch} <- Executable.prepare(executable, args, "") do
+         do: prepare_resolved(executable, args, env)
+  end
+
+  defp prepare_resolved(executable, args, env) do
+    with {:ok, launch} <- Executable.prepare(executable, args, "") do
       {:ok, %{launch | env: launch.env ++ env ++ Enum.map(@secret_vars, &{&1, ""})}}
     end
   end

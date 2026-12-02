@@ -57,8 +57,10 @@ defmodule AB.Factory.Ledger do
   end
 
   defp root_key(root) do
-    {:ok, key} = AB.Platform.Path.case_key(root)
-    key
+    case AB.Platform.Path.case_key(root) do
+      {:ok, key} -> key
+      {:error, _} -> root
+    end
   end
 
   @spec ids(String.t()) :: {:ok, [ID.t()]} | {:error, term()}
