@@ -20,15 +20,29 @@ defmodule AB.Process.Transport do
     end
   end
 
-  def encode(%Launch{executable: executable, args: args, env: env, stdin: input}, stdin_limit)
+  def encode(launch, stdin_limit, opts \\ %{})
+
+  def encode(
+        %Launch{executable: executable, args: args, env: env, stdin: input},
+        stdin_limit,
+        opts
+      )
       when length(args) <= 4096 and length(env) <= 4096 and is_binary(input) and
-             byte_size(input) <= stdin_limit do
+             byte_size(input) <= stdin_limit and is_map(opts) do
+    cwd = Map.get(opts, :cwd)
+    env_mode = Map.get(opts, :env_mode, :inherit)
+
     with true <- text?(executable) and Path.type(executable) == :absolute,
          true <- Enum.all?(args, &text?/1),
-         true <- Enum.all?(env, &env_entry?/1) do
+         true <- Enum.all?(env, &env_entry?/1),
+         true <- is_nil(cwd) or (text?(cwd) and Path.type(cwd) == :absolute),
+         true <- env_mode in [:inherit, :clean] do
+      env_fields =
+        [Integer.to_string(length(env)) | Enum.map(env, fn {key, val} -> key <> "=" <> val end)]
+
       fields =
         [executable, Integer.to_string(length(args)) | args] ++
-          [Integer.to_string(length(env)) | Enum.map(env, fn {key, val} -> key <> "=" <> val end)]
+          env_fields ++ [cwd || "", Atom.to_string(env_mode)]
 
       wire = Enum.intersperse(fields, <<0>>) ++ [<<0>>]
 
@@ -40,7 +54,7 @@ defmodule AB.Process.Transport do
     end
   end
 
-  def encode(_launch, _limit), do: {:error, :invalid_launch}
+  def encode(_launch, _limit, _opts), do: {:error, :invalid_launch}
 
   defp text?(value),
     do: is_binary(value) and String.valid?(value) and :binary.match(value, <<0>>) == :nomatch

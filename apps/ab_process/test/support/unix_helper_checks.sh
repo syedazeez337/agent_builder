@@ -1100,4 +1100,326 @@ else
 ) || fail "unwritable shard reap reported ok instead of pending (rc=$?)"
 fi
 
+# 13. Working directory, clean environment, absolute tool lookup, PERL5OPT
+#     isolation, live helper vs target cwd, and failed cd launch error.
+(
+    cwd_dir="$tmp/target cwd dir"
+    helper_dir="$tmp/helper-dir"
+    /bin/mkdir -p "$cwd_dir" "$helper_dir"
+    cwd_real=$(cd -- "$cwd_dir" && pwd -P)
+    helper_real=$(cd -- "$helper_dir" && pwd -P)
+
+    # 13a. find_tool ignores relative PATH entries and always returns an absolute path.
+    rel_dir="$tmp/rel-path-test"
+    /bin/mkdir -p "$rel_dir/tools"
+    cat > "$rel_dir/tools/env" <<'EOF'
+#!/usr/bin/env bash
+exit 99
+EOF
+    /bin/chmod 700 "$rel_dir/tools/env"
+    resolved_env=$(
+        cd -- "$rel_dir" || exit 1
+        PATH="tools:/usr/bin:/bin"
+        find_tool env /usr/bin/env /bin/env
+    ) || exit 108
+    [[ $resolved_env == /* && $resolved_env != "$rel_dir/tools/env" ]] || exit 109
+
+    gc_script="$tmp/cwd_env_grandchild.sh"
+    cat > "$gc_script" <<'EOF'
+#!/usr/bin/env bash
+printf 'ok:%s' "${AB_TEST_SECRET:-UNSET}"
+EOF
+    /bin/chmod 700 "$gc_script"
+
+    probe_script="$tmp/cwd_env_probe.sh"
+    cat > "$probe_script" <<'EOF'
+#!/usr/bin/env bash
+printf 'cwd=%s\n' "$(pwd -P)"
+printf 'secret=%s\n' "${AB_TEST_SECRET:-UNSET}"
+printf 'override=%s\n' "${AB_OVERRIDE:-UNSET}"
+if [[ -n ${PATH:-} ]]; then
+    printf 'has_path=yes\n'
+else
+    printf 'has_path=no\n'
+fi
+child_out=$("$1") || exit 2
+printf 'grandchild=%s\n' "$child_out"
+EOF
+    /bin/chmod 700 "$probe_script"
+
+    expected_clean=$(printf 'cwd=%s\nsecret=UNSET\noverride=kept\nhas_path=yes\ngrandchild=ok:UNSET' "$cwd_real")
+    expected_inherit=$(printf 'cwd=%s\nsecret=unix-secret\noverride=kept\nhas_path=yes\ngrandchild=ok:unix-secret' "$cwd_real")
+
+    # 13b. exec_target with env -i in clean mode.
+    out=$(
+        export AB_TEST_SECRET=unix-secret
+        env_bin=$check_env
+        plain_env_bin=$check_plain_env
+        nice_bin=$check_nice
+        perl_bin=
+        python_bin=
+        target_cwd=$cwd_dir
+        env_mode=clean
+        overrides=("AB_OVERRIDE=kept")
+        command=("$probe_script" "$gc_script")
+        exec_target
+    ) || exit 110
+    [[ $out == "$expected_clean" ]] || exit 111
+
+    # 13c. Perl fallback in clean mode clears env before Perl starts so PERL5OPT
+    #      cannot abort launch.
+    check_perl=$(find_tool perl /usr/bin/perl /usr/local/bin/perl || :)
+    check_python=$(find_tool python3 /usr/bin/python3 /usr/local/bin/python3 || :)
+    if [[ -n $check_perl ]]; then
+        out_perl=$(
+            export AB_TEST_SECRET=unix-secret
+            export PERL5OPT=-MNoSuchModule
+            env_bin=
+            plain_env_bin=$check_plain_env
+            nice_bin=
+            perl_bin=$check_perl
+            python_bin=
+            target_cwd=$cwd_dir
+            env_mode=clean
+            overrides=("AB_OVERRIDE=kept")
+            command=("$probe_script" "$gc_script")
+            exec_target
+        ) || exit 112
+        [[ $out_perl == "$expected_clean" ]] || exit 113
+    fi
+    if [[ -n $check_python ]]; then
+        out_py=$(
+            export AB_TEST_SECRET=unix-secret
+            env_bin=
+            plain_env_bin=$check_plain_env
+            nice_bin=
+            perl_bin=
+            python_bin=$check_python
+            target_cwd=$cwd_dir
+            env_mode=clean
+            overrides=("AB_OVERRIDE=kept")
+            command=("$probe_script" "$gc_script")
+            exec_target
+        ) || exit 114
+        [[ $out_py == "$expected_clean" ]] || exit 115
+    fi
+
+    # 13d. inherit mode unchanged.
+    out_inh=$(
+        export AB_TEST_SECRET=unix-secret
+        env_bin=$check_env
+        plain_env_bin=$check_plain_env
+        nice_bin=$check_nice
+        perl_bin=
+        python_bin=
+        target_cwd=$cwd_dir
+        env_mode=inherit
+        overrides=("AB_OVERRIDE=kept")
+        command=("$probe_script" "$gc_script")
+        exec_target
+    ) || exit 116
+    [[ $out_inh == "$expected_inherit" ]] || exit 117
+
+    # 13e. Live worker helper keeps its own cwd while target runs in target_cwd,
+    #      and a non-searchable target_cwd reports SPAWN instead of EXIT 126.
+    if [[ -n $check_python ]]; then
+        hold_script="$tmp/hold_cwd_target.sh"
+        cat > "$hold_script" <<'EOF'
+#!/usr/bin/env bash
+ready=$1
+go=$2
+printf '%s\n%s\n' "$$" "$(pwd -P)" > "$ready.tmp"
+/bin/mv -f -- "$ready.tmp" "$ready"
+i=0
+while [[ ! -f $go && $i -lt 300 ]]; do
+    /bin/sleep 0.05
+    i=$((i + 1))
+done
+EOF
+        /bin/chmod 700 "$hold_script"
+
+        driver_py="$tmp/live_cwd_driver.py"
+        cat > "$driver_py" <<'EOF'
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+
+
+def live_cwd(pid):
+    proc_link = f"/proc/{pid}/cwd"
+    if os.path.exists(proc_link):
+        return os.path.realpath(proc_link)
+    out = subprocess.check_output(
+        ["lsof", "-a", "-d", "cwd", "-Fn", "-p", str(pid)], text=True
+    )
+    for line in out.splitlines():
+        if line.startswith("n/"):
+            return os.path.realpath(line[1:])
+    raise RuntimeError(f"cannot determine cwd for pid {pid}")
+
+
+def read_lines_with_timeout(proc, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    fd = proc.stdout.fileno()
+    chunks = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("timed out waiting for worker stdout")
+        ready, _, _ = select.select([fd], [], [], remaining)
+        if not ready:
+            raise TimeoutError("timed out waiting for worker stdout")
+        data = os.read(fd, 4096)
+        if not data:
+            break
+        chunks.append(data)
+    remaining = max(0.1, deadline - time.monotonic())
+    proc.wait(timeout=remaining)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    return [line.strip() for line in text.splitlines()]
+
+
+def cleanup_worker(proc, in_sock, out_sock, srv):
+    for handle in (out_sock, in_sock, srv):
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+    if proc.stdin is not None:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+
+
+def run_worker(bash_bin, helper, job_id, helper_dir, target, args, target_cwd, mode):
+    token = "a" * 32
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    srv.settimeout(10.0)
+    port = srv.getsockname()[1]
+    env = os.environ.copy()
+    env["AB_PROCESS_PORT"] = str(port)
+    env["AB_PROCESS_TOKEN"] = token
+    env["AB_PROCESS_LEASE"] = ""
+    proc = subprocess.Popen(
+        [bash_bin, "--noprofile", "--norc", helper, "worker", job_id],
+        cwd=helper_dir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        text=True,
+    )
+    in_sock = None
+    out_sock = None
+    try:
+        in_sock, _ = srv.accept()
+        in_sock.settimeout(10.0)
+        in_file = in_sock.makefile("r", encoding="utf-8")
+        assert in_file.readline().rstrip("\n") == token
+        group_pid = int(in_file.readline().rstrip("\n"))
+        assert in_file.readline().rstrip("\n")
+        assert in_file.readline().rstrip("\n")
+        in_file.close()
+
+        out_sock, _ = srv.accept()
+        out_sock.settimeout(10.0)
+        out_file = out_sock.makefile("r", encoding="utf-8")
+        assert out_file.readline().rstrip("\n") == token
+        out_file.close()
+
+        fields = [target, str(len(args))] + args + ["0", target_cwd, mode]
+        wire = b"\x00".join(f.encode("utf-8") for f in fields) + b"\x00"
+        in_sock.sendall(wire)
+        return proc, srv, in_sock, out_sock, group_pid
+    except Exception:
+        cleanup_worker(proc, in_sock, out_sock, srv)
+        raise
+
+
+mode_cmd = sys.argv[1]
+bash_bin = sys.argv[2]
+helper = sys.argv[3]
+helper_dir = sys.argv[4]
+target_cwd = sys.argv[5]
+
+if mode_cmd == "live":
+    hold_script = sys.argv[6]
+    ready_file = sys.argv[7]
+    go_file = sys.argv[8]
+    helper_real = os.path.realpath(helper_dir)
+    target_real = os.path.realpath(target_cwd)
+    proc, srv, in_sock, out_sock, group_pid = run_worker(
+        bash_bin,
+        helper,
+        "1" * 32,
+        helper_dir,
+        hold_script,
+        [ready_file, go_file],
+        target_cwd,
+        "clean",
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not os.path.exists(ready_file):
+            if time.monotonic() > deadline:
+                raise RuntimeError("target did not become ready")
+            time.sleep(0.05)
+        with open(ready_file, "r", encoding="utf-8") as fh:
+            target_pid = int(fh.readline().strip())
+            reported_cwd = fh.readline().strip()
+        assert reported_cwd == target_real, f"reported {reported_cwd} != {target_real}"
+        helper_live = live_cwd(group_pid)
+        target_live = live_cwd(target_pid)
+        assert helper_live == helper_real, f"helper cwd {helper_live} != {helper_real}"
+        assert target_live == target_real, f"target cwd {target_live} != {target_real}"
+        with open(go_file, "w", encoding="utf-8") as fh:
+            fh.write("go\n")
+        in_sock.shutdown(socket.SHUT_WR)
+        lines = read_lines_with_timeout(proc, timeout=10.0)
+        assert "EXIT 0" in lines, f"expected EXIT 0 in {lines}"
+    finally:
+        cleanup_worker(proc, in_sock, out_sock, srv)
+elif mode_cmd == "spawn_fail":
+    target_bin = sys.argv[6]
+    proc, srv, in_sock, out_sock, _group_pid = run_worker(
+        bash_bin, helper, "2" * 32, helper_dir, target_bin, [], target_cwd, "clean"
+    )
+    try:
+        lines = read_lines_with_timeout(proc, timeout=10.0)
+        assert "SPAWN" in lines, f"expected SPAWN in {lines}"
+        assert "EXIT 126" not in lines, f"unexpected EXIT 126 in {lines}"
+    finally:
+        cleanup_worker(proc, in_sock, out_sock, srv)
+EOF
+        ready_file="$tmp/live-cwd.ready"
+        go_file="$tmp/live-cwd.go"
+        "$check_python" "$driver_py" live "$BASH" "$helper" "$helper_dir" "$cwd_dir" \
+            "$hold_script" "$ready_file" "$go_file" || exit 118
+
+        if [[ $(id -u) -ne 0 ]]; then
+            no_exec_dir="$tmp/no-search-dir"
+            /bin/mkdir -p "$no_exec_dir"
+            /bin/chmod 600 "$no_exec_dir"
+            rc=0
+            "$check_python" "$driver_py" spawn_fail "$BASH" "$helper" "$helper_dir" \
+                "$no_exec_dir" "$gc_script" || rc=$?
+            /bin/chmod 700 "$no_exec_dir"
+            [[ $rc -eq 0 ]] || exit 119
+        fi
+    fi
+) || fail "exec_target cwd and env_mode checks failed (rc=$?)"
+
 printf 'Unix helper locking, cursor, controller and env checks passed.\n'

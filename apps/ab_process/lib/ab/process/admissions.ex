@@ -2,6 +2,7 @@ defmodule AB.Process.Admissions do
   @moduledoc false
   use GenServer
 
+  alias AB.Platform.Retry
   alias AB.Process.Worker
 
   @table __MODULE__
@@ -15,10 +16,18 @@ defmodule AB.Process.Admissions do
     GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
   end
 
-  def start_admission(caller, token, session, deadline, call_timeout, server \\ __MODULE__)
+  def start_admission(
+        caller,
+        token,
+        session,
+        deadline,
+        call_timeout,
+        server \\ __MODULE__,
+        opts \\ []
+      )
       when is_pid(caller) and is_reference(token) and is_integer(deadline) and
-             is_integer(call_timeout) and call_timeout >= 0 do
-    request = {:start_admission, caller, token, session, deadline}
+             is_integer(call_timeout) and call_timeout >= 0 and is_list(opts) do
+    request = {:start_admission, caller, token, session, deadline, opts}
 
     with pid when is_pid(pid) and pid != self() <- resolve_server(server),
          {:ok, counter} <- queue_counter(pid),
@@ -78,6 +87,7 @@ defmodule AB.Process.Admissions do
     max_in_flight = Keyword.get(opts, :max_in_flight, @max_in_flight)
     tasks = Keyword.get(opts, :tasks, AB.Process.Tasks)
     children = Keyword.get(opts, :children, AB.Process.Children)
+    stat_cwd = Keyword.get(opts, :stat_cwd, &stat_cwd/1)
 
     {:ok,
      %{
@@ -86,13 +96,14 @@ defmodule AB.Process.Admissions do
        in_flight: %{},
        max_in_flight: max_in_flight,
        tasks: tasks,
-       children: children
+       children: children,
+       stat_cwd: stat_cwd
      }}
   end
 
   @impl true
   def handle_call(
-        {:start_admission, caller, token, session, deadline},
+        {:start_admission, caller, token, session, deadline, opts},
         _from,
         %{in_flight: in_flight, max_in_flight: max_in_flight} = state
       ) do
@@ -108,8 +119,19 @@ defmodule AB.Process.Admissions do
 
       true ->
         :ets.insert(state.table, {token, 0})
+        cwd = Keyword.get(opts, :cwd)
+        stat_fn = Keyword.get(opts, :stat_cwd, state.stat_cwd)
 
-        case start_starter_task(state.tasks, caller, token, session, deadline, state.children) do
+        case start_starter_task(
+               state.tasks,
+               caller,
+               token,
+               session,
+               deadline,
+               state.children,
+               cwd,
+               stat_fn
+             ) do
           {:ok, pid} ->
             ref = Process.monitor(pid)
             remaining = max(deadline - System.monotonic_time(:millisecond), 0)
@@ -201,30 +223,22 @@ defmodule AB.Process.Admissions do
     end
   end
 
-  defp start_starter_task(tasks, caller, token, session, deadline, children) do
+  defp start_starter_task(tasks, caller, token, session, deadline, children, cwd, stat_cwd) do
     Task.Supervisor.start_child(tasks, fn ->
-      run_starter(caller, token, session, deadline, children)
+      run_starter(caller, token, session, deadline, children, cwd, stat_cwd)
     end)
   catch
     :exit, _reason -> {:error, :unavailable}
   end
 
-  defp run_starter(caller, token, session, deadline, children) do
+  defp run_starter(caller, token, session, deadline, children, cwd, stat_cwd) do
     Process.flag(:max_heap_size, %{size: 1_000_000, kill: true, error_logger: false})
     Process.set_label(:ab_process_admit)
 
     if expired?(caller, token, deadline) do
       :ok
     else
-      result =
-        try do
-          DynamicSupervisor.start_child(
-            children,
-            {Worker, {caller, token, session, deadline}}
-          )
-        catch
-          :exit, _reason -> {:error, :unavailable}
-        end
+      result = start_admitted_worker(caller, token, session, deadline, children, cwd, stat_cwd)
 
       case result do
         {:ok, job} ->
@@ -239,6 +253,59 @@ defmodule AB.Process.Admissions do
             send(caller, {token, other})
           end
       end
+    end
+  end
+
+  defp start_admitted_worker(caller, token, session, deadline, children, cwd, stat_cwd) do
+    case validate_cwd_fs(cwd, stat_cwd) do
+      :ok ->
+        if expired?(caller, token, deadline) do
+          {:error, :admission_timeout}
+        else
+          try do
+            DynamicSupervisor.start_child(
+              children,
+              {Worker, {caller, token, session, deadline}}
+            )
+          catch
+            :exit, _reason -> {:error, :unavailable}
+          end
+        end
+
+      {:error, :invalid_cwd} ->
+        {:error, :invalid_cwd}
+    end
+  end
+
+  defp validate_cwd_fs(nil, _stat_fun), do: :ok
+
+  defp validate_cwd_fs(cwd, stat_fun) when is_binary(cwd) do
+    case stat_fun.(cwd) do
+      {:ok, %File.Stat{type: :directory}} -> :ok
+      _ -> {:error, :invalid_cwd}
+    end
+  end
+
+  defp stat_cwd(path) do
+    if AB.Platform.os_family() == :windows do
+      Retry.run(
+        fn -> raw_stat(path) end,
+        [:eacces, :ebusy],
+        4,
+        10,
+        &:timer.sleep/1,
+        fn _, _, _ -> :ok end
+      )
+    else
+      raw_stat(path)
+    end
+  end
+
+  # Bypass OTP's shared file_server_2 so a stalled mount only blocks this bounded starter.
+  defp raw_stat(path) do
+    case :file.read_file_info(path, [:raw]) do
+      {:ok, info} -> {:ok, File.Stat.from_record(info)}
+      {:error, _} = error -> error
     end
   end
 

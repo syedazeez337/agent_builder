@@ -20,10 +20,12 @@ defmodule AB.Process do
   """
 
   alias AB.Platform.Executable.Launch
+  alias AB.Platform.Path, as: PlatformPath
   alias AB.Process.{Admissions, Guardian, Transport}
 
   @opaque job :: pid()
   @type format :: :lines | :json_lines | :bytes
+  @type env_mode :: :inherit | :clean
   @type event ::
           {:line, binary()} | {:json, term()} | {:data, binary()} | {:exit, non_neg_integer()}
   @type options :: [
@@ -31,7 +33,9 @@ defmodule AB.Process do
           max_output_bytes: pos_integer(),
           max_line_bytes: pos_integer(),
           format: format(),
-          stdin: :open | :close
+          stdin: :open | :close,
+          cwd: String.t() | nil,
+          env_mode: env_mode()
         ]
 
   @defaults [
@@ -39,7 +43,9 @@ defmodule AB.Process do
     max_output_bytes: 8 * 1024 * 1024,
     max_line_bytes: 256 * 1024,
     format: :lines,
-    stdin: :close
+    stdin: :close,
+    cwd: nil,
+    env_mode: :inherit
   ]
   @stdin_limit 1024 * 1024
   @admission_timeout 5_000
@@ -53,11 +59,15 @@ defmodule AB.Process do
   line at 256 KiB by default. Override those bounds up to one hour, 64 MiB
   and 1 MiB respectively. Launch stdin is sent verbatim before incremental
   writes. Set `stdin: :open` to keep the input open after the initial bytes.
+  Set `cwd` to an existing absolute directory path to choose the target's
+  working directory, or `{:error, :invalid_cwd}` is returned before launch.
+  Set `env_mode: :clean` to start the target with only the minimal platform
+  allow-list plus explicit launch overrides (default `:inherit`).
   """
   @spec start(Launch.t(), options()) :: {:ok, job()} | {:error, atom()}
   def start(launch, opts \\ []) do
     with {:ok, options} <- options(opts),
-         {:ok, spec} <- Transport.encode(launch, @stdin_limit),
+         {:ok, spec} <- Transport.encode(launch, @stdin_limit, options),
          {:ok, session} <- Guardian.session() do
       admit(self(), session, spec, options)
     end
@@ -70,7 +80,15 @@ defmodule AB.Process do
     deadline = System.monotonic_time(:millisecond) + admission_timeout
     token = make_ref()
 
-    case Admissions.start_admission(caller, token, session, deadline, admission_timeout) do
+    case Admissions.start_admission(
+           caller,
+           token,
+           session,
+           deadline,
+           admission_timeout,
+           Admissions,
+           cwd: options.cwd
+         ) do
       {:ok, pid} ->
         starter_ref = Process.monitor(pid)
         await_admission(pid, starter_ref, token, spec, options, deadline)
@@ -135,6 +153,9 @@ defmodule AB.Process do
 
   defp complete_admission({:error, :guardian_unavailable}, _token, _spec, _options, _deadline),
     do: {:error, :guardian_unavailable}
+
+  defp complete_admission({:error, :invalid_cwd}, _token, _spec, _options, _deadline),
+    do: {:error, :invalid_cwd}
 
   defp complete_admission({:error, _reason}, _token, _spec, _options, _deadline),
     do: {:error, :unavailable}
@@ -220,10 +241,35 @@ defmodule AB.Process do
          true <- options.max_output_bytes in 1..(64 * 1024 * 1024),
          true <- options.max_line_bytes in 1..(1024 * 1024),
          true <- options.format in [:lines, :json_lines, :bytes],
-         true <- options.stdin in [:open, :close] do
-      {:ok, options}
+         true <- options.stdin in [:open, :close],
+         true <- options.env_mode in [:inherit, :clean],
+         {:ok, cwd} <- validate_cwd(options.cwd) do
+      {:ok, %{options | cwd: cwd}}
     else
+      {:error, :invalid_cwd} -> {:error, :invalid_cwd}
       _ -> {:error, :invalid_options}
+    end
+  end
+
+  defp validate_cwd(nil), do: {:ok, nil}
+
+  defp validate_cwd(cwd) when is_binary(cwd) do
+    with :absolute <- Path.type(cwd),
+         false <- ".." in Path.split(cwd),
+         {:ok, normalized} <- PlatformPath.normalize(cwd) do
+      {:ok, host_cwd(normalized)}
+    else
+      _ -> {:error, :invalid_cwd}
+    end
+  end
+
+  defp validate_cwd(_cwd), do: {:error, :invalid_cwd}
+
+  defp host_cwd(path) do
+    if AB.Platform.os_family() == :windows do
+      String.replace(path, "/", "\\")
+    else
+      path
     end
   end
 end

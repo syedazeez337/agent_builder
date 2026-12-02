@@ -289,10 +289,10 @@ Remove-Item Function:\Stop-VerifiedLease -ErrorAction SilentlyContinue
 $liveDir = Join-Path ([IO.Path]::GetTempPath()) ('ab-live-checks-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($liveDir)
 try {
-    function Send-LaunchFrame($stream, [string]$fileName, [string[]]$arguments) {
+    function Send-LaunchFrame($stream, [string]$fileName, [string[]]$arguments, [string[]]$envEntries = @(), [string]$cwd = '', [string]$envMode = 'inherit') {
         $ms = [IO.MemoryStream]::new()
         try {
-            $fields = @($fileName, [string]$arguments.Count) + @($arguments) + @('0')
+            $fields = @($fileName, [string]$arguments.Count) + @($arguments) + @([string]$envEntries.Count) + @($envEntries) + @($cwd, $envMode)
             foreach ($field in $fields) {
                 $bytes = $utf8.GetBytes([string]$field)
                 if ($bytes.Length -gt 0) { $ms.Write($bytes, 0, $bytes.Length) }
@@ -312,7 +312,7 @@ try {
         return $task.Result
     }
 
-    function Start-WorkerFixture([string]$wrapperScript, [string]$jobId, [string]$leasePath, [string]$targetExe, [string[]]$targetArgs) {
+    function Start-WorkerFixture([string]$wrapperScript, [string]$jobId, [string]$leasePath, [string]$targetExe, [string[]]$targetArgs, [string[]]$envEntries = @(), [string]$cwd = '', [string]$envMode = 'inherit') {
         $psExeLocal = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $token = 'd' * 32
         $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -364,7 +364,7 @@ try {
             $outReader.Dispose()
 
             [IO.File]::WriteAllLines($leasePath, @($pidLine, $startLine, $cmdLine), $utf8)
-            Send-LaunchFrame ($inClient.GetStream()) $targetExe $targetArgs
+            Send-LaunchFrame ($inClient.GetStream()) $targetExe $targetArgs $envEntries $cwd $envMode
             return @{
                 Proc = $workerProc
                 Listener = $listener
@@ -899,6 +899,98 @@ exit 0
     Assert-Check ([IO.File]::Exists((Join-Path $deadSess "r-$id3"))) 'sweep 2 stops after lease 2'
     [void](Sweep-DeadSessions $cursorRoot $liveSess 40)
     Assert-Check (![IO.File]::Exists((Join-Path $deadSess "r-$id3"))) 'sweep 3 advances to and clears lease 3'
+
+    # Working directory and clean environment checks.
+    $prevSecret = [Environment]::GetEnvironmentVariable('AB_TEST_SECRET')
+    $env:AB_TEST_SECRET = 'win-helper-secret'
+    try {
+        $cleanPsi = [Diagnostics.ProcessStartInfo]::new()
+        Apply-TargetEnvironment $cleanPsi 'clean' @(, @('AB_OVERRIDE', 'kept'))
+        Assert-Check (!$cleanPsi.Environment.ContainsKey('AB_TEST_SECRET')) 'clean mode strips AB_TEST_SECRET'
+        Assert-Check ($cleanPsi.Environment['AB_OVERRIDE'] -ceq 'kept') 'clean mode keeps explicit override'
+        Assert-Check ($cleanPsi.Environment.ContainsKey('PATH') -and $cleanPsi.Environment.ContainsKey('SYSTEMROOT')) 'clean mode keeps minimal Windows allow-list'
+
+        $inheritPsi = [Diagnostics.ProcessStartInfo]::new()
+        Apply-TargetEnvironment $inheritPsi 'inherit' @(, @('AB_OVERRIDE', 'kept'))
+        Assert-Check ($inheritPsi.Environment['AB_TEST_SECRET'] -ceq 'win-helper-secret') 'inherit mode keeps AB_TEST_SECRET'
+        Assert-Check ($inheritPsi.Environment['AB_OVERRIDE'] -ceq 'kept') 'inherit mode keeps explicit override'
+
+        $cwdDir = Join-Path $liveDir 'target cwd dir'
+        [void][IO.Directory]::CreateDirectory($cwdDir)
+        $cleanWrapper = Join-Path $liveDir 'worker_cwd_env.ps1'
+        $cleanWrapperBody = @'
+param([string]$HelperPath, [string]$JobId)
+$ErrorActionPreference = 'Stop'
+. $HelperPath
+$Id = $JobId
+$identity = @(New-Identity)
+$witness = [Threading.EventWaitHandle]::new($true, [Threading.EventResetMode]::ManualReset, (Get-WitnessName $identity))
+$exitCode = 0
+try {
+    Start-Worker
+} catch {
+    [Console]::Error.WriteLine($_)
+    [Console]::Error.Flush()
+    $exitCode = 1
+} finally {
+    $witness.Dispose()
+}
+[Environment]::Exit($exitCode)
+'@
+        [IO.File]::WriteAllText($cleanWrapper, $cleanWrapperBody, $utf8)
+        $gcScript = Join-Path $liveDir 'probe_grandchild.ps1'
+        $gcBody = @'
+[Console]::WriteLine('ok:' + $env:AB_TEST_SECRET)
+'@
+        [IO.File]::WriteAllText($gcScript, $gcBody, $utf8)
+        $probeScript = Join-Path $liveDir 'probe_cwd_env.ps1'
+        $probeBody = @'
+param([string]$GcScript)
+[Console]::WriteLine((Get-Location).Path)
+[Console]::WriteLine('secret=' + $env:AB_TEST_SECRET)
+[Console]::WriteLine('override=' + $env:AB_OVERRIDE)
+[Console]::WriteLine('has_path=' + ([bool]$env:PATH))
+$gcOut = & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $GcScript
+[Console]::WriteLine('grandchild=' + ($gcOut -join '').Trim())
+'@
+        [IO.File]::WriteAllText($probeScript, $probeBody, $utf8)
+        $cwdLease = Join-Path $liveDir ('r-' + ('6' * 32))
+        $fxCwd = Start-WorkerFixture $cleanWrapper ('6' * 32) $cwdLease $psExe @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', $probeScript, $gcScript
+        ) @('AB_OVERRIDE=kept') $cwdDir 'clean'
+        try {
+            $inLine = Read-LineBounded $fxCwd.Proc.StandardOutput 10000 'worker_cwd_env INPUT'
+            Assert-Check ($inLine -ceq 'INPUT') "expected INPUT from worker_cwd_env (got: $inLine)"
+            try { $fxCwd.InClient.Client.Shutdown([Net.Sockets.SocketShutdown]::Send) } catch {}
+            $outReader = [IO.StreamReader]::new($fxCwd.OutClient.GetStream(), $utf8, $false, 1024, $true)
+            $readTask = $outReader.ReadToEndAsync()
+            Assert-Check ($readTask.Wait(35000)) 'timed out reading worker_cwd_env output'
+            $outReader.Dispose()
+            $exitLine = Read-LineBounded $fxCwd.Proc.StandardOutput 10000 'worker_cwd_env EXIT'
+            Assert-Check ($exitLine -ceq 'EXIT 0') "expected EXIT 0 from worker_cwd_env (got: $exitLine)"
+            Assert-Check ($fxCwd.Proc.WaitForExit(5000)) 'worker_cwd_env exited'
+            $lines = @($readTask.Result -split "`r?`n" | Where-Object { $_ -ne '' })
+            Assert-Check ($lines.Count -eq 5) "expected 5 probe lines (got $($lines.Count): $($lines -join ' | '))"
+            Assert-Check ($lines[0] -ieq $cwdDir) "expected cwd '$cwdDir' (got '$($lines[0])')"
+            Assert-Check ($lines[1] -ceq 'secret=') "expected empty secret in clean mode (got '$($lines[1])')"
+            Assert-Check ($lines[2] -ceq 'override=kept') "expected override=kept (got '$($lines[2])')"
+            Assert-Check ($lines[3] -ceq 'has_path=True') "expected has_path=True (got '$($lines[3])')"
+            Assert-Check ($lines[4] -ceq 'grandchild=ok:') "expected grandchild without secret (got '$($lines[4])')"
+        } finally {
+            $fxCwd.OutClient.Dispose()
+            $fxCwd.InClient.Dispose()
+            $fxCwd.Listener.Stop()
+            try { if (!$fxCwd.Proc.HasExited) { $fxCwd.Proc.Kill() } } catch {}
+            $fxCwd.Proc.Dispose()
+        }
+    } finally {
+        if ($null -eq $prevSecret) {
+            Remove-Item Env:AB_TEST_SECRET -ErrorAction SilentlyContinue
+        } else {
+            $env:AB_TEST_SECRET = $prevSecret
+        }
+    }
 } finally {
     if ([IO.Directory]::Exists($liveDir)) { [IO.Directory]::Delete($liveDir, $true) }
 }
