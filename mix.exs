@@ -24,7 +24,7 @@ defmodule AgentBuilder.MixProject do
       # and covers the dependencies of every environment.
       "ab.audit_native": &audit_native/1,
       # Kernel-checked Lean 4 proofs via Lynx (requires elan / lake in PATH).
-      "test.lean": ["do --app ab_factory test"],
+      "test.lean": &run_lean_tests/1,
       # One command for every check CI runs, so builders and CI agree.
       check: [
         "format --check-formatted",
@@ -42,6 +42,11 @@ defmodule AgentBuilder.MixProject do
         include_executables_for: [:unix, :windows]
       ]
     ]
+  end
+
+  defp run_lean_tests(args) do
+    System.put_env("MIX_ENV", "lean")
+    Mix.Task.run("do", ["--app", "ab_factory", "test" | args])
   end
 
   defp audit_native(_args) do

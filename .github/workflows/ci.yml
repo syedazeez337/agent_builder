@@ -58,6 +58,8 @@ jobs:
   lean-verify:
     name: lean-verify (ubuntu-latest)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -85,17 +87,11 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
 
-      - name: Cache dependency sources
+      - name: Cache dependency sources (lean)
         uses: actions/cache@v4
         with:
           path: deps
-          key: deps-${{ runner.os }}-${{ hashFiles('mix.lock', 'scripts/setup-beam.*') }}
-
-      - name: Cache Lynx Lean build
-        uses: actions/cache@v4
-        with:
-          path: deps/lynx/Lean/.lake
-          key: lynx-lake-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mix.lock', 'lean-toolchain') }}
+          key: deps-lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mix.lock', 'lean-toolchain', 'scripts/setup-beam.*') }}
 
       - run: mix deps.get
 
@@ -103,4 +99,6 @@ jobs:
         run: mix ab.audit_native
 
       - name: Verify Lean 4 proofs
+        env:
+          MIX_ENV: lean
         run: mix test.lean

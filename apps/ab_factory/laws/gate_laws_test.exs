@@ -6,7 +6,7 @@ defmodule AB.Factory.GateLawsTest do
   alias AB.Workspace.Receipt
 
   laws "AB.Factory.Gate invariants" do
-    law invalid_tier_rejected(tier, head, receipt, review, owner_head),
+    law(invalid_tier_rejected(tier, head, receipt, review, owner_head),
       requires: tier !== "A" and tier !== "B" and tier !== "C",
       expects: Gate.evaluate(tier, head, receipt, review, owner_head) === {:error, :invalid_tier},
       proof: ~LEAN"""
@@ -22,8 +22,9 @@ defmodule AB.Factory.GateLawsTest do
               Elixir.AB.Factory.Gate.«evaluate/5», Lynx.Term.isMember,
               Erlang.erlang.«=:=/2»]
       """
+    )
 
-    law tier_c_held_without_owner(head, receipt, owner_head),
+    law(tier_c_held_without_owner(head, receipt, owner_head),
       requires: Receipt.validate(receipt, head) === :ok and owner_head != head,
       expects:
         Gate.evaluate(
@@ -61,8 +62,9 @@ defmodule AB.Factory.GateLawsTest do
               Lynx.Term.true, hne_cmp]
         · simp at hreq1
       """
+    )
 
-    law tier_c_merges_with_owner(head, receipt),
+    law(tier_c_merges_with_owner(head, receipt),
       requires: Receipt.validate(receipt, head) === :ok,
       expects:
         Gate.evaluate(
@@ -93,8 +95,9 @@ defmodule AB.Factory.GateLawsTest do
             Lynx.Term.true, hself]
         · simp at requires
       """
+    )
 
-    law tier_a_merges_without_owner(head, receipt, owner_head),
+    law(tier_a_merges_without_owner(head, receipt, owner_head),
       requires: Receipt.validate(receipt, head) === :ok,
       expects:
         Gate.evaluate(
@@ -130,8 +133,9 @@ defmodule AB.Factory.GateLawsTest do
             Erlang.erlang.«==/2», Erlang.erlang.«=:=/2», Lynx.Term.true, hAC]
         · simp at requires
       """
+    )
 
-    law wrong_policy_rejected(head, receipt, policy, owner_head),
+    law(wrong_policy_rejected(head, receipt, policy, owner_head),
       requires: Receipt.validate(receipt, head) === :ok and policy !== 1,
       expects:
         Gate.evaluate(
@@ -174,5 +178,6 @@ defmodule AB.Factory.GateLawsTest do
             · simp
         · simp at hreq1
       """
+    )
   end
 end
