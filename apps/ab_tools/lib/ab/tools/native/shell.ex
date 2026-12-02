@@ -248,7 +248,7 @@ defmodule AB.Tools.Native.Shell do
          ) do
       {:ok, job} ->
         try do
-          drain_job(job, cwd, max_output_bytes, context, effective_deadline, [], 0, false)
+          drain_job(job, cwd, max_output_bytes, context, effective_deadline, [], 0, 0, false)
         after
           _ = AB.Process.cancel(job)
         end
@@ -258,7 +258,17 @@ defmodule AB.Tools.Native.Shell do
     end
   end
 
-  defp drain_job(job, cwd, max_output_bytes, context, deadline, chunks, bytes_kept, truncated?) do
+  defp drain_job(
+         job,
+         cwd,
+         max_output_bytes,
+         context,
+         deadline,
+         chunks,
+         bytes_kept,
+         total_bytes,
+         truncated?
+       ) do
     remaining = deadline - Clock.monotonic_time(context.clock, :millisecond)
 
     if remaining <= 0 do
@@ -279,6 +289,7 @@ defmodule AB.Tools.Native.Shell do
             deadline,
             next_chunks,
             next_kept,
+            total_bytes + byte_size(chunk),
             next_truncated?
           )
 
@@ -296,12 +307,23 @@ defmodule AB.Tools.Native.Shell do
              "exit_code" => exit_code,
              "output" => redacted_output,
              "truncated" => truncated?,
-             "bytes_read" => bytes_kept,
+             "bytes_read" => total_bytes,
+             "bytes_returned" => bytes_kept,
              "cwd" => cwd
            }}
 
-        {:error, :timeout} ->
-          drain_job(job, cwd, max_output_bytes, context, deadline, chunks, bytes_kept, truncated?)
+        {:error, :receive_timeout} ->
+          drain_job(
+            job,
+            cwd,
+            max_output_bytes,
+            context,
+            deadline,
+            chunks,
+            bytes_kept,
+            total_bytes,
+            truncated?
+          )
 
         {:error, reason} ->
           {:error, {:unknown_effect, reason}}

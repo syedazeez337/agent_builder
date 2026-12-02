@@ -955,9 +955,19 @@ defmodule AB.Process.FaultTest do
       assert_receive {:DOWN, ^ref, :process, ^job, _}, 3_000
     end
 
-    assert {:ok, job} = Runner.start(TestFixture.elixir("IO.puts(43)"), timeout: 40_000)
-    assert Runner.next(job, 25_000) == {:ok, {:line, "43"}}
-    assert Runner.next(job, 25_000) == {:ok, {:exit, 0}}
+    wait_until(
+      fn ->
+        DynamicSupervisor.count_children(AB.Process.Children).active == 0 and
+          map_size(:sys.get_state(Admissions, 2_000).in_flight) == 0 and
+          map_size(:sys.get_state(Guardian, 2_000).workers) == 0 and
+          map_size(:sys.get_state(Guardian, 2_000).in_flight_reaps) == 0
+      end,
+      15_000
+    )
+
+    assert {:ok, job} = Runner.start(TestFixture.elixir("IO.puts(43)"))
+    assert Runner.next(job, 15_000) == {:ok, {:line, "43"}}
+    assert Runner.next(job, 15_000) == {:ok, {:exit, 0}}
   end
 
   @tag :tmp_dir

@@ -236,7 +236,8 @@ defmodule AB.Tools.Native.ShellTest do
 
     assert data["exit_code"] == 7
     assert data["truncated"] == true
-    assert data["bytes_read"] == 64
+    assert data["bytes_read"] == 500
+    assert data["bytes_returned"] == 64
     assert byte_size(data["output"]) == 64
 
     assert {:ok, %Result{output: %Untrusted{content: redacted}}} =
@@ -296,6 +297,34 @@ defmodule AB.Tools.Native.ShellTest do
     assert {:ok, [_unresolved_intent]} = Journal.list_unresolved(journal, 0, 10, 5_000)
   end
 
+  test "survives silence longer than a single 5s poll slice and reports confirmed exit status", %{
+    reg: reg,
+    task_sup: task_sup,
+    bound: bound,
+    context: context
+  } do
+    eval = ~S|timer:sleep(5500), io:put_chars("after-silence"), init:stop().|
+
+    assert {:ok, %Result{output: %Untrusted{content: data}}} =
+             Tools.dispatch(
+               bound,
+               "shell",
+               %{
+                 "command" => "erl",
+                 "args" => ["-noshell", "-eval", eval],
+                 "cwd" => ".",
+                 "timeout_ms" => 20_000
+               },
+               context,
+               registry: reg,
+               task_supervisor: task_sup,
+               timeout_ms: 25_000
+             )
+
+    assert data["exit_code"] == 0
+    assert data["output"] == "after-silence"
+  end
+
   test "interrupted child proves it started and leaves effect unknown in the journal", %{
     root: root,
     reg: reg,
@@ -311,6 +340,8 @@ defmodule AB.Tools.Native.ShellTest do
     timer:sleep(60000).
     """
 
+    started_ms = System.monotonic_time(:millisecond)
+
     assert {:error, {:unknown_effect, _intent_id}} =
              Tools.dispatch(
                bound,
@@ -319,7 +350,7 @@ defmodule AB.Tools.Native.ShellTest do
                  "command" => "erl",
                  "args" => ["-noshell", "-eval", eval],
                  "cwd" => ".",
-                 "timeout_ms" => 8_000
+                 "timeout_ms" => 2_500
                },
                context,
                registry: reg,
@@ -327,6 +358,8 @@ defmodule AB.Tools.Native.ShellTest do
                timeout_ms: 15_000
              )
 
+    elapsed_ms = System.monotonic_time(:millisecond) - started_ms
+    assert elapsed_ms >= 2_000
     assert File.read!(sentinel) == "started"
     assert {:ok, [_unresolved_intent]} = Journal.list_unresolved(journal, 0, 10, 5_000)
   end
