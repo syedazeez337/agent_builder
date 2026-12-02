@@ -5,7 +5,8 @@ defmodule AB.Process.Transport do
   alias AB.Platform.Executable.Launch
   alias AB.Platform.Path, as: PlatformPath
 
-  @setup_timeout 12_000
+  @unix_setup_timeout 12_000
+  @windows_setup_timeout 25_000
   @spec_limit 256 * 1024
   @identity_limit 8192
   @send_timeout 2_000
@@ -161,7 +162,12 @@ defmodule AB.Process.Transport do
   end
 
   def register(listener, owner, token, lease_path, port_pid, id) do
-    deadline = System.monotonic_time(:millisecond) + @setup_timeout
+    timeout =
+      if AB.Platform.os_family() == :windows,
+        do: @windows_setup_timeout,
+        else: @unix_setup_timeout
+
+    deadline = System.monotonic_time(:millisecond) + timeout
 
     with {:ok, input} <- :gen_tcp.accept(listener, remaining(deadline)) do
       result = register_input(listener, input, owner, token, lease_path, port_pid, id, deadline)

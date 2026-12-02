@@ -1,0 +1,338 @@
+defmodule AB.Tools.Native.Shell do
+  @moduledoc """
+  Native `shell` tool for running an executable directly inside the authorized
+  worktree.
+
+  Executes `command` with explicit `args` via `AB.Platform.Executable` and
+  `AB.Process` without invoking a shell (`/bin/sh -c` or `cmd /c`). Launches
+  every child with:
+
+    * an explicit, symlink-verified `cwd` inside the actor's path scopes;
+    * `env_mode: :clean` so inherited proxy, git selector, and credential
+      variables never reach the child;
+    * strict pre-launch credential rejection across `command`, `args`, `stdin`,
+      and `env` overrides;
+    * bounded output and explicit deadlines;
+    * confirmed exit status reporting, or `{:error, {:unknown_effect, reason}}`
+      whenever the child is interrupted, times out, or exceeds the process
+      output ceiling before an exit status is confirmed.
+  """
+
+  @behaviour AB.Tools.Tool
+
+  alias AB.Observe.Clock
+  alias AB.Platform.Executable
+  alias AB.Tools.{Context, Redact}
+  alias AB.Tools.Native.PathGuard
+
+  @default_max_output_bytes 64 * 1024
+  @max_output_bytes_limit 256 * 1024
+  @hard_process_output_bytes 1024 * 1024
+  @max_timeout_ms 300_000
+  @poll_slice_ms 5_000
+
+  @valid_env_key ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
+
+  @blocked_env_names MapSet.new([
+                       "http_proxy",
+                       "https_proxy",
+                       "all_proxy",
+                       "no_proxy",
+                       "ftp_proxy",
+                       "bash_env",
+                       "prompt_command",
+                       "ifs",
+                       "env",
+                       "zdotdir"
+                     ])
+
+  @blocked_env_prefixes ["git_", "ld_", "dyld_"]
+
+  @sensitive_substrings [
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "access_key",
+    "private_key",
+    "_key",
+    "authorization",
+    "credential",
+    "cookie",
+    "auth",
+    "proxy"
+  ]
+
+  @doc "Returns the registered tool name (`\"shell\"`)."
+  @spec name() :: String.t()
+  @impl AB.Tools.Tool
+  def name, do: "shell"
+
+  @doc "Returns the model-facing description of `shell`."
+  @spec description() :: String.t()
+  @impl AB.Tools.Tool
+  def description do
+    "Run an executable directly with explicit argv inside a directory in the worktree. " <>
+      "Uses a clean environment and bounded output without a shell interpreter."
+  end
+
+  @doc "Returns the Draft 2020-12 input JSON Schema for `shell`."
+  @spec input_schema() :: AB.Data.Schema.raw_schema()
+  @impl AB.Tools.Tool
+  def input_schema do
+    %{
+      "type" => "object",
+      "required" => ["command", "cwd"],
+      "additionalProperties" => false,
+      "properties" => %{
+        "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 512},
+        "args" => %{
+          "type" => "array",
+          "items" => %{"type" => "string", "maxLength" => 16_384},
+          "maxItems" => 256
+        },
+        "cwd" => %{"type" => "string", "minLength" => 1},
+        "stdin" => %{"type" => "string", "maxLength" => 65_536},
+        "env" => %{
+          "type" => "object",
+          "additionalProperties" => %{"type" => "string", "maxLength" => 4_096},
+          "maxProperties" => 64
+        },
+        "timeout_ms" => %{
+          "type" => "integer",
+          "minimum" => 100,
+          "maximum" => @max_timeout_ms
+        },
+        "max_output_bytes" => %{
+          "type" => "integer",
+          "minimum" => 64,
+          "maximum" => @max_output_bytes_limit
+        }
+      }
+    }
+  end
+
+  @doc "Returns `:shell` effect class."
+  @spec effect_class() :: :shell
+  @impl AB.Tools.Tool
+  def effect_class, do: :shell
+
+  @doc "Declares `\"cwd\"` as a path field enforced by `AB.Tools.Policy`."
+  @spec path_fields() :: [String.t()]
+  @impl AB.Tools.Tool
+  def path_fields, do: ["cwd"]
+
+  @doc "Process output is untrusted external data."
+  @spec untrusted_output?() :: true
+  @impl AB.Tools.Tool
+  def untrusted_output?, do: true
+
+  @doc """
+  Executes `command` directly with `args` inside the verified `cwd` using a
+  clean environment and bounded output.
+  """
+  @spec call(map(), Context.t(), AB.Tools.Tool.deadline_ms()) :: AB.Tools.Tool.call_result()
+  @impl AB.Tools.Tool
+  def call(input, %Context{} = context, deadline)
+      when is_map(input) and is_integer(deadline) do
+    command = Map.fetch!(input, "command")
+    args = Map.get(input, "args", [])
+    raw_cwd = Map.fetch!(input, "cwd")
+    stdin = Map.get(input, "stdin", "")
+    raw_env = Map.get(input, "env", %{})
+    requested_timeout = Map.get(input, "timeout_ms")
+    max_output_bytes = Map.get(input, "max_output_bytes", @default_max_output_bytes)
+
+    with {:ok, canonical_cwd} <- PathGuard.verify_directory(raw_cwd, context),
+         :ok <- validate_no_nul(command, args),
+         :ok <- validate_no_credentials(command, args, stdin, context),
+         {:ok, env_list} <- validate_env(raw_env, context),
+         {:ok, effective_timeout} <- compute_timeout(context.clock, deadline, requested_timeout),
+         {:ok, executable} <- Executable.resolve(command),
+         {:ok, launch} <- Executable.prepare(executable, args, stdin) do
+      launch = %{launch | env: launch.env ++ env_list}
+      run_process(launch, canonical_cwd, effective_timeout, max_output_bytes, context, deadline)
+    end
+  end
+
+  defp validate_no_nul(command, args) do
+    if String.contains?(command, <<0>>) or Enum.any?(args, &String.contains?(&1, <<0>>)) do
+      {:error, :invalid_argv}
+    else
+      :ok
+    end
+  end
+
+  defp validate_no_credentials(command, args, stdin, context) do
+    cond do
+      contains_secret?(command, context) -> {:error, :credential_in_input}
+      Enum.any?(args, &contains_secret?(&1, context)) -> {:error, :credential_in_input}
+      contains_secret?(stdin, context) -> {:error, :credential_in_input}
+      true -> :ok
+    end
+  end
+
+  defp validate_env(raw_env, context) when is_map(raw_env) do
+    Enum.reduce_while(raw_env, {:ok, []}, fn {k, v}, {:ok, acc} ->
+      cond do
+        not is_binary(k) or not is_binary(v) ->
+          {:halt, {:error, :invalid_env}}
+
+        String.contains?(k, <<0>>) or String.contains?(v, <<0>>) ->
+          {:halt, {:error, :invalid_env}}
+
+        not Regex.match?(@valid_env_key, k) ->
+          {:halt, {:error, {:invalid_env_key, k}}}
+
+        blocked_env_key?(k) ->
+          {:halt, {:error, {:forbidden_env_key, k}}}
+
+        contains_secret?(v, context) ->
+          {:halt, {:error, :credential_in_input}}
+
+        true ->
+          {:cont, {:ok, [{k, v} | acc]}}
+      end
+    end)
+    |> case do
+      {:ok, pairs} -> {:ok, Enum.reverse(pairs)}
+      error -> error
+    end
+  end
+
+  defp blocked_env_key?(key) do
+    down = String.downcase(key)
+
+    MapSet.member?(@blocked_env_names, down) or
+      Enum.any?(@blocked_env_prefixes, &String.starts_with?(down, &1)) or
+      Enum.any?(@sensitive_substrings, &String.contains?(down, &1))
+  end
+
+  defp contains_secret?("", _context), do: false
+
+  defp contains_secret?(text, context) when is_binary(text) do
+    Redact.redact_string(text, context) != text
+  end
+
+  defp compute_timeout(clock, deadline, requested_timeout) do
+    remaining = deadline - Clock.monotonic_time(clock, :millisecond)
+
+    cond do
+      remaining <= 0 ->
+        {:error, :timeout}
+
+      is_integer(requested_timeout) ->
+        {:ok, min(remaining, requested_timeout)}
+
+      true ->
+        {:ok, min(remaining, @max_timeout_ms)}
+    end
+  end
+
+  defp run_process(launch, cwd, timeout_ms, max_output_bytes, context, deadline) do
+    hard_limit =
+      min(max(max_output_bytes * 4, max_output_bytes + 65_536), @hard_process_output_bytes)
+
+    effective_deadline =
+      min(deadline, Clock.monotonic_time(context.clock, :millisecond) + timeout_ms)
+
+    case AB.Process.start(launch,
+           timeout: timeout_ms,
+           max_output_bytes: hard_limit,
+           format: :bytes,
+           stdin: :close,
+           cwd: cwd,
+           env_mode: :clean
+         ) do
+      {:ok, job} ->
+        try do
+          drain_job(job, cwd, max_output_bytes, context, effective_deadline, [], 0, false)
+        after
+          _ = AB.Process.cancel(job)
+        end
+
+      {:error, reason} ->
+        {:error, {:process_start_failed, reason}}
+    end
+  end
+
+  defp drain_job(job, cwd, max_output_bytes, context, deadline, chunks, bytes_kept, truncated?) do
+    remaining = deadline - Clock.monotonic_time(context.clock, :millisecond)
+
+    if remaining <= 0 do
+      {:error, {:unknown_effect, :timeout}}
+    else
+      wait_ms = min(remaining, @poll_slice_ms)
+
+      case AB.Process.next(job, wait_ms) do
+        {:ok, {:data, chunk}} ->
+          {next_chunks, next_kept, next_truncated?} =
+            append_bounded(chunks, bytes_kept, chunk, max_output_bytes, truncated?)
+
+          drain_job(
+            job,
+            cwd,
+            max_output_bytes,
+            context,
+            deadline,
+            next_chunks,
+            next_kept,
+            next_truncated?
+          )
+
+        {:ok, {:exit, exit_code}} ->
+          raw_output =
+            chunks
+            |> Enum.reverse()
+            |> IO.iodata_to_binary()
+            |> sanitize_utf8()
+
+          redacted_output = Redact.redact_string(raw_output, context)
+
+          {:ok,
+           %{
+             "exit_code" => exit_code,
+             "output" => redacted_output,
+             "truncated" => truncated?,
+             "bytes_read" => bytes_kept,
+             "cwd" => cwd
+           }}
+
+        {:error, :timeout} ->
+          drain_job(job, cwd, max_output_bytes, context, deadline, chunks, bytes_kept, truncated?)
+
+        {:error, reason} ->
+          {:error, {:unknown_effect, reason}}
+      end
+    end
+  end
+
+  defp append_bounded(chunks, bytes_kept, chunk, max_output_bytes, truncated?) do
+    room = max_output_bytes - bytes_kept
+
+    cond do
+      room <= 0 ->
+        {chunks, bytes_kept, true}
+
+      byte_size(chunk) <= room ->
+        {[chunk | chunks], bytes_kept + byte_size(chunk), truncated?}
+
+      true ->
+        prefix = binary_part(chunk, 0, room)
+        {[prefix | chunks], max_output_bytes, true}
+    end
+  end
+
+  defp sanitize_utf8(binary) when is_binary(binary) do
+    if String.valid?(binary) do
+      binary
+    else
+      binary
+      |> String.chunk(:valid)
+      |> Enum.map(fn part -> if String.valid?(part), do: part, else: "\uFFFD" end)
+      |> IO.iodata_to_binary()
+    end
+  end
+end

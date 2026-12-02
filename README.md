@@ -12,7 +12,7 @@ The upstream projects are reference material only. Nothing of theirs is installe
 
 ## Status
 
-Building. Usable from the command line for one agent at a time: `mix ab.agent run --worktree PATH --task TEXT` runs an agent on a local git worktree with numes.ai and crowllm (failover), journaled and resumable after a crash. The factory (an issue in, a merged pull request out) is not done yet. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
+Building. Milestone 1 (`One issue end to end`) is implemented across all code rungs (0 to 13): `mix ab.agent run --worktree PATH --task TEXT` runs a single agent on a local git worktree with numes.ai and crowllm (failover), journaled and resumable after a crash, and `mix ab.factory` runs the minimal end-to-end issue factory. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
 
 ## Timeline
 
@@ -27,9 +27,9 @@ The application becomes usable at step 7 (one agent from the command line) and d
 | 3 | **Run programs safely.** Start, stream and stop child processes with whole-tree cleanup on all three OSes, even after a crash. | 2 | Done |
 | 4 | **Durable journal.** Every run and effect recorded; recovery after a crash without replaying an effect blindly; unclear effects held for the owner. | 4 | Done |
 | 5 | **Talk to models.** HTTPS client with verified TLS, streaming and per-host limits; provider adapters (Anthropic, then OpenAI-compatible) with token and cost accounting, plus a scripted mock provider. | 6, 7 | Done (live smoke by the owner: numes.ai passes; issue #8 open until recorded) |
-| 6 | **Safe tools and workspaces.** Tool registry with permissions and secret redaction; one private git worktree per issue, with verification bound to the exact commit. | 8, 9 | In progress (rung 9 done; rung 8 impl PR #89 open) |
+| 6 | **Safe tools and workspaces.** Tool registry with permissions and secret redaction; one private git worktree per issue, with verification bound to the exact commit. | 8, 9 | Done |
 | 7 | **First usable: run one agent.** From the command line, an agent works on a small task in a local worktree. Checked by two tests: a tool round-trip against the live model API (rung 7), and finishing a task after being killed mid-run with the scripted provider (rung 10). After a crash, a model request whose outcome cannot be confirmed is held for the owner, never sent again blindly. | 7, 10 | Done (CLI `mix ab.agent`) |
-| 8 | **Other agents as workers.** Claude Code, Codex and agy as optional worker plugins with typed results. | 11 | Done (PR #86; `#66` PR #88 unblocks live `ClaudeCode`/`Agy` cwd) |
+| 8 | **Other agents as workers.** Claude Code, Codex and agy as optional worker plugins with typed results. | 11 | Done |
 | 9 | **GitHub.** Pull requests, checks and comments; merge only at the reviewed head commit. | 12 | Done |
 | 10 | **Milestone 1: one issue, end to end.** An issue in the ledger becomes a reviewed, merged pull request; the gate decides, and policy approval is needed only for tier C changes. An effect whose outcome cannot be established after a crash (for example an interrupted merge) is held for the owner. Command line only. | 13 | Done (PR #81 merged) |
 | 11 | **Milestone 2: watch and connect.** A local browser console to watch and control runs; agents connect over MCP. | 14 to 17 | Planned (rung 14 parked) |

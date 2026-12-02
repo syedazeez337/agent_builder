@@ -2,15 +2,15 @@ defmodule AB.Tools.Native do
   @moduledoc """
   Built-in native tool implementations for `ab_tools`.
 
-  Provides `read_file`, `search`, `edit_file`, and `create_file`, all
+  Provides `read_file`, `search`, `edit_file`, `create_file`, and `shell`, all
   implementing `AB.Tools.Tool` with JSON Schema Draft 2020-12 input schemas,
   effect classes, and path scope security checks.
   """
 
-  alias AB.Tools.Native.{CreateFile, EditFile, ReadFile, Search}
+  alias AB.Tools.Native.{CreateFile, EditFile, ReadFile, Search, Shell}
   alias AB.Tools.Registry
 
-  @modules [ReadFile, Search, EditFile, CreateFile]
+  @modules [ReadFile, Search, EditFile, CreateFile, Shell]
 
   @doc "Returns the list of all built-in native tool modules."
   @spec modules() :: [module()]

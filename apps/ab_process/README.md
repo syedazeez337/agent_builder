@@ -138,14 +138,6 @@ nesting; worker-level assignment failures return `{:error, :job_object_failed}`.
   that forbids nested jobs, helper startup fails with `JOB_FAILED` (reported as
   `:job_object_unavailable` at guardian boot or `:job_object_failed` per worker)
   with no fallback.
-- **Oversized lease shards during recovery (issue #50).** The guardian recovery
-  scan reads a whole shard directory before applying its cursor. A shard with an
-  extreme number of retained leases can exceed the scan heap cap and stall
-  recovery of later shards.
-- **Stalled task supervisor during admission (issue #50).** While
-  `AB.Process.Tasks` is stalled, `AB.Process.Admissions` cannot act on existing
-  starter deadlines until the task supervisor resumes. Callers still time out on
-  their own deadlines, and unacknowledged workers expire without launching.
 - **Caller killed before sending an admission request.** A kill between the
   slot increment and the request send can strand one slot until Admissions
   restarts. Once the request is sent, Admissions releases its slot on dequeue

@@ -379,7 +379,7 @@ defmodule AB.Process.Guardian do
 
   def handle_info(:orphan_sweep, state), do: {:noreply, %{state | orphan_sweep_timer: nil}}
 
-  def handle_info({ref, result}, %{session_scan_task: {ref, _}} = state) do
+  def handle_info({ref, result}, %{session_scan_task: {ref, _, _}} = state) do
     Process.demonitor(ref, [:flush])
     state = %{state | session_scan_task: nil}
 
@@ -395,11 +395,23 @@ defmodule AB.Process.Guardian do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _, _}, %{session_scan_task: {ref, _}} = state) do
+  def handle_info(
+        {:DOWN, ref, :process, _, _},
+        %{session_scan_task: {ref, _, shard_tracker}} = state
+      ) do
+    crashed_idx = :atomics.get(shard_tracker, 1)
+
+    next_cursor =
+      if crashed_idx >= 0 and crashed_idx < length(@hex_shards) do
+        crashed_idx |> then(&Enum.at(@hex_shards, &1)) |> advance_cursor_past_shard()
+      else
+        advance_cursor_past_shard(state.session_sweep_cursor)
+      end
+
     state = %{
       state
       | session_scan_task: nil,
-        session_sweep_cursor: advance_cursor_past_shard(state.session_sweep_cursor)
+        session_sweep_cursor: next_cursor
     }
 
     {:noreply, maybe_schedule_sweep(state)}
@@ -644,13 +656,19 @@ defmodule AB.Process.Guardian do
       skip_ids =
         MapSet.new(live_workers ++ Map.keys(state.in_flight_reaps) ++ state.pending_reaps)
 
+      shard_tracker = :atomics.new(1, signed: true)
+      :atomics.put(shard_tracker, 1, -1)
+
       case Task.Supervisor.start_child(AB.Process.Tasks, fn ->
              Process.flag(:max_heap_size, %{size: max_heap, kill: true, error_logger: false})
              Process.set_label(:ab_process_session_scan)
 
              receive do
                {:run, ref} ->
-                 send(owner, {ref, scan_orphaned_leases(dir, skip_ids, cursor, limit)})
+                 send(
+                   owner,
+                   {ref, scan_orphaned_leases(dir, skip_ids, cursor, limit, shard_tracker)}
+                 )
              after
                2_000 -> :ok
              end
@@ -658,7 +676,7 @@ defmodule AB.Process.Guardian do
         {:ok, pid} ->
           ref = Process.monitor(pid)
           send(pid, {:run, ref})
-          %{state | session_scan_task: {ref, pid}}
+          %{state | session_scan_task: {ref, pid, shard_tracker}}
 
         {:error, _reason} ->
           state
@@ -670,7 +688,7 @@ defmodule AB.Process.Guardian do
 
   defp start_session_scan(state), do: state
 
-  defp scan_orphaned_leases(dir, skip_ids, cursor, limit) do
+  defp scan_orphaned_leases(dir, skip_ids, cursor, limit, shard_tracker) do
     plan = shard_scan_plan(cursor)
 
     {batch, last_error} =
@@ -680,6 +698,8 @@ defmodule AB.Process.Guardian do
         if need <= 0 do
           {:halt, {acc, err}}
         else
+          :atomics.put(shard_tracker, 1, String.to_integer(shard, 16))
+
           case scan_shard(dir, shard, mode, cursor, skip_ids, need) do
             {:ok, found} -> {:cont, {acc ++ found, err}}
             {:error, reason} -> {:cont, {acc, err || reason}}
@@ -694,12 +714,20 @@ defmodule AB.Process.Guardian do
     end
   end
 
+  @shard_end String.duplicate("f", 30)
+
   defp shard_scan_plan(nil), do: Enum.map(@hex_shards, &{&1, :all})
 
-  defp shard_scan_plan(<<start_shard::binary-size(2), _rest::binary>>) do
+  defp shard_scan_plan(<<start_shard::binary-size(2), rest::binary>>) do
     {before, from_start} = Enum.split_while(@hex_shards, &(&1 < start_shard))
 
     case from_start do
+      [^start_shard | after_start] when rest == @shard_end ->
+        # After an oversized-shard crash, scan every other shard without
+        # touching start_shard in the same task so orphans in later shards
+        # are reaped even when fewer than `limit` exist.
+        Enum.map(after_start, &{&1, :all}) ++ Enum.map(before, &{&1, :all})
+
       [^start_shard | after_start] ->
         [{start_shard, :after}] ++
           Enum.map(after_start, &{&1, :all}) ++
@@ -899,7 +927,7 @@ defmodule AB.Process.Guardian do
 
   defp cancel_session_scan(%{session_scan_task: nil} = state), do: state
 
-  defp cancel_session_scan(%{session_scan_task: {ref, _pid}} = state) do
+  defp cancel_session_scan(%{session_scan_task: {ref, _pid, _tracker}} = state) do
     Process.demonitor(ref, [:flush])
     %{state | session_scan_task: nil}
   end

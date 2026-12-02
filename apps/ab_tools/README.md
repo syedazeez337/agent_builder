@@ -120,10 +120,6 @@ deterministic test doubles for downstream rungs.
       file cannot be read or changed after `git grep` ran.
     * The pure-Elixir walker relies on OTP's `:file.list_dir/1` before applying
       its entry budget.
-  * **Deferred `shell` tool**: the native `shell` tool is deferred to a
-    follow-up issue because cross-platform execution without a shell wrapper
-    requires `ab_process` support for setting a child working directory and
-    providing an allowlisted/clean child environment on Windows.
 * **Test double scale**: `AB.Tools.Testing.Script` retains all queued steps and
   recorded calls in memory; use it for unit and integration tests, not
   prolonged soak runs.
@@ -156,3 +152,9 @@ Register all built-in native tools with `AB.Tools.Native.register_all/1`
 * `AB.Tools.Native.CreateFile` (`"create_file"`, `:write`) - creates a new file
   strictly via `AB.Platform.Files.write_new/2` (temp file, flush, exclusive
   link), refusing if the path already exists and never exposing a partial file.
+* `AB.Tools.Native.Shell` (`"shell"`, `:shell`, untrusted) - executes an
+  executable directly via `AB.Platform.Executable` and `AB.Process` (no shell
+  wrapper) inside a symlink-verified `cwd` with `env_mode: :clean`, pre-launch
+  credential rejection across `command`, `args`, `stdin`, and `env`, bounded
+  output with secret redaction, confirmed exit status reporting, and
+  `{:error, {:unknown_effect, reason}}` on interruption or hard output overflow.

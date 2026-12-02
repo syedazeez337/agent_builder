@@ -299,7 +299,8 @@ defmodule AB.Harness.External do
            AB.Process.start(launch,
              timeout: brief.timeout_ms,
              format: :lines,
-             stdin: :close
+             stdin: :close,
+             cwd: brief.worktree
            ) do
       emit_event(brief.on_event, Event.new(:started, plugin_id, brief.id))
       state = new_state(plugin_id, brief, plugin_version)

@@ -35,25 +35,7 @@ defmodule AB.Harness.Plugins.ClaudeCode do
 
   @impl true
   def execute(%Brief{} = brief, opts \\ []) do
-    if Keyword.has_key?(opts, :recorded_stream) do
-      External.run(id(), brief, @default_cmd, build_args(brief), &parse_line/2, opts)
-    else
-      # AB.Process does not yet accept a working directory (`cwd`); refuse live
-      # launches until rung 2 cwd support lands so Claude Code never edits the
-      # wrong worktree.
-      AB.Harness.Result.build(%{
-        plugin: id(),
-        status: :failed,
-        run_id: brief.id,
-        issue_id: brief.issue_id,
-        summary: "live claude_code execution requires AB.Process cwd support",
-        error: %{
-          "code" => "cwd_not_supported",
-          "message" => "live claude_code launch refused until AB.Process supports :cwd",
-          "retryable" => false
-        }
-      })
-    end
+    External.run(id(), brief, @default_cmd, build_args(brief), &parse_line/2, opts)
   end
 
   @doc "Builds the argument list for `claude` (no shell strings)."
