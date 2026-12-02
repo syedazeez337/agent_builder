@@ -86,6 +86,7 @@ defmodule AB.Process.Admissions do
 
     max_in_flight = Keyword.get(opts, :max_in_flight, @max_in_flight)
     tasks = Keyword.get(opts, :tasks, AB.Process.Tasks)
+    launchers = Keyword.get(opts, :launchers, AB.Process.AdmissionLaunchers)
     children = Keyword.get(opts, :children, AB.Process.Children)
     stat_cwd = Keyword.get(opts, :stat_cwd, &stat_cwd/1)
 
@@ -94,8 +95,10 @@ defmodule AB.Process.Admissions do
        table: table,
        queue_counter: queue_counter,
        in_flight: %{},
+       monitors: %{},
        max_in_flight: max_in_flight,
        tasks: tasks,
+       launchers: launchers,
        children: children,
        stat_cwd: stat_cwd
      }}
@@ -104,7 +107,7 @@ defmodule AB.Process.Admissions do
   @impl true
   def handle_call(
         {:start_admission, caller, token, session, deadline, opts},
-        _from,
+        from,
         %{in_flight: in_flight, max_in_flight: max_in_flight} = state
       ) do
     :atomics.sub(state.queue_counter, 1, 1)
@@ -121,23 +124,50 @@ defmodule AB.Process.Admissions do
         :ets.insert(state.table, {token, 0})
         cwd = Keyword.get(opts, :cwd)
         stat_fn = Keyword.get(opts, :stat_cwd, state.stat_cwd)
+        ref = make_ref()
+        owner = self()
+        tasks = state.tasks
+        children = state.children
 
-        case start_starter_task(
-               state.tasks,
-               caller,
-               token,
-               session,
-               deadline,
-               state.children,
-               cwd,
-               stat_fn
-             ) do
-          {:ok, pid} ->
-            ref = Process.monitor(pid)
+        # Launch Task.Supervisor.start_child/2 asynchronously under a dedicated
+        # launcher supervisor so a stalled AB.Process.Tasks never blocks
+        # Admissions from enforcing deadlines on starters it already owns.
+        case start_launcher_task(state.launchers, fn ->
+               result =
+                 start_starter_task(
+                   tasks,
+                   caller,
+                   token,
+                   session,
+                   deadline,
+                   children,
+                   cwd,
+                   stat_fn
+                 )
+
+               send(owner, {:launcher_result, ref, result})
+             end) do
+          {:ok, launcher_pid} ->
+            launcher_ref = Process.monitor(launcher_pid)
             remaining = max(deadline - System.monotonic_time(:millisecond), 0)
             timer = Process.send_after(self(), {:starter_timeout, ref}, remaining)
-            in_flight = Map.put(in_flight, ref, {pid, token, timer})
-            {:reply, {:ok, pid}, %{state | in_flight: in_flight}}
+
+            entry = %{
+              from: from,
+              launcher_pid: launcher_pid,
+              launcher_ref: launcher_ref,
+              pid: nil,
+              task_ref: nil,
+              token: token,
+              timer: timer
+            }
+
+            {:noreply,
+             %{
+               state
+               | in_flight: Map.put(in_flight, ref, entry),
+                 monitors: Map.put(state.monitors, launcher_ref, {:launcher, ref})
+             }}
 
           {:error, :max_children} ->
             :ets.delete(state.table, token)
@@ -151,31 +181,135 @@ defmodule AB.Process.Admissions do
   end
 
   @impl true
-  def handle_info({:starter_timeout, ref}, state) do
+  def handle_info({:launcher_result, ref, {:ok, starter_pid}}, state) do
     case Map.get(state.in_flight, ref) do
-      {pid, token, _timer} ->
-        cancel(token)
-        Process.exit(pid, :kill)
-        {:noreply, state}
+      %{from: from, launcher_ref: lref} = entry when not is_nil(from) ->
+        Process.demonitor(lref, [:flush])
+        task_ref = Process.monitor(starter_pid)
+        GenServer.reply(from, {:ok, starter_pid})
 
-      nil ->
+        updated = %{
+          entry
+          | from: nil,
+            launcher_pid: nil,
+            launcher_ref: nil,
+            pid: starter_pid,
+            task_ref: task_ref
+        }
+
+        monitors =
+          state.monitors
+          |> Map.delete(lref)
+          |> Map.put(task_ref, {:starter, ref})
+
+        {:noreply,
+         %{state | in_flight: Map.put(state.in_flight, ref, updated), monitors: monitors}}
+
+      _ ->
+        Process.exit(starter_pid, :kill)
         {:noreply, state}
     end
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+  def handle_info({:launcher_result, ref, {:error, reason}}, state) do
     case Map.pop(state.in_flight, ref) do
-      {{_pid, token, timer}, in_flight} ->
-        _ = Process.cancel_timer(timer, async: true, info: false)
-        :ets.delete(state.table, token)
-        {:noreply, %{state | in_flight: in_flight}}
+      {%{from: from} = entry, in_flight} ->
+        state = cleanup_entry(state, entry, in_flight)
+
+        if from do
+          reply =
+            if reason == :max_children, do: {:error, :overloaded}, else: {:error, :unavailable}
+
+          GenServer.reply(from, reply)
+        end
+
+        {:noreply, state}
 
       {nil, _in_flight} ->
         {:noreply, state}
     end
   end
 
+  def handle_info({:starter_timeout, ref}, state) do
+    case Map.get(state.in_flight, ref) do
+      %{pid: pid, launcher_pid: lpid, from: from, token: token} = entry ->
+        cancel(token)
+        if from, do: GenServer.reply(from, {:error, :admission_timeout})
+        if is_pid(lpid), do: Process.exit(lpid, :kill)
+        if is_pid(pid), do: Process.exit(pid, :kill)
+
+        if is_pid(pid) do
+          {:noreply, %{state | in_flight: Map.put(state.in_flight, ref, %{entry | from: nil})}}
+        else
+          {_, in_flight} = Map.pop(state.in_flight, ref)
+          {:noreply, cleanup_entry(state, entry, in_flight)}
+        end
+
+      nil ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:DOWN, mon_ref, :process, _pid, _reason}, state) do
+    case Map.pop(state.monitors, mon_ref) do
+      {{:launcher, ref}, monitors} ->
+        state = %{state | monitors: monitors}
+
+        case Map.pop(state.in_flight, ref) do
+          {%{from: from} = entry, in_flight} ->
+            if from, do: GenServer.reply(from, {:error, :unavailable})
+            {:noreply, cleanup_entry(state, %{entry | launcher_ref: nil}, in_flight)}
+
+          {nil, _in_flight} ->
+            {:noreply, state}
+        end
+
+      {{:starter, ref}, monitors} ->
+        state = %{state | monitors: monitors}
+
+        case Map.pop(state.in_flight, ref) do
+          {entry, in_flight} when not is_nil(entry) ->
+            {:noreply, cleanup_entry(state, %{entry | task_ref: nil}, in_flight)}
+
+          {nil, _in_flight} ->
+            {:noreply, state}
+        end
+
+      {nil, _monitors} ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
+
+  defp cleanup_entry(state, entry, in_flight) do
+    _ = Process.cancel_timer(entry.timer, async: true, info: false)
+    :ets.delete(state.table, entry.token)
+
+    monitors =
+      state.monitors
+      |> maybe_demonitor(entry.launcher_ref)
+      |> maybe_demonitor(entry.task_ref)
+
+    %{state | in_flight: in_flight, monitors: monitors}
+  end
+
+  defp maybe_demonitor(monitors, nil), do: monitors
+
+  defp maybe_demonitor(monitors, ref) do
+    Process.demonitor(ref, [:flush])
+    Map.delete(monitors, ref)
+  end
+
+  defp start_launcher_task(launchers, fun) do
+    Task.Supervisor.start_child(launchers, fn ->
+      Process.flag(:max_heap_size, %{size: 500_000, kill: true, error_logger: false})
+      Process.set_label(:ab_process_admit_launcher)
+      fun.()
+    end)
+  catch
+    :exit, _reason -> {:error, :unavailable}
+  end
 
   defp resolve_server(pid) when is_pid(pid), do: pid
   defp resolve_server(name) when is_atom(name), do: Process.whereis(name)

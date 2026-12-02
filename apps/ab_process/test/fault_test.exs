@@ -955,6 +955,16 @@ defmodule AB.Process.FaultTest do
       assert_receive {:DOWN, ^ref, :process, ^job, _}, 3_000
     end
 
+    wait_until(
+      fn ->
+        DynamicSupervisor.count_children(AB.Process.Children).active == 0 and
+          map_size(:sys.get_state(Admissions, 2_000).in_flight) == 0 and
+          map_size(:sys.get_state(Guardian, 2_000).workers) == 0 and
+          map_size(:sys.get_state(Guardian, 2_000).in_flight_reaps) == 0
+      end,
+      15_000
+    )
+
     assert {:ok, job} = Runner.start(TestFixture.elixir("IO.puts(43)"))
     assert Runner.next(job, 15_000) == {:ok, {:line, "43"}}
     assert Runner.next(job, 15_000) == {:ok, {:exit, 0}}
@@ -1281,6 +1291,62 @@ defmodule AB.Process.FaultTest do
     assert {:ok, job} = Runner.start(TestFixture.elixir("IO.puts(88)"))
     assert Runner.next(job, 12_000) == {:ok, {:line, "88"}}
     assert Runner.next(job, 12_000) == {:ok, {:exit, 0}}
+  end
+
+  test "a stalled task supervisor does not delay existing starter deadlines in Admissions" do
+    children_pid = Process.whereis(AB.Process.Children)
+    tasks_pid = Process.whereis(AB.Process.Tasks)
+    assert is_pid(children_pid)
+    assert is_pid(tasks_pid)
+
+    assert {:ok, session} = Guardian.session()
+
+    :sys.suspend(children_pid)
+
+    on_exit(fn ->
+      try do
+        :sys.resume(children_pid, 2_000)
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    t1 = make_ref()
+    d1 = System.monotonic_time(:millisecond) + 250
+    assert {:ok, s1} = Admissions.start_admission(self(), t1, session, d1, 2_000)
+    s1_ref = Process.monitor(s1)
+
+    :sys.suspend(tasks_pid)
+
+    on_exit(fn ->
+      try do
+        :sys.resume(tasks_pid, 2_000)
+      catch
+        _, _ -> :ok
+      end
+    end)
+
+    caller2 =
+      Task.async(fn ->
+        t2 = make_ref()
+        d2 = System.monotonic_time(:millisecond) + 600
+        Admissions.start_admission(self(), t2, session, d2, 2_000)
+      end)
+
+    # S1 must still be killed promptly at its ~250ms deadline despite stalled AB.Process.Tasks.
+    assert_receive {:DOWN, ^s1_ref, :process, ^s1, :killed}, 1_000
+    assert Admissions.cancelled?(t1)
+    assert {:error, :admission_timeout} = Task.await(caller2, 3_000)
+
+    :sys.resume(tasks_pid, 2_000)
+    :sys.resume(children_pid, 2_000)
+
+    wait_until(
+      fn ->
+        map_size(:sys.get_state(Admissions, 2_000).in_flight) == 0
+      end,
+      5_000
+    )
   end
 
   @tag :tmp_dir

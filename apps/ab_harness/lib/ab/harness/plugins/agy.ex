@@ -35,25 +35,7 @@ defmodule AB.Harness.Plugins.Agy do
 
   @impl true
   def execute(%Brief{} = brief, opts \\ []) do
-    if Keyword.has_key?(opts, :recorded_stream) do
-      External.run(id(), brief, @default_cmd, build_args(brief), &parse_line/2, opts)
-    else
-      # AB.Process does not yet accept a working directory (`cwd`); refuse live
-      # launches until rung 2 cwd support lands so agy never edits the wrong
-      # worktree.
-      AB.Harness.Result.build(%{
-        plugin: id(),
-        status: :failed,
-        run_id: brief.id,
-        issue_id: brief.issue_id,
-        summary: "live agy execution requires AB.Process cwd support",
-        error: %{
-          "code" => "cwd_not_supported",
-          "message" => "live agy launch refused until AB.Process supports :cwd",
-          "retryable" => false
-        }
-      })
-    end
+    External.run(id(), brief, @default_cmd, build_args(brief), &parse_line/2, opts)
   end
 
   @doc "Builds the argument list for `agy` (no shell strings)."

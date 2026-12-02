@@ -207,13 +207,28 @@ defmodule AB.Harness.ExternalPluginsTest do
                Agy.build_args(brief)
     end
 
-    test "ClaudeCode and Agy refuse live launch until AB.Process supports cwd", %{tmp_dir: wt} do
-      for plugin <- [:claude_code, :agy] do
-        assert {:ok, %Result{status: :failed, error: %{"code" => "cwd_not_supported"}} = res} =
-                 Harness.run(plugin, %{task: "Edit file", worktree: wt})
+    test "External.run starts live processes in brief.worktree", %{tmp_dir: wt} do
+      sub = Path.join(wt, "nested_wt")
+      File.mkdir_p!(sub)
+      File.write!(Path.join(sub, "cwd_marker.txt"), "inside-nested-wt")
+      {:ok, brief} = Harness.Brief.new(task: "cwd check", worktree: sub, timeout_ms: 20_000)
 
-        assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
-      end
+      args = [
+        "-noshell",
+        "-eval",
+        ~S|{ok, Bin} = file:read_file("cwd_marker.txt"), io:format("{\"type\":\"result\",\"summary\":\"~s\"}~n", [Bin]), init:stop().|
+      ]
+
+      assert {:ok, %Result{status: :completed, report: %{"summary" => "inside-nested-wt"}} = res} =
+               Harness.External.run(
+                 "agy",
+                 brief,
+                 "erl",
+                 args,
+                 &Agy.parse_line/2
+               )
+
+      assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
     end
 
     test "External.run executes a real OS child process with timeout_ms > 60s and survives quiet chunks",

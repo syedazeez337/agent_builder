@@ -765,6 +765,104 @@ defmodule AB.Process.GuardianTest do
 
   @tag :native_process
   @tag :tmp_dir
+  test "an oversized shard that exceeds scan_max_heap_size does not starve orphans in later shards",
+       %{tmp_dir: root} do
+    tag = make_ref()
+    :ok = :telemetry.attach(tag, [:ab, :process, :guardian], &__MODULE__.report/4, self())
+    on_exit(fn -> :telemetry.detach(tag) end)
+
+    {listener, port_num} = TestFixture.listen()
+    on_exit(fn -> :gen_tcp.close(listener) end)
+
+    script = """
+    :ok = :io.setopts(:standard_io, encoding: :latin1)
+    {:ok, s} = :gen_tcp.connect({127, 0, 0, 1}, #{port_num}, [:binary, active: false, packet: :line], 10_000)
+    IO.binwrite("READY\\n")
+
+    loop = fn loop ->
+      case IO.gets("") do
+        line when is_binary(line) ->
+          case String.trim_trailing(line) do
+            "REAP " <> reap_id ->
+              for path <-
+                    Path.wildcard(Path.join([#{inspect(root)}, "s-*", "*", "r-" <> reap_id])) do
+                File.rm(path)
+              end
+
+              IO.binwrite("REAPED " <> reap_id <> " ok\\n")
+              :ok = :gen_tcp.send(s, "REAP " <> reap_id <> "\\n")
+              loop.(loop)
+
+            _ ->
+              :ok
+          end
+
+        _ ->
+          :ok
+      end
+    end
+
+    loop.(loop)
+    """
+
+    launch = TestFixture.elixir(script)
+
+    guardian =
+      start_supervised!(
+        {Guardian,
+         name: nil,
+         root: {:ok, root},
+         helper: {:ok, :fixture},
+         scan_max_heap_size: 15_000,
+         sweep_min: 60_000,
+         sweep_max: 60_000,
+         orphan_sweep_interval: 60_000,
+         open: fn :fixture, "guardian", _, _ ->
+           {:ok, TestFixture.port(launch, line: 8192)}
+         end}
+      )
+
+    assert {:ok, conn} = :gen_tcp.accept(listener, 10_000)
+    on_exit(fn -> :gen_tcp.close(conn) end)
+    assert_receive {:ready, ^guardian}, 10_000
+    assert {:ok, %{dir: session_dir}} = Guardian.session(guardian)
+
+    shard00 = Path.join(session_dir, "00")
+    shard01 = Path.join(session_dir, "01")
+    File.mkdir_p!(shard00)
+    File.mkdir_p!(shard01)
+
+    # Populate shard 00 with enough entries to blow the 15,000-word scan heap cap.
+    for i <- 1..800 do
+      hex = i |> Integer.to_string(16) |> String.downcase() |> String.pad_leading(30, "0")
+      File.write!(Path.join(shard00, "r-00" <> hex), "9999999\nold\nhelper\n")
+    end
+
+    orphan_01 = "01" <> String.duplicate("a", 30)
+    File.write!(Transport.lease_path(session_dir, orphan_01), "9999999\nold\nhelper\n")
+
+    idle_state? = &(map_size(&1.in_flight_reaps) == 0 and is_nil(&1.session_scan_task))
+
+    # First sweep crashes on oversized shard 00 and advances cursor past 00.
+    send(guardian, :orphan_sweep)
+
+    state_after_crash =
+      wait_for_state(guardian, fn s ->
+        idle_state?.(s) and is_binary(s.session_sweep_cursor) and
+          String.starts_with?(s.session_sweep_cursor, "00")
+      end)
+
+    assert state_after_crash.session_sweep_cursor == "00" <> String.duplicate("f", 30)
+
+    # Second sweep skips shard 00's :after phase and immediately reaps shard 01.
+    send(guardian, :orphan_sweep)
+    assert recv_reap_id(conn) == orphan_01
+    assert_receive {:reap_recovered, ^guardian}, 2_000
+    refute File.exists?(Transport.lease_path(session_dir, orphan_01))
+  end
+
+  @tag :native_process
+  @tag :tmp_dir
   test "a stale command timeout queued behind REAPED does not stop a healthy guardian", %{
     tmp_dir: root
   } do
