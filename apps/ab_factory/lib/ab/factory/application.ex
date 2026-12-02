@@ -21,24 +21,6 @@ defmodule AB.Factory.Application do
   @doc false
   @spec start_registry() :: Supervisor.on_start()
   def start_registry do
-    opts = [keys: :unique, name: AB.Factory.Registry]
-
-    case Registry.start_link(opts) do
-      {:error, {:shutdown, {:failed_to_start_child, _, {:already_started, pid}}}} = error ->
-        # A killed Registry can lose its name before its partition exits.
-        # Wait for that partition instead of spending the restart budget.
-        ref = Process.monitor(pid)
-
-        receive do
-          {:DOWN, ^ref, :process, ^pid, _} -> Registry.start_link(opts)
-        after
-          1_000 ->
-            Process.demonitor(ref, [:flush])
-            error
-        end
-
-      result ->
-        result
-    end
+    AB.Platform.start_registry(keys: :unique, name: AB.Factory.Registry)
   end
 end

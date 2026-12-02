@@ -504,24 +504,18 @@ defmodule AB.Workspace.Worktrees do
       if remaining(git) == 0, do: {:error, :timeout}, else: action.()
     end
 
-    if AB.Platform.os_family() == :windows do
-      Retry.run(
-        attempt,
-        [:eacces, :ebusy],
-        3,
-        10,
-        fn delay -> Clock.sleep(git.clock, min(delay, remaining(git))) end,
-        fn reason, number, delay ->
-          :telemetry.execute(
-            [:ab, :workspace, :remove_retry],
-            %{attempt: number, delay_ms: delay},
-            %{reason: reason}
-          )
-        end
-      )
-    else
-      attempt.()
-    end
+    Retry.windows_fs(attempt,
+      retries: 3,
+      delay_ms: 10,
+      sleep: fn delay -> Clock.sleep(git.clock, min(delay, remaining(git))) end,
+      notify: fn reason, number, delay ->
+        :telemetry.execute(
+          [:ab, :workspace, :remove_retry],
+          %{attempt: number, delay_ms: delay},
+          %{reason: reason}
+        )
+      end
+    )
   end
 
   defp remaining(%{deadline: nil, timeout: timeout}), do: timeout

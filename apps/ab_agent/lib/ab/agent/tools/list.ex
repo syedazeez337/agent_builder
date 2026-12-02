@@ -3,7 +3,6 @@ defmodule AB.Agent.Tools.List do
   @behaviour AB.Tools.Tool
 
   alias AB.Agent.Files
-  alias AB.Agent.Tools.Read
 
   @impl true
   def name, do: "list_files"
@@ -14,7 +13,14 @@ defmodule AB.Agent.Tools.List do
   @impl true
   def path_fields, do: ["path"]
   @impl true
-  def input_schema, do: Read.input_schema()
+  def input_schema do
+    %{
+      "type" => "object",
+      "properties" => %{"path" => %{"type" => "string", "maxLength" => 512, "minLength" => 1}},
+      "required" => ["path"],
+      "additionalProperties" => false
+    }
+  end
 
   @impl true
   def call(%{"path" => path}, context, _deadline) do

@@ -141,24 +141,7 @@ defmodule AB.Journal.Disk do
     end
   end
 
-  defp registry_key(path) do
-    case AB.Platform.os_family() do
-      :windows ->
-        {:ok, :string.casefold(path) |> IO.iodata_to_binary()}
-
-      :macos ->
-        # PlatformPath.equal?/3 does not expose a key. Use its Unicode
-        # comparison order before normalizing the registry path.
-        path
-        |> String.normalize(:nfd)
-        |> :string.casefold()
-        |> String.normalize(:nfc)
-        |> PlatformPath.normalize()
-
-      _other ->
-        {:ok, path}
-    end
-  end
+  defp registry_key(path), do: PlatformPath.case_key(path)
 
   defp start_writer(options, deadline) do
     Children.start(

@@ -3,7 +3,6 @@ defmodule AB.Agent.Tools.Write do
   @behaviour AB.Tools.Tool
 
   alias AB.Agent.Files
-  alias AB.Agent.Tools.Read
 
   @impl true
   def name, do: "write_file"
@@ -15,9 +14,15 @@ defmodule AB.Agent.Tools.Write do
   def path_fields, do: ["path"]
   @impl true
   def input_schema do
-    Read.input_schema()
-    |> put_in(["properties", "content"], %{"type" => "string", "maxLength" => 1500})
-    |> Map.put("required", ["path", "content"])
+    %{
+      "type" => "object",
+      "properties" => %{
+        "path" => %{"type" => "string", "maxLength" => 512, "minLength" => 1},
+        "content" => %{"type" => "string", "maxLength" => 1500}
+      },
+      "required" => ["path", "content"],
+      "additionalProperties" => false
+    }
   end
 
   @impl true

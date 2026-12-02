@@ -28,6 +28,26 @@ defmodule AB.Platform.Retry do
     attempt(action, reasons, retries, delay_ms, {sleep, notify}, 1)
   end
 
+  @doc """
+  Runs a filesystem action with bounded retries on Windows transient lock
+  errors (`:eacces`, `:ebusy`) and executes it once on Unix hosts.
+  """
+  @spec windows_fs((-> result), keyword()) :: result when result: var
+  def windows_fs(action, opts \\ []) when is_function(action, 0) and is_list(opts) do
+    os = Keyword.get(opts, :os, AB.Platform.os_family())
+
+    if os == :windows do
+      reasons = Keyword.get(opts, :reasons, [:eacces, :ebusy])
+      retries = Keyword.get(opts, :retries, 4)
+      delay_ms = Keyword.get(opts, :delay_ms, 10)
+      sleep = Keyword.get(opts, :sleep, &:timer.sleep/1)
+      notify = Keyword.get(opts, :notify, fn _reason, _attempt, _delay -> :ok end)
+      run(action, reasons, retries, delay_ms, sleep, notify)
+    else
+      action.()
+    end
+  end
+
   defp attempt(action, reasons, retries, delay_ms, {sleep, notify} = callbacks, number) do
     case action.() do
       {:error, reason} = result when number <= retries ->

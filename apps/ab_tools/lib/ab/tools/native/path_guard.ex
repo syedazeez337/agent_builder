@@ -189,19 +189,15 @@ defmodule AB.Tools.Native.PathGuard do
 
   defp retry_fs(action, operation, opts) do
     os = Keyword.get(opts, :os, Platform.os_family())
-    default_retries = if os == :windows, do: @windows_retries, else: 0
-    retries = Keyword.get(opts, :retries, default_retries)
-    delay_ms = Keyword.get(opts, :delay_ms, @windows_delay_ms)
-    sleep = Keyword.get(opts, :sleep, &:timer.sleep/1)
+    reasons = if operation == :read_open, do: [:enoent, :eacces, :ebusy], else: [:eacces, :ebusy]
 
-    reasons =
-      case {os, operation} do
-        {:windows, :read_open} -> [:enoent, :eacces, :ebusy]
-        {:windows, _other} -> [:eacces, :ebusy]
-        {_unix, _other} -> []
-      end
-
-    Retry.run(action, reasons, retries, delay_ms, sleep, fn _reason, _attempt, _delay -> :ok end)
+    Retry.windows_fs(action,
+      os: os,
+      reasons: reasons,
+      retries: Keyword.get(opts, :retries, @windows_retries),
+      delay_ms: Keyword.get(opts, :delay_ms, @windows_delay_ms),
+      sleep: Keyword.get(opts, :sleep, &:timer.sleep/1)
+    )
   end
 
   defp normalize_input_path(path) do
