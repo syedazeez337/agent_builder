@@ -13,14 +13,20 @@ defmodule AB.Factory.Gate do
   @spec evaluate(String.t(), String.t(), Receipt.t(), map(), String.t() | nil) ::
           {:ok, :ready_to_merge | :held_for_owner} | {:error, term()}
   def evaluate(tier, head, receipt, review, owner_head) when tier in ["A", "B", "C"] do
-    with :ok <- Receipt.validate(receipt, head),
-         %{"verdict" => "approve", "head" => ^head, "policy" => @version} <- review do
-      if tier == "C" and owner_head != head,
-        do: {:ok, :held_for_owner},
-        else: {:ok, :ready_to_merge}
-    else
-      {:error, _} = error -> error
-      _ -> {:error, :invalid_review}
+    case Receipt.validate(receipt, head) do
+      :ok ->
+        case review do
+          %{"verdict" => "approve", "head" => ^head, "policy" => @version} ->
+            if tier == "C" and owner_head != head,
+              do: {:ok, :held_for_owner},
+              else: {:ok, :ready_to_merge}
+
+          _ ->
+            {:error, :invalid_review}
+        end
+
+      {:error, _} = error ->
+        error
     end
   end
 

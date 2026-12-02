@@ -54,3 +54,51 @@ jobs:
       - name: Release smoke test (start, readiness over RPC, stop)
         shell: pwsh
         run: ./scripts/release-smoke.ps1 -Path "${{ runner.temp }}/agent_builder-release"
+
+  lean-verify:
+    name: lean-verify (ubuntu-latest)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Erlang/OTP and Elixir
+        uses: actions/cache@v4
+        with:
+          path: ~/.elixir-install/installs
+          key: beam-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/setup-beam.*') }}
+
+      - name: Install Erlang/OTP and Elixir
+        run: sh ./scripts/setup-beam.sh
+
+      - name: Cache Elan and Lean toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}
+
+      - name: Install Elan and Lean toolchain
+        run: |
+          if ! command -v elan >/dev/null 2>&1 && [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain "$(cat lean-toolchain)"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      - name: Cache dependency sources (lean)
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mix.lock', 'lean-toolchain', 'scripts/setup-beam.*') }}
+
+      - run: mix deps.get
+
+      - name: Native-code audit
+        run: mix ab.audit_native
+
+      - name: Verify Lean 4 proofs
+        env:
+          MIX_ENV: lean
+        run: mix test.lean
