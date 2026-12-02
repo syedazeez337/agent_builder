@@ -12,9 +12,13 @@ defmodule AB.Workspace.Git.Parser do
 
   @spec oid?(term()) :: boolean()
   def oid?(value) when is_binary(value) and byte_size(value) in [40, 64],
-    do: Regex.match?(~r/\A[0-9a-f]+\z/, value)
+    do: hex_lower?(value)
 
   def oid?(_value), do: false
+
+  defp hex_lower?(<<>>), do: true
+  defp hex_lower?(<<c, rest::binary>>) when c in ?0..?9 or c in ?a..?f, do: hex_lower?(rest)
+  defp hex_lower?(_), do: false
 
   @spec oid(binary()) :: {:ok, binary()} | {:error, :invalid_git_output}
   def oid(output) do

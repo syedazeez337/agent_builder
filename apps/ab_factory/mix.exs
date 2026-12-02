@@ -11,6 +11,7 @@ defmodule AB.Factory.MixProject do
       lockfile: "../../mix.lock",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
+      test_paths: if(Mix.env() == :lean, do: ["laws"], else: ["test"]),
       deps: [
         {:ab_agent, in_umbrella: true},
         {:ab_data, in_umbrella: true},
@@ -24,7 +25,8 @@ defmodule AB.Factory.MixProject do
         {:ab_tools, in_umbrella: true},
         {:ab_workspace, in_umbrella: true},
         {:telemetry, "~> 1.3", manager: :mix, override: true},
-        {:stream_data, "~> 1.2", only: :test}
+        {:stream_data, "~> 1.2", only: :test},
+        {:lynx, "~> 0.2", only: :lean}
       ]
     ]
   end

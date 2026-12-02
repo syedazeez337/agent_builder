@@ -36,23 +36,32 @@ defmodule AB.Workspace.Receipt do
   @doc "Accepts a passing receipt only for the supplied commit."
   @spec validate(term(), term()) ::
           :ok | {:error, :invalid_receipt | :receipt_commit_mismatch | :verification_failed}
-  def validate(receipt, commit) do
+  def validate(%__MODULE__{commit: receipt_commit, result: result} = receipt, commit) do
     cond do
       not valid?(receipt) or not Parser.oid?(commit) -> {:error, :invalid_receipt}
-      receipt.commit != commit -> {:error, :receipt_commit_mismatch}
-      receipt.result != :passed -> {:error, :verification_failed}
+      receipt_commit != commit -> {:error, :receipt_commit_mismatch}
+      result != :passed -> {:error, :verification_failed}
       true -> :ok
     end
   end
 
+  def validate(_receipt, _commit), do: {:error, :invalid_receipt}
+
   defp valid?(%__MODULE__{commit: commit, checks: checks, result: result, time: time})
        when length(checks) in 1..64 and result in [:passed, :failed] and is_integer(time) do
-    Parser.oid?(commit) and
-      Enum.all?(checks, fn check ->
-        is_binary(check) and byte_size(check) in 1..256 and String.valid?(check) and
-          not String.contains?(check, <<0>>)
-      end)
+    Parser.oid?(commit) and valid_checks?(checks)
   end
 
   defp valid?(_receipt), do: false
+
+  defp valid_checks?([]), do: true
+
+  defp valid_checks?([check | rest]) do
+    is_binary(check) and byte_size(check) >= 1 and byte_size(check) <= 256 and
+      valid_utf8_no_null?(check) and valid_checks?(rest)
+  end
+
+  defp valid_utf8_no_null?(<<>>), do: true
+  defp valid_utf8_no_null?(<<c::utf8, rest::binary>>) when c != 0, do: valid_utf8_no_null?(rest)
+  defp valid_utf8_no_null?(_), do: false
 end
