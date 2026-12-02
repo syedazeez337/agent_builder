@@ -6,7 +6,15 @@ defmodule AB.Agent.Engine do
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
 
-  @tools [AB.Agent.Tools.Read, AB.Agent.Tools.Write, AB.Agent.Tools.List]
+  @tools [
+    AB.Tools.Native.ReadFile,
+    AB.Tools.Native.Search,
+    AB.Tools.Native.EditFile,
+    AB.Tools.Native.CreateFile,
+    AB.Tools.Native.Shell,
+    AB.Agent.Tools.Write,
+    AB.Agent.Tools.List
+  ]
   @tool_names Enum.map(@tools, & &1.name())
   @reasons %{
     completed: {:completed, "The model finished."},
@@ -157,16 +165,19 @@ defmodule AB.Agent.Engine do
     with {:ok, context} <- context(store, snapshot, runtime),
          {:ok, tools} <- definitions(kind, context),
          {:ok, intent, seq} <- Store.intent(store, operation) do
-      timeout = min(60_000, Clock.remaining(runtime.clock, deadline))
+      turn_timeout = snapshot["limits"]["turn_timeout_ms"] || 180_000
+      timeout = min(turn_timeout, Clock.remaining(runtime.clock, deadline))
 
       if timeout == 0 do
         record_model(store, intent, :failed, finish(snapshot, :deadline))
       else
+        max_output = snapshot["limits"]["max_output_tokens"] || 16_384
+
         request = %Request{
           model: snapshot["model"],
           messages: messages(snapshot, kind),
           tools: tools,
-          max_tokens: min(4096, snapshot["limits"]["max_tokens"] - snapshot["tokens"])
+          max_tokens: min(max_output, snapshot["limits"]["max_tokens"] - snapshot["tokens"])
         }
 
         outcome =
@@ -293,8 +304,10 @@ defmodule AB.Agent.Engine do
   end
 
   defp apply_summary(snapshot, stop, content) do
-    if stop in [:end_turn, :stop_sequence] and content != [] and Enum.all?(content, &is_binary/1) do
-      text = Enum.join(content)
+    texts = Enum.filter(content, &is_binary/1)
+
+    if stop in [:end_turn, :stop_sequence, :max_tokens] and texts != [] do
+      text = Enum.join(texts)
 
       if byte_size(text) <= 16_384 do
         snapshot
@@ -454,8 +467,27 @@ defmodule AB.Agent.Engine do
   defp recover_tool(store, snapshot, %{intent: nil}, result) do
     case result do
       {:error, {:journal_error, _}} -> {:error, :journal_unavailable}
+      {:error, reason} -> save(store, add_tool_result(snapshot, format_rejection(reason)))
       _ -> save(store, add_tool_result(snapshot, "Tool rejected."))
     end
+  end
+
+  defp recover_tool(
+         store,
+         snapshot,
+         %{outcome: %{status: :succeeded}},
+         {:ok, %AB.Tools.Result{output: output}}
+       ) do
+    save(store, add_tool_result(snapshot, format_live_output(output)))
+  end
+
+  defp recover_tool(
+         store,
+         snapshot,
+         %{outcome: %{status: :failed}},
+         {:error, {:tool_failed, err, _}}
+       ) do
+    save(store, add_tool_result(snapshot, format_live_error(err)))
   end
 
   defp recover_tool(store, snapshot, projection, _),
@@ -470,15 +502,68 @@ defmodule AB.Agent.Engine do
     |> Map.update!("groups", &List.update_at(&1, -1, fn group -> group ++ [message] end))
   end
 
-  defp tool_text(%{status: :succeeded, details: %{"output" => output} = details})
-       when is_binary(output) do
+  defp format_live_output(%Untrusted{} = envelope) do
+    text =
+      if is_binary(envelope.content),
+        do: envelope.content,
+        else: JSON.encode!(envelope.content)
+
+    Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
+  end
+
+  defp format_live_output(output) when is_binary(output), do: output
+  defp format_live_output(output), do: JSON.encode!(output)
+
+  defp format_live_error(%Untrusted{} = envelope) do
+    text = format_error_value(Redact.redact(envelope.content, Options.secrets()))
+    "Tool error: " <> Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
+  end
+
+  defp format_live_error(other) do
+    "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()))
+  end
+
+  defp format_error_value(value) when is_binary(value), do: value
+  defp format_error_value(value) when is_atom(value), do: Atom.to_string(value)
+
+  defp format_error_value(value) when is_map(value) or is_list(value) do
+    JSON.encode!(value)
+  rescue
+    _ -> inspect(value, limit: 20, printable_limit: 512)
+  end
+
+  defp format_error_value(value), do: inspect(value, limit: 20, printable_limit: 512)
+
+  defp format_rejection(reason) do
+    safe = Redact.redact(reason, Options.secrets())
+    "Tool rejected: " <> inspect(safe, limit: 20, printable_limit: 512)
+  end
+
+  defp tool_text(%{status: :succeeded, details: %{"output" => output} = details}) do
+    text = if is_binary(output), do: output, else: JSON.encode!(output)
+
     case details do
       %{"trust" => "untrusted", "source" => source, "nonce" => nonce} ->
-        Untrusted.to_prompt_text(%Untrusted{source: source, nonce: nonce, content: output})
+        Untrusted.to_prompt_text(%Untrusted{source: source, nonce: nonce, content: text})
 
       _ ->
-        output
+        text
     end
+  end
+
+  defp tool_text(%{status: :failed, details: %{"error" => error} = details}) do
+    text = format_error_value(Redact.redact(error, Options.secrets()))
+
+    body =
+      case details do
+        %{"trust" => "untrusted", "source" => source, "nonce" => nonce} ->
+          Untrusted.to_prompt_text(%Untrusted{source: source, nonce: nonce, content: text})
+
+        _ ->
+          text
+      end
+
+    "Tool error: " <> body
   end
 
   defp tool_text(_), do: "Tool did not return a usable result."
@@ -486,7 +571,12 @@ defmodule AB.Agent.Engine do
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
 
-    with {:ok, role} <- Policy.role(:worker, allowed_tools: @tool_names, path_scopes: [path]),
+    with {:ok, role} <-
+           Policy.role(:worker,
+             allowed_tools: @tool_names,
+             allowed_effects: [:read, :write, :shell],
+             path_scopes: [path]
+           ),
          {:ok, actor} <- Policy.new_actor(store.run.id, role),
          {:ok, context} <-
            Context.new(

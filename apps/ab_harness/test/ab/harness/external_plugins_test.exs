@@ -71,7 +71,7 @@ defmodule AB.Harness.ExternalPluginsTest do
     } do
       empty_dir = make_fake_bin(root, [])
       infos = Harness.discover_all(path: empty_dir)
-      assert length(infos) == 4
+      assert length(infos) == 5
       native = Enum.find(infos, &(&1.id == "native"))
       assert native.available?
 
@@ -205,6 +205,69 @@ defmodule AB.Harness.ExternalPluginsTest do
 
       assert ["-p", _, "--output-format", "stream-json", "--mode", "plan", "--model", "test-m"] =
                Agy.build_args(brief)
+
+      assert ["run", "--format", "json", "--dir", ^wt, "-m", "test-m", _] =
+               AB.Harness.Plugins.OpenCode.build_args(brief)
+
+      {:ok, build_brief} =
+        Harness.Brief.new(
+          task: "Fix bug",
+          worktree: wt,
+          mode: :build,
+          config: %{model: "opencode/big-pickle"}
+        )
+
+      assert [
+               "run",
+               "--format",
+               "json",
+               "--dir",
+               ^wt,
+               "--auto",
+               "-m",
+               "opencode/big-pickle",
+               "Fix bug"
+             ] =
+               AB.Harness.Plugins.OpenCode.build_args(build_brief)
+    end
+
+    test "OpenCode parses recorded JSONL stream and resolves both :opencode and \"opencode\"", %{
+      tmp_dir: wt
+    } do
+      assert {:ok, AB.Harness.Plugins.OpenCode} = Harness.resolve_plugin(:opencode)
+      assert {:ok, AB.Harness.Plugins.OpenCode} = Harness.resolve_plugin("opencode")
+
+      ok_stream = [
+        ~s({"type":"step_start","sessionID":"ses_123"}),
+        ~s({"type":"tool_use","part":{"id":"t1","tool":"edit"}}),
+        ~s({"type":"text","part":{"text":"Fixed issue #76."}}),
+        ~s({"type":"step_finish","part":{"reason":"stop","tokens":{"input":100,"output":25}}})
+      ]
+
+      assert {:ok, %Result{status: :completed, session_id: "ses_123", usage: usage} = res} =
+               Harness.run(:opencode, %{task: "Fix bug", worktree: wt},
+                 recorded_stream: ok_stream,
+                 exit_code: 0
+               )
+
+      assert res.report["summary"] == "Fixed issue #76."
+      assert usage["input_tokens"] == 100
+      assert usage["output_tokens"] == 25
+      assert {:ok, _} = Contracts.validate_plugin_result(res.contract)
+
+      err_stream = [
+        ~s({"type":"step_start","sessionID":"ses_err"}),
+        ~s({"type":"error","error":{"message":"provider unavailable"}})
+      ]
+
+      assert {:ok, %Result{status: :failed, error: %{"code" => "opencode_error"}} = fail_res} =
+               Harness.run("opencode", %{task: "Fix bug", worktree: wt},
+                 recorded_stream: err_stream,
+                 exit_code: 1
+               )
+
+      assert fail_res.error["message"] == "provider unavailable"
+      assert {:ok, _} = Contracts.validate_plugin_result(fail_res.contract)
     end
 
     test "External.run starts live processes in brief.worktree", %{tmp_dir: wt} do

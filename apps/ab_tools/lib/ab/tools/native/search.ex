@@ -56,6 +56,7 @@ defmodule AB.Tools.Native.Search do
   @credential_vars [
     "NUMES_API_KEY",
     "CROWLLM_API_KEY",
+    "OPENROUTER_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
@@ -159,9 +160,19 @@ defmodule AB.Tools.Native.Search do
       max_walk_entries: max_walk_entries(context)
     }
 
-    with :ok <- check_deadline(context.clock, deadline),
-         {:ok, canonical_dir} <- PathGuard.verify_directory(path, context) do
-      run_search(canonical_dir, opts, context, deadline)
+    with :ok <- check_deadline(context.clock, deadline) do
+      case PathGuard.verify_directory(path, context) do
+        {:ok, canonical_dir} ->
+          run_search(canonical_dir, opts, context, deadline)
+
+        {:error, :enotdir} when is_binary(query) ->
+          with {:ok, canonical_file, _stat} <- PathGuard.verify_existing_file(path, context) do
+            run_single_file_search(canonical_file, opts, context, deadline)
+          end
+
+        {:error, _reason} = error ->
+          error
+      end
     end
   end
 
@@ -666,6 +677,37 @@ defmodule AB.Tools.Native.Search do
         {:error, _reason} = error ->
           error
       end
+    end
+  end
+
+  defp run_single_file_search(file_path, opts, context, deadline) do
+    with {:ok, matcher} <-
+           compile_matcher(opts.query, opts.fixed_strings?, opts.case_insensitive?) do
+      display = PathGuard.display_path(file_path, context.worktree)
+
+      state = %{
+        matcher: matcher,
+        context: context,
+        clock: context.clock,
+        deadline: deadline,
+        max_results: opts.max_results,
+        max_walk_entries: 1,
+        visited: 1,
+        result_count: 0,
+        truncated?: false,
+        results: []
+      }
+
+      final_state = grep_file(file_path, display, state)
+
+      {:ok,
+       %{
+         "backend" => "walker",
+         "mode" => "grep",
+         "path" => display,
+         "matches" => Enum.reverse(final_state.results),
+         "truncated" => final_state.truncated?
+       }}
     end
   end
 
