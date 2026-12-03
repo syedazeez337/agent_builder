@@ -31,7 +31,8 @@ defmodule AB.Provider.OpenAICompatible do
        base_url: "https://openrouter.ai/api/v1",
        api_key_env: "OPENROUTER_API_KEY",
        model: model,
-       include_usage: true
+       include_usage: true,
+       send_session_id: true
      ]}
   end
 
@@ -55,6 +56,7 @@ defmodule AB.Provider.OpenAICompatible do
     if is_nil(key) or HTTP.valid_key?(key) do
       with {:ok, endpoint} <- endpoint(opts),
            {:ok, effort} <- effort(request, opts),
+           {:ok, session_headers} <- session_headers(endpoint, opts),
            include_usage when is_boolean(include_usage) <- Keyword.get(opts, :include_usage, true),
            max_tokens_field when max_tokens_field in ["max_tokens", "max_completion_tokens"] <-
              Keyword.get(opts, :max_tokens_field, "max_completion_tokens") do
@@ -76,6 +78,7 @@ defmodule AB.Provider.OpenAICompatible do
             else: Map.put(payload, "tools", Enum.map(request.tools, &tool/1))
 
         headers = [{"content-type", "application/json"}, {"accept", "text/event-stream"}]
+        headers = session_headers ++ headers
         headers = if key, do: [{"authorization", "Bearer " <> key} | headers], else: headers
 
         {:ok, [url: endpoint, headers: headers], Map.merge(payload, effort)}
@@ -107,6 +110,42 @@ defmodule AB.Provider.OpenAICompatible do
   end
 
   defp chat_url(_), do: HTTP.invalid(:invalid_endpoint)
+
+  defp session_headers(endpoint, opts) do
+    case Keyword.get(opts, :session_id) do
+      nil ->
+        {:ok, []}
+
+      session_id when is_binary(session_id) ->
+        if valid_session_id?(session_id) do
+          if Keyword.get(opts, :send_session_id, false) or openrouter_endpoint?(endpoint),
+            do: {:ok, [{"x-session-id", session_id}]},
+            else: {:ok, []}
+        else
+          HTTP.invalid(:invalid_chat_options)
+        end
+
+      _ ->
+        HTTP.invalid(:invalid_chat_options)
+    end
+  end
+
+  defp valid_session_id?(id) do
+    byte_size(id) in 1..128 and not String.match?(id, ~r/[\x00-\x1F\x7F]/)
+  end
+
+  defp openrouter_endpoint?(endpoint) when is_binary(endpoint) do
+    case URI.new(endpoint) do
+      {:ok, %URI{host: host}} when is_binary(host) ->
+        down = String.downcase(host)
+        down == "openrouter.ai" or String.ends_with?(down, ".openrouter.ai")
+
+      _ ->
+        false
+    end
+  end
+
+  defp openrouter_endpoint?(_), do: false
 
   defp effort(%{reasoning_effort: nil}, _opts), do: {:ok, %{}}
 

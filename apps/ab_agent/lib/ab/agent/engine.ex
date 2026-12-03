@@ -182,7 +182,13 @@ defmodule AB.Agent.Engine do
 
         outcome =
           with {:ok, adapter, options} <-
-                 Options.provider(snapshot, runtime, timeout, event_callback(runtime)) do
+                 Options.provider(
+                   snapshot,
+                   runtime,
+                   timeout,
+                   event_callback(runtime),
+                   store.run.id
+                 ) do
             adapter.turn(request, options)
           end
 
@@ -252,7 +258,7 @@ defmodule AB.Agent.Engine do
       case response.usage do
         %Usage{} = usage ->
           {usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
-             usage.cache_write_tokens, usage.cost_nano_usd}
+             usage.cache_write_tokens, usage_cost_nano_usd(usage)}
 
         nil ->
           {estimate([wire(request.messages), response.content]), nil}
@@ -495,24 +501,151 @@ defmodule AB.Agent.Engine do
 
   defp add_tool_result(snapshot, text) do
     [call | pending] = snapshot["pending"]
-    message = ["tool_result", call["id"], text]
+
+    final_text =
+      if pending == [],
+        do: text <> "\n" <> turn_meter(snapshot),
+        else: text
+
+    message = ["tool_result", call["id"], final_text]
 
     snapshot
     |> Map.put("pending", pending)
     |> Map.update!("groups", &List.update_at(&1, -1, fn group -> group ++ [message] end))
   end
 
-  defp format_live_output(%Untrusted{} = envelope) do
-    text =
-      if is_binary(envelope.content),
-        do: envelope.content,
-        else: JSON.encode!(envelope.content)
+  defp usage_cost_nano_usd(%Usage{cost_nano_usd: cost}) when is_integer(cost), do: cost
 
+  defp usage_cost_nano_usd(%Usage{provider_reported_cost: cost})
+       when is_number(cost) and cost >= 0 do
+    round(cost * 1_000_000_000)
+  end
+
+  defp usage_cost_nano_usd(_), do: nil
+
+  defp turn_meter(snapshot) do
+    turns = snapshot["turns"] || 0
+    max_turns = get_in(snapshot, ["limits", "max_turns"]) || 0
+    ctx_limit = get_in(snapshot, ["limits", "context_tokens"]) || 0
+    ctx_est = estimate([snapshot["base"], snapshot["summary"], snapshot["groups"]])
+    tokens = snapshot["tokens"] || 0
+
+    cost_part =
+      case snapshot["cost"] do
+        c when is_integer(c) and c > 0 ->
+          " | cost $" <> :erlang.float_to_binary(c / 1_000_000_000, decimals: 4)
+
+        _ ->
+          ""
+      end
+
+    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)} | tokens #{format_k(tokens)}#{cost_part}]"
+  end
+
+  defp format_k(n) when is_integer(n) and n >= 1_000,
+    do: "#{Float.round(n / 1_000, 1)}k"
+
+  defp format_k(n) when is_integer(n), do: Integer.to_string(n)
+  defp format_k(_), do: "0"
+
+  defp format_live_output(%Untrusted{} = envelope) do
+    text = format_tool_payload(envelope.content)
     Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
   end
 
-  defp format_live_output(output) when is_binary(output), do: output
-  defp format_live_output(output), do: JSON.encode!(output)
+  defp format_live_output(output), do: format_tool_payload(output)
+
+  defp format_tool_payload(output) when is_binary(output),
+    do: middle_truncate(output, 16_000, 8_000, 6_000)
+
+  defp format_tool_payload(%{
+         "path" => path,
+         "snapshot" => snapshot,
+         "content" => content,
+         "start_line" => start_line,
+         "end_line" => end_line,
+         "total_lines" => total_lines
+       })
+       when is_binary(path) and is_binary(snapshot) and is_binary(content) do
+    body =
+      middle_truncate(
+        content,
+        20_000,
+        10_000,
+        8_000,
+        "use start_line/end_line to read specific lines"
+      )
+
+    "path: #{path} (lines #{start_line}-#{end_line}/#{total_lines}, snapshot: #{snapshot})\n" <>
+      body
+  end
+
+  defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output})
+       when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
+    body = middle_truncate(output, 12_000, 4_000, 6_000)
+    "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
+  end
+
+  defp format_tool_payload(%{"matches" => matches} = map) when is_list(matches) do
+    lines =
+      Enum.map(matches, fn
+        %{"path" => p, "line" => l, "text" => t} -> "#{p}:#{l}: #{t}"
+        other -> JSON.encode!(other)
+      end)
+
+    truncated_note = if Map.get(map, "truncated"), do: "\n[search truncated]", else: ""
+    text = Enum.join(lines, "\n") <> truncated_note
+    middle_truncate(text, 12_000, 6_000, 4_000)
+  end
+
+  defp format_tool_payload(output),
+    do: output |> JSON.encode!() |> middle_truncate(16_000, 8_000, 6_000)
+
+  defp middle_truncate(text, max_bytes, head_bytes, tail_bytes, hint \\ nil)
+
+  defp middle_truncate(text, max_bytes, _head_bytes, _tail_bytes, _hint)
+       when byte_size(text) <= max_bytes do
+    text
+  end
+
+  defp middle_truncate(text, _max_bytes, head_bytes, tail_bytes, hint) do
+    omitted = byte_size(text) - head_bytes - tail_bytes
+    head = utf8_prefix(text, head_bytes)
+    tail = utf8_suffix(text, tail_bytes)
+    suffix = if hint, do: "; " <> hint, else: ""
+    head <> "\n...[truncated #{omitted} bytes#{suffix}]...\n" <> tail
+  end
+
+  defp utf8_prefix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+
+  defp utf8_prefix(bin, max_bytes) do
+    slice = binary_part(bin, 0, max_bytes)
+    trim_incomplete_utf8_tail(slice)
+  end
+
+  defp trim_incomplete_utf8_tail(bin) do
+    if String.valid?(bin) or byte_size(bin) == 0 do
+      bin
+    else
+      trim_incomplete_utf8_tail(binary_part(bin, 0, byte_size(bin) - 1))
+    end
+  end
+
+  defp utf8_suffix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+
+  defp utf8_suffix(bin, max_bytes) do
+    start = byte_size(bin) - max_bytes
+    slice = binary_part(bin, start, max_bytes)
+    trim_incomplete_utf8_head(slice)
+  end
+
+  defp trim_incomplete_utf8_head(bin) do
+    if String.valid?(bin) or byte_size(bin) == 0 do
+      bin
+    else
+      trim_incomplete_utf8_head(binary_part(bin, 1, byte_size(bin) - 1))
+    end
+  end
 
   defp format_live_error(%Untrusted{} = envelope) do
     text = format_error_value(Redact.redact(envelope.content, Options.secrets()))
@@ -540,7 +673,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp tool_text(%{status: :succeeded, details: %{"output" => output} = details}) do
-    text = if is_binary(output), do: output, else: JSON.encode!(output)
+    text = format_tool_payload(output)
 
     case details do
       %{"trust" => "untrusted", "source" => source, "nonce" => nonce} ->

@@ -146,13 +146,15 @@ defmodule AB.Agent.Options do
     end
   end
 
-  def provider(%{"provider" => "failover"} = snapshot, runtime, timeout, callback) do
+  def provider(snapshot, runtime, timeout, callback, session_id \\ nil)
+
+  def provider(%{"provider" => "failover"} = snapshot, runtime, timeout, callback, session_id) do
     models = snapshot["failover_models"]
     deadline = Clock.monotonic_time(runtime.clock) + timeout
 
     configured =
       for {name, _, _} <- @gateways, Map.has_key?(models, name) do
-        target(name, models[name], runtime)
+        target(name, models[name], runtime, session_id)
       end
 
     retry_429? = length(configured) == 1
@@ -181,11 +183,16 @@ defmodule AB.Agent.Options do
     {:ok, Failover, opts}
   end
 
-  def provider(snapshot, runtime, timeout, callback) do
+  def provider(snapshot, runtime, timeout, callback, session_id) do
     {adapter, preset} = preset(snapshot["provider"], runtime)
 
+    base =
+      if is_binary(session_id) and snapshot["provider"] == "openai_compatible",
+        do: Keyword.put(preset, :session_id, session_id),
+        else: preset
+
     opts =
-      preset
+      base
       |> Keyword.merge(runtime.provider_options)
       |> Keyword.merge(timeout_ms: max(timeout, 1), on_event: callback)
 
@@ -219,19 +226,24 @@ defmodule AB.Agent.Options do
   defp preset("anthropic", _),
     do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
 
-  defp target("openrouter", model, runtime) do
+  defp target("openrouter", model, runtime, session_id) do
     {OpenAICompatible, opts} = OpenAICompatible.openrouter_target(model)
+
+    opts =
+      if is_binary(session_id),
+        do: Keyword.put(opts, :session_id, session_id),
+        else: opts
 
     if runtime.openrouter_endpoint,
       do: Keyword.put(opts, :endpoint, runtime.openrouter_endpoint),
       else: opts
   end
 
-  defp target("numes", model, runtime) do
+  defp target("numes", model, runtime, _session_id) do
     [name: :numes, model: model, api_key_env: "NUMES_API_KEY", endpoint: runtime.numes_endpoint]
   end
 
-  defp target("crowllm", model, runtime) do
+  defp target("crowllm", model, runtime, _session_id) do
     {OpenAICompatible, opts} = OpenAICompatible.crowllm_target(model)
 
     if runtime.crowllm_endpoint,

@@ -1,0 +1,112 @@
+defmodule AB.Agent.FreehandParityTest do
+  use ExUnit.Case, async: false
+
+  alias AB.Agent
+  alias AB.Agent.Result
+  alias AB.Provider.Usage
+
+  @moduletag :tmp_dir
+
+  defmodule RecordingAdapter do
+    @behaviour AB.Provider
+
+    @impl true
+    def turn(request, opts) do
+      recorder = Keyword.fetch!(opts, :recorder)
+      replies = Keyword.fetch!(opts, :replies)
+
+      index =
+        Elixir.Agent.get_and_update(recorder, fn state ->
+          {length(state), state ++ [request]}
+        end)
+
+      Enum.fetch!(replies, index)
+    end
+  end
+
+  test "converts provider_reported_cost to cost_nano_usd and formats compact tool output with meter",
+       %{tmp_dir: root} do
+    worktree = Path.join(root, "repo")
+    journal_root = Path.join(root, "journal")
+    File.mkdir_p!(worktree)
+
+    big_line = String.duplicate("x", 100) <> "\n"
+    big_content = "HEAD_MARKER\n" <> String.duplicate(big_line, 260) <> "TAIL_MARKER\n"
+    File.write!(Path.join(worktree, "big.txt"), big_content)
+    File.write!(Path.join(worktree, "small.txt"), "hello \"quoted\"\nsecond line\n")
+
+    recorder = start_supervised!({Elixir.Agent, fn -> [] end})
+
+    replies = [
+      {:ok,
+       %AB.Provider.Result{
+         content: [
+           %{"id" => "c1", "tool" => "read_file", "arguments" => %{"path" => "small.txt"}},
+           %{"id" => "c2", "tool" => "read_file", "arguments" => %{"path" => "big.txt"}}
+         ],
+         stop_reason: :tool_use,
+         usage: %Usage{
+           input_tokens: 500,
+           output_tokens: 100,
+           cache_read_tokens: 0,
+           cache_write_tokens: 0,
+           cost_nano_usd: nil,
+           provider_reported_cost: 0.00125
+         },
+         target: :openrouter
+       }},
+      {:ok,
+       %AB.Provider.Result{
+         content: ["All done."],
+         stop_reason: :end_turn,
+         usage: %Usage{
+           input_tokens: 200,
+           output_tokens: 50,
+           cache_read_tokens: 500,
+           cache_write_tokens: 0,
+           cost_nano_usd: nil,
+           provider_reported_cost: 0.0005
+         },
+         target: :openrouter
+       }}
+    ]
+
+    assert {:ok, id, _pid} =
+             Agent.start(
+               root: journal_root,
+               worktree: worktree,
+               task: "Inspect files",
+               provider: :openai_compatible,
+               model: "deepseek/deepseek-v4.1-flash-1017",
+               adapter: RecordingAdapter,
+               provider_options: [recorder: recorder, replies: replies],
+               notify: self()
+             )
+
+    assert_receive {:ab_agent_result, ^id, %Result{} = result}, 10_000
+    assert result.status == :completed
+    assert result.turns == 2
+    assert result.cost_nano_usd == 1_750_000
+
+    [_, second_req] = Elixir.Agent.get(recorder, & &1)
+
+    tool_results =
+      for {:tool_result, call_id, text} <- second_req.messages, into: %{}, do: {call_id, text}
+
+    small_text = Map.fetch!(tool_results, "c1")
+    big_text = Map.fetch!(tool_results, "c2")
+
+    # Compact plain-text header without JSON-escaped quotes/newlines.
+    assert small_text =~ "path: small.txt (lines 1-2/2, snapshot: sha256:"
+    assert small_text =~ ~s(hello "quoted"\nsecond line)
+    # Meter is appended only to the final tool result of the turn (c2, not c1).
+    refute small_text =~ "[meter:"
+
+    # Oversized file is middle-truncated preserving head and tail.
+    assert big_text =~ "HEAD_MARKER"
+    assert big_text =~ "TAIL_MARKER"
+    assert big_text =~ "...[truncated "
+    assert big_text =~ "[meter: turn 1/48 |"
+    assert big_text =~ "cost $0.0013]"
+  end
+end

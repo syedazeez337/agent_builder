@@ -1,0 +1,74 @@
+defmodule AB.Provider.OpenRouterSessionTest do
+  use ExUnit.Case, async: true
+
+  alias AB.HTTPC.TestServer
+  alias AB.Provider.{Error, OpenAICompatible, Request, Result}
+
+  defp sample_request do
+    %Request{
+      model: "deepseek/deepseek-v4.1-flash-1017",
+      messages: [{:user, "hello"}],
+      max_tokens: 32
+    }
+  end
+
+  defp start_capture_server do
+    fixture = File.read!(Path.join(__DIR__, "fixtures/numes_tool_result.sse"))
+    receiver = self()
+
+    start_supervised!(
+      {TestServer,
+       handler: fn request ->
+         send(receiver, {:captured_headers, request.headers})
+         {:stream, 200, [{"content-type", "text/event-stream"}], [{:chunk, fixture}, :done]}
+       end}
+    )
+  end
+
+  test "sends x-session-id header when send_session_id is true and session_id is set" do
+    server = start_capture_server()
+
+    assert {:ok, %Result{}} =
+             OpenAICompatible.turn(sample_request(),
+               base_url: TestServer.info(server).url <> "/api/v1",
+               api_key: "sk-or-v1-test",
+               send_session_id: true,
+               session_id: "01a23a47-6ffa-733f-9906-bba21d1d5703"
+             )
+
+    assert_received {:captured_headers, headers}
+    assert headers["x-session-id"] == "01a23a47-6ffa-733f-9906-bba21d1d5703"
+  end
+
+  test "omits x-session-id header for non-openrouter endpoints when send_session_id is false" do
+    server = start_capture_server()
+
+    assert {:ok, %Result{}} =
+             OpenAICompatible.turn(sample_request(),
+               base_url: TestServer.info(server).url <> "/api/v1",
+               api_key: "sk-numes-test",
+               session_id: "01a23a47-6ffa-733f-9906-bba21d1d5703"
+             )
+
+    assert_received {:captured_headers, headers}
+    refute Map.has_key?(headers, "x-session-id")
+  end
+
+  test "rejects invalid session_id containing control characters fail-closed" do
+    assert {:error, %Error{type: :invalid_request, reason: :invalid_chat_options}} =
+             OpenAICompatible.turn(sample_request(),
+               base_url: "https://openrouter.ai/api/v1",
+               api_key: "sk-or-v1-test",
+               session_id: "bad\r\nheader"
+             )
+  end
+
+  test "rejects empty session_id fail-closed" do
+    assert {:error, %Error{type: :invalid_request, reason: :invalid_chat_options}} =
+             OpenAICompatible.turn(sample_request(),
+               base_url: "https://openrouter.ai/api/v1",
+               api_key: "sk-or-v1-test",
+               session_id: ""
+             )
+  end
+end
