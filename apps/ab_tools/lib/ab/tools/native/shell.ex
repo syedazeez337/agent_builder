@@ -75,7 +75,8 @@ defmodule AB.Tools.Native.Shell do
   @impl AB.Tools.Tool
   def description do
     "Run an executable directly with explicit argv inside a directory in the worktree. " <>
-      "Uses a clean environment and bounded output without a shell interpreter."
+      "Uses a clean environment and bounded output without a shell interpreter. " <>
+      "Optional output_mode (\"head\", \"tail\", \"head_tail\") and filter (case-insensitive substring) bound noisy output."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `shell`."
@@ -109,6 +110,15 @@ defmodule AB.Tools.Native.Shell do
           "type" => "integer",
           "minimum" => 64,
           "maximum" => @max_output_bytes_limit
+        },
+        "output_mode" => %{
+          "type" => "string",
+          "enum" => ["head", "tail", "head_tail"]
+        },
+        "filter" => %{
+          "type" => "string",
+          "minLength" => 1,
+          "maxLength" => 256
         }
       }
     }
@@ -144,16 +154,28 @@ defmodule AB.Tools.Native.Shell do
     raw_env = Map.get(input, "env", %{})
     requested_timeout = Map.get(input, "timeout_ms")
     max_output_bytes = Map.get(input, "max_output_bytes", @default_max_output_bytes)
+    output_mode = Map.get(input, "output_mode", "head")
+    filter = Map.get(input, "filter")
 
     with {:ok, canonical_cwd} <- PathGuard.verify_directory(raw_cwd, context),
          :ok <- validate_no_nul(command, args),
-         :ok <- validate_no_credentials(command, args, stdin, context),
+         :ok <- validate_no_credentials(command, args, stdin, filter, context),
          {:ok, env_list} <- validate_env(raw_env, context),
          {:ok, effective_timeout} <- compute_timeout(context.clock, deadline, requested_timeout),
          {:ok, executable} <- Executable.resolve(command),
          {:ok, launch} <- Executable.prepare(executable, args, stdin) do
       launch = %{launch | env: launch.env ++ env_list}
-      run_process(launch, canonical_cwd, effective_timeout, max_output_bytes, context, deadline)
+
+      run_process(
+        launch,
+        canonical_cwd,
+        effective_timeout,
+        max_output_bytes,
+        output_mode,
+        filter,
+        context,
+        deadline
+      )
     end
   end
 
@@ -165,11 +187,12 @@ defmodule AB.Tools.Native.Shell do
     end
   end
 
-  defp validate_no_credentials(command, args, stdin, context) do
+  defp validate_no_credentials(command, args, stdin, filter, context) do
     cond do
       contains_secret?(command, context) -> {:error, :credential_in_input}
       Enum.any?(args, &contains_secret?(&1, context)) -> {:error, :credential_in_input}
       contains_secret?(stdin, context) -> {:error, :credential_in_input}
+      is_binary(filter) and contains_secret?(filter, context) -> {:error, :credential_in_input}
       true -> :ok
     end
   end
@@ -231,9 +254,22 @@ defmodule AB.Tools.Native.Shell do
     end
   end
 
-  defp run_process(launch, cwd, timeout_ms, max_output_bytes, context, deadline) do
+  defp run_process(
+         launch,
+         cwd,
+         timeout_ms,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         deadline
+       ) do
     hard_limit =
-      min(max(max_output_bytes * 4, max_output_bytes + 65_536), @hard_process_output_bytes)
+      if output_mode != "head" or is_binary(filter) do
+        @hard_process_output_bytes
+      else
+        min(max(max_output_bytes * 4, max_output_bytes + 65_536), @hard_process_output_bytes)
+      end
 
     effective_deadline =
       min(deadline, Clock.monotonic_time(context.clock, :millisecond) + timeout_ms)
@@ -248,7 +284,19 @@ defmodule AB.Tools.Native.Shell do
          ) do
       {:ok, job} ->
         try do
-          drain_job(job, cwd, max_output_bytes, context, effective_deadline, [], 0, 0, false)
+          drain_job(
+            job,
+            cwd,
+            max_output_bytes,
+            output_mode,
+            filter,
+            context,
+            effective_deadline,
+            [],
+            0,
+            0,
+            false
+          )
         after
           _ = AB.Process.cancel(job)
         end
@@ -262,6 +310,8 @@ defmodule AB.Tools.Native.Shell do
          job,
          cwd,
          max_output_bytes,
+         output_mode,
+         filter,
          context,
          deadline,
          chunks,
@@ -280,7 +330,12 @@ defmodule AB.Tools.Native.Shell do
         {:ok, {:data, chunk}} ->
           # Keep a 4 KiB redaction margin past max_output_bytes so secrets or PEM
           # blocks straddling the truncation boundary are redacted before slicing.
-          buffer_limit = min(max_output_bytes + 4_096, @hard_process_output_bytes)
+          # When tail/head_tail/filter is requested, buffer up to the hard ceiling
+          # so trailing failure lines or matching lines are preserved accurately.
+          buffer_limit =
+            if output_mode != "head" or is_binary(filter),
+              do: @hard_process_output_bytes,
+              else: min(max_output_bytes + 4_096, @hard_process_output_bytes)
 
           {next_chunks, next_kept, next_truncated?} =
             append_bounded(chunks, bytes_kept, chunk, buffer_limit, truncated?)
@@ -289,6 +344,8 @@ defmodule AB.Tools.Native.Shell do
             job,
             cwd,
             max_output_bytes,
+            output_mode,
+            filter,
             context,
             deadline,
             next_chunks,
@@ -305,12 +362,15 @@ defmodule AB.Tools.Native.Shell do
             |> sanitize_utf8()
 
           redacted_full = Redact.redact_string(raw_output, context)
+          filtered = apply_line_filter(redacted_full, filter)
 
           {redacted_output, final_truncated?} =
-            truncate_utf8(
-              redacted_full,
+            slice_output(
+              filtered,
               max_output_bytes,
-              truncated? or bytes_kept > max_output_bytes
+              output_mode,
+              truncated? or (is_nil(filter) and bytes_kept > max_output_bytes) or
+                byte_size(filtered) > max_output_bytes
             )
 
           {:ok,
@@ -328,6 +388,8 @@ defmodule AB.Tools.Native.Shell do
             job,
             cwd,
             max_output_bytes,
+            output_mode,
+            filter,
             context,
             deadline,
             chunks,
@@ -339,6 +401,58 @@ defmodule AB.Tools.Native.Shell do
         {:error, reason} ->
           {:error, {:unknown_effect, reason}}
       end
+    end
+  end
+
+  defp apply_line_filter(text, nil), do: text
+
+  defp apply_line_filter(text, filter) when is_binary(filter) do
+    needle = String.downcase(filter)
+
+    text
+    |> String.split("\n")
+    |> Enum.filter(&String.contains?(String.downcase(&1), needle))
+    |> Enum.join("\n")
+  end
+
+  defp slice_output(binary, max_bytes, _mode, truncated?) when byte_size(binary) <= max_bytes do
+    {binary, truncated?}
+  end
+
+  defp slice_output(binary, max_bytes, "tail", _truncated?) do
+    start = byte_size(binary) - max_bytes
+    slice = binary_part(binary, start, max_bytes)
+    {trim_incomplete_utf8_head(slice), true}
+  end
+
+  defp slice_output(binary, max_bytes, "head_tail", _truncated?) do
+    marker = "\n...[truncated]...\n"
+    usable = max(max_bytes - byte_size(marker), 0)
+    head_len = div(usable, 2)
+    tail_len = usable - head_len
+
+    if head_len == 0 or tail_len == 0 do
+      truncate_utf8(binary, max_bytes, true)
+    else
+      head = binary_part(binary, 0, head_len) |> trim_incomplete_utf8()
+
+      tail =
+        binary_part(binary, byte_size(binary) - tail_len, tail_len) |> trim_incomplete_utf8_head()
+
+      {head <> marker <> tail, true}
+    end
+  end
+
+  defp slice_output(binary, max_bytes, _head, truncated?) do
+    truncate_utf8(binary, max_bytes, truncated?)
+  end
+
+  defp trim_incomplete_utf8_head(binary) do
+    if String.valid?(binary) do
+      binary
+    else
+      size = byte_size(binary)
+      if size <= 1, do: "", else: trim_incomplete_utf8_head(binary_part(binary, 1, size - 1))
     end
   end
 

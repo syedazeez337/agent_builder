@@ -15,6 +15,7 @@ defmodule AB.Agent.Tools.DockerNative do
 
   @default_workdir "/app"
   @max_read_bytes 256 * 1024
+  @default_max_file_bytes 2 * 1024 * 1024
 
   @doc "Returns `true` when `AB_DOCKER_CONTAINER` is set to a non-empty container name."
   @spec enabled?() :: boolean()
@@ -76,6 +77,8 @@ defmodule AB.Agent.Tools.DockerNative do
       stdin = Keyword.get(opts, :stdin)
       timeout_ms = Keyword.get(opts, :timeout_ms, 120_000)
       max_output_bytes = Keyword.get(opts, :max_output_bytes, @max_read_bytes)
+      output_mode = Keyword.get(opts, :output_mode)
+      filter = Keyword.get(opts, :filter)
 
       env_flags =
         Enum.flat_map(env, fn {k, v} -> ["-e", "#{k}=#{v}"] end)
@@ -94,8 +97,77 @@ defmodule AB.Agent.Tools.DockerNative do
           "max_output_bytes" => max_output_bytes
         }
         |> maybe_put("stdin", stdin)
+        |> maybe_put("output_mode", output_mode)
+        |> maybe_put("filter", filter)
 
       Shell.call(input, context, deadline)
+    end
+  end
+
+  @doc """
+  Copies `container_path` to a temporary host file via `docker cp` and reads its
+  exact, unredacted raw bytes up to `max_bytes`.
+
+  Rejects directories (`:eisdir`) and files larger than `max_bytes`
+  (`:file_too_large`) so reads and edits never silently operate on truncated or
+  redacted stdout prefixes.
+  """
+  @spec read_bytes(Context.t(), AB.Tools.Tool.deadline_ms(), String.t(), pos_integer()) ::
+          {:ok, binary()} | {:error, term()}
+  def read_bytes(
+        %Context{} = context,
+        deadline,
+        container_path,
+        max_bytes \\ @default_max_file_bytes
+      )
+      when is_binary(container_path) and is_integer(max_bytes) and max_bytes > 0 do
+    with {:ok, container, _wd} <- target(),
+         {:ok, docker} <- resolve_docker() do
+      tmp_name = "ab_docker_read_#{System.unique_integer([:positive, :monotonic])}"
+      tmp_path = Path.join(System.tmp_dir!(), tmp_name)
+
+      try do
+        case Shell.call(
+               %{
+                 "command" => docker,
+                 "args" => ["cp", "#{container}:#{container_path}", tmp_path],
+                 "cwd" => context.worktree,
+                 "timeout_ms" => 30_000
+               },
+               context,
+               deadline
+             ) do
+          {:ok, %{"exit_code" => 0}} ->
+            read_bounded_temp(tmp_path, max_bytes)
+
+          {:ok, %{"exit_code" => code, "output" => out}} ->
+            {:error, "docker cp failed (exit #{code}): #{String.trim(out)}"}
+
+          {:error, _} = err ->
+            err
+        end
+      after
+        File.rm_rf(tmp_path)
+      end
+    end
+  end
+
+  defp read_bounded_temp(tmp_path, max_bytes) do
+    case File.stat(tmp_path) do
+      {:ok, %File.Stat{type: :directory}} ->
+        {:error, :eisdir}
+
+      {:ok, %File.Stat{type: :regular, size: size}} when size > max_bytes ->
+        {:error, :file_too_large}
+
+      {:ok, %File.Stat{type: :regular}} ->
+        File.read(tmp_path)
+
+      {:ok, _other} ->
+        {:error, :not_regular_file}
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -185,9 +257,8 @@ defmodule AB.Agent.Tools.DockerNative.ReadFile do
     with :ok <- validate_range(start_line, end_line),
          {:ok, _container, workdir} <- DockerNative.target(),
          abs_path = DockerNative.resolve_container_path(raw_path, workdir),
-         {:ok, %{"exit_code" => 0, "output" => bytes}} <-
-           DockerNative.exec(context, deadline, ["cat", "--", abs_path]),
-         true <- String.valid?(bytes) || {:error, :invalid_utf8},
+         {:ok, bytes} <- DockerNative.read_bytes(context, deadline, abs_path),
+         true <- Lines.text_file?(bytes) || {:error, :binary_file},
          redacted = Lines.redact_preserving_lines(bytes, context),
          {:ok, slice} <- Lines.slice(redacted, start_line, end_line) do
       {:ok,
@@ -197,11 +268,9 @@ defmodule AB.Agent.Tools.DockerNative.ReadFile do
          "content" => slice.content,
          "start_line" => slice.start_line,
          "end_line" => slice.end_line,
-         "total_lines" => slice.total_lines
+         "total_lines" => slice.total_lines,
+         "line_ending" => Atom.to_string(Lines.detect_line_ending(bytes))
        }}
-    else
-      {:ok, %{"exit_code" => _, "output" => out}} -> {:error, String.trim(out)}
-      {:error, _} = err -> err
     end
   end
 
@@ -257,18 +326,23 @@ defmodule AB.Agent.Tools.DockerNative.Search do
     end
   end
 
+  @excluded_dirs [".git", "node_modules", "__pycache__", "build", "_build", ".tox", "deps"]
+
   defp run_grep(context, deadline, abs_path, query, input, max_results) do
+    exclude_flags = Enum.map(@excluded_dirs, &"--exclude-dir=#{&1}")
+
     flags =
-      ["-rnI"] ++
+      ["-rnI", "-m", Integer.to_string(max_results + 1)] ++
+        exclude_flags ++
         if(Map.get(input, "fixed_strings", false), do: ["-F"], else: ["-E"]) ++
         if(Map.get(input, "case_insensitive", false), do: ["-i"], else: [])
 
     argv = ["grep"] ++ flags ++ ["--", query, abs_path]
 
     case DockerNative.exec(context, deadline, argv) do
-      {:ok, %{"exit_code" => code, "output" => out}} when code in [0, 1] ->
+      {:ok, %{"exit_code" => code, "output" => out} = res} when code in [0, 1] ->
         lines = out |> String.split("\n", trim: true)
-        truncated = length(lines) > max_results
+        truncated = length(lines) > max_results or Map.get(res, "truncated", false)
 
         matches =
           lines
@@ -305,12 +379,20 @@ defmodule AB.Agent.Tools.DockerNative.Search do
   end
 
   defp run_find(context, deadline, abs_path, max_results) do
-    argv = ["find", abs_path, "-maxdepth", "4", "-type", "f"]
+    prune_expr =
+      @excluded_dirs
+      |> Enum.map(fn dir -> ["-name", dir] end)
+      |> Enum.intersperse(["-o"])
+      |> List.flatten()
+
+    argv =
+      ["find", abs_path, "-maxdepth", "4", "("] ++
+        prune_expr ++ [")", "-prune", "-o", "-type", "f", "-print"]
 
     case DockerNative.exec(context, deadline, argv) do
-      {:ok, %{"exit_code" => code, "output" => out}} when code in [0, 1] ->
+      {:ok, %{"exit_code" => code, "output" => out} = res} when code in [0, 1] ->
         files = out |> String.split("\n", trim: true) |> Enum.sort()
-        truncated = length(files) > max_results
+        truncated = length(files) > max_results or Map.get(res, "truncated", false)
         {:ok, %{"files" => Enum.take(files, max_results), "truncated" => truncated}}
 
       {:ok, %{"output" => out}} ->
@@ -352,55 +434,28 @@ defmodule AB.Agent.Tools.DockerNative.EditFile do
   def call(input, %Context{} = context, deadline) do
     raw_path = Map.fetch!(input, "path")
     snapshot = Map.fetch!(input, "snapshot")
-    new_string = Map.fetch!(input, "new_string")
+    max_bytes = 2 * 1024 * 1024
 
     with {:ok, _container, workdir} <- DockerNative.target(),
          abs_path = DockerNative.resolve_container_path(raw_path, workdir),
-         {:ok, %{"exit_code" => 0, "output" => bytes}} <-
-           DockerNative.exec(context, deadline, ["cat", "--", abs_path]),
-         true <- Lines.snapshot_tag(bytes) == snapshot || {:error, :stale_snapshot},
-         {:ok, updated} <- apply_edit(bytes, input, new_string),
+         {:ok, bytes} <- DockerNative.read_bytes(context, deadline, abs_path, max_bytes),
+         :ok <- Lines.verify_snapshot(bytes, snapshot),
+         true <- Lines.text_file?(bytes) || {:error, :binary_file},
+         {:ok, updated, replacements} <-
+           AB.Tools.Native.EditFile.apply_input(bytes, input, max_bytes),
+         {:ok, recheck} <- DockerNative.read_bytes(context, deadline, abs_path, max_bytes),
+         :ok <- Lines.verify_snapshot(recheck, snapshot),
          :ok <- DockerNative.write_bytes(context, deadline, abs_path, updated) do
       {:ok,
        %{
          "path" => abs_path,
          "snapshot" => Lines.snapshot_tag(updated),
-         "bytes_written" => byte_size(updated)
+         "bytes_written" => byte_size(updated),
+         "replacements" => replacements,
+         "line_ending" => Atom.to_string(Lines.detect_line_ending(updated))
        }}
-    else
-      {:ok, %{"exit_code" => _, "output" => out}} -> {:error, String.trim(out)}
-      {:error, _} = err -> err
     end
   end
-
-  defp apply_edit(bytes, %{"old_string" => old} = input, new_string) when is_binary(old) do
-    replace_all? = Map.get(input, "replace_all", false)
-    count = length(String.split(bytes, old)) - 1
-
-    cond do
-      count == 0 -> {:error, :old_string_not_found}
-      count > 1 and not replace_all? -> {:error, :ambiguous_match}
-      replace_all? -> {:ok, String.replace(bytes, old, new_string)}
-      true -> {:ok, String.replace(bytes, old, new_string, global: false)}
-    end
-  end
-
-  defp apply_edit(bytes, %{"start_line" => s, "end_line" => e}, new_string)
-       when is_integer(s) and is_integer(e) and s <= e do
-    lines = String.split(bytes, "\n")
-    total = length(lines)
-
-    if s < 1 or e > total do
-      {:error, :line_out_of_range}
-    else
-      before = Enum.take(lines, s - 1)
-      after_lines = Enum.drop(lines, e)
-      replacement = if new_string == "", do: [], else: String.split(new_string, "\n")
-      {:ok, Enum.join(before ++ replacement ++ after_lines, "\n")}
-    end
-  end
-
-  defp apply_edit(_, _, _), do: {:error, :invalid_edit_mode}
 end
 
 defmodule AB.Agent.Tools.DockerNative.CreateFile do
@@ -589,7 +644,9 @@ defmodule AB.Agent.Tools.DockerNative.Shell do
              env: Map.get(input, "env", %{}),
              stdin: Map.get(input, "stdin"),
              timeout_ms: Map.get(input, "timeout_ms", 120_000),
-             max_output_bytes: Map.get(input, "max_output_bytes", 64 * 1024)
+             max_output_bytes: Map.get(input, "max_output_bytes", 64 * 1024),
+             output_mode: Map.get(input, "output_mode"),
+             filter: Map.get(input, "filter")
            ) do
       {:ok, Map.put(result, "cwd", container_cwd)}
     end

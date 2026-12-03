@@ -29,6 +29,7 @@ defmodule AB.Agent.Engine do
   ]
   @read_only_tool_names MapSet.new(["read_file", "search", "list_files"])
   @max_parallel_reads 8
+  @dispatch_max_output_bytes 512 * 1024
   @max_transcript_bytes 2 * 1024 * 1024
   @reasons %{
     completed: {:completed, "The model finished."},
@@ -154,7 +155,16 @@ defmodule AB.Agent.Engine do
   end
 
   def result(snapshot, reason) do
-    {status, report} = Map.fetch!(@reasons, reason)
+    {status, base_report} = Map.fetch!(@reasons, reason)
+
+    report =
+      case snapshot["hold_detail"] do
+        detail when is_binary(detail) and detail != "" and reason == :tool_outcome_unknown ->
+          base_report <> " (" <> detail <> ")"
+
+        _ ->
+          base_report
+      end
 
     %Result{
       status: status,
@@ -162,6 +172,8 @@ defmodule AB.Agent.Engine do
       report: report,
       turns: snapshot["turns"] || 0,
       tokens: snapshot["tokens"] || 0,
+      input_tokens: snapshot["input_tokens"] || 0,
+      cache_read_tokens: snapshot["cache_read_tokens"] || 0,
       cost_nano_usd: snapshot["cost"],
       target: snapshot["target"]
     }
@@ -567,7 +579,8 @@ defmodule AB.Agent.Engine do
          true <- Clock.remaining(runtime.clock, deadline) > 0 do
       result =
         AB.Tools.dispatch({store.journal, store.run}, call["tool"], call["arguments"], context,
-          deadline: deadline
+          deadline: deadline,
+          max_output_bytes: @dispatch_max_output_bytes
         )
 
       case result do
@@ -576,7 +589,7 @@ defmodule AB.Agent.Engine do
       end
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
-        recover_tool(store, snapshot, projection, result, call["id"], runtime.clock)
+        recover_tool(store, snapshot, projection, result, call, runtime.clock)
       end
     else
       false -> save(store, finish(snapshot, :deadline))
@@ -584,7 +597,7 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp recover_tool(store, snapshot, %{intent: nil}, result, _call_id, clock) do
+  defp recover_tool(store, snapshot, %{intent: nil}, result, _call, clock) do
     case result do
       {:error, {:journal_error, _}} ->
         {:error, :journal_unavailable}
@@ -608,10 +621,10 @@ defmodule AB.Agent.Engine do
          snapshot,
          %{outcome: %{status: :succeeded}},
          {:ok, %AB.Tools.Result{output: output}},
-         call_id,
+         call,
          clock
        ) do
-    text = format_live_output(output, spillover_opts(store, call_id))
+    text = format_live_output(output, spillover_opts(store, call["id"]))
 
     snapshot
     |> add_tool_result(text, clock)
@@ -624,7 +637,7 @@ defmodule AB.Agent.Engine do
          snapshot,
          %{outcome: %{status: :failed}},
          {:error, {:tool_failed, err, _}},
-         _call_id,
+         _call,
          clock
        ) do
     snapshot
@@ -633,8 +646,43 @@ defmodule AB.Agent.Engine do
     |> then(&save(store, &1))
   end
 
-  defp recover_tool(store, snapshot, projection, _, _call_id, _clock),
-    do: restore(store, snapshot, projection, false)
+  defp recover_tool(store, snapshot, projection, result, call, clock) do
+    if MapSet.member?(@read_only_tool_names, call["tool"]) and recoverable_read_error?(result) do
+      _ = Store.hold_pending(store)
+
+      snapshot
+      |> add_tool_result(format_read_interruption(call["tool"], result), clock)
+      |> maybe_write_transcript(store)
+      |> then(&save(store, &1))
+    else
+      snapshot =
+        case hold_detail(call, result) do
+          nil -> snapshot
+          detail -> Map.put(snapshot, "hold_detail", detail)
+        end
+
+      restore(store, snapshot, projection, false)
+    end
+  end
+
+  defp recoverable_read_error?({:error, {:unknown_effect, _}}), do: true
+  defp recoverable_read_error?({:error, {:interrupted, _, _}}), do: true
+  defp recoverable_read_error?(_), do: false
+
+  defp format_read_interruption(tool, {:error, {:unknown_effect, _}}),
+    do:
+      "Tool error: #{tool} did not complete (output limit or timeout). Narrow the path, range, or query."
+
+  defp format_read_interruption(tool, {:error, {:interrupted, class, _}}),
+    do: "Tool error: #{tool} was interrupted (#{class}). Narrow the path, range, or query."
+
+  defp hold_detail(%{"tool" => tool}, {:error, {:unknown_effect, _intent_id}}),
+    do: "#{tool}: unknown_effect"
+
+  defp hold_detail(%{"tool" => tool}, {:error, {:interrupted, class, _intent_id}}),
+    do: "#{tool}: interrupted (#{class})"
+
+  defp hold_detail(_, _), do: nil
 
   defp add_tool_result(snapshot, text, clock \\ nil) do
     [call | pending] = snapshot["pending"]
@@ -737,9 +785,9 @@ defmodule AB.Agent.Engine do
     body =
       middle_truncate(
         content,
-        20_000,
         10_000,
-        8_000,
+        5_000,
+        4_000,
         "use start_line/end_line to read specific lines",
         opts
       )
@@ -944,6 +992,17 @@ defmodule AB.Agent.Engine do
       end
 
     "Tool error: " <> body
+  end
+
+  defp tool_text(%{
+         status: :succeeded,
+         details: %{"output_truncated" => true} = details
+       }) do
+    tool = Map.get(details, "tool", "tool")
+    bytes = Map.get(details, "output_bytes", "unknown")
+
+    "Tool #{tool} succeeded, but its output (#{bytes} bytes) exceeded the transport limit. " <>
+      "Narrow the command, line range, or use output_mode/filter to inspect the relevant lines."
   end
 
   defp tool_text(_), do: "Tool did not return a usable result."

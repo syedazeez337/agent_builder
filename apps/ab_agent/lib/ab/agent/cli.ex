@@ -12,9 +12,9 @@ defmodule AB.Agent.CLI do
   Complete the task accurately in as few turns and tokens as possible.
 
   Workflow:
-  1. Explore fast (2-4 turns): batch independent read_file, search, and list_files calls in parallel in a single turn (up to 16 per turn). Stop exploring once you have the needed files.
-  2. Implement and test together: batch create_file and edit_file calls when possible. Use create_file for new files only; use edit_file with the snapshot tag returned by read_file or create_file to update existing files.
-  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Verify your solution and stop immediately once all checks pass.
+  1. Explore fast (2-4 turns): batch independent read_file, search, and list_files calls in parallel in a single turn (up to 16 per turn). Use start_line/end_line when inspecting large files.
+  2. Implement cleanly: use create_file for new files and edit_file with the snapshot tag from read_file for existing files. When making multiple edits to the same file, pass them together in edit_file's edits array in one call instead of separate edit_file calls on the same file.
+  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Use shell's output_mode ("tail" or "head_tail") and filter for noisy test or build output. Stop immediately once checks pass.
 
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
@@ -122,6 +122,8 @@ defmodule AB.Agent.CLI do
       "report" => r.report,
       "turns" => r.turns,
       "tokens" => r.tokens,
+      "input_tokens" => r.input_tokens,
+      "cache_read_tokens" => r.cache_read_tokens,
       "cost_nano_usd" => r.cost_nano_usd,
       "cost_usd" => cost_usd,
       "target" => r.target,
