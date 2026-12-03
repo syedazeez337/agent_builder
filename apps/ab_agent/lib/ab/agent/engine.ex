@@ -839,7 +839,8 @@ defmodule AB.Agent.Engine do
     Enum.all?(groups, fn group ->
       is_list(group) and
         Enum.all?(group, fn
-          ["user", text] -> is_binary(text)
+          ["user", text] when is_binary(text) -> true
+          ["user", parts] when is_list(parts) and parts != [] -> true
           ["system", text] -> is_binary(text)
           ["assistant", content] -> is_list(content) and content != []
           ["tool_result", id, text] -> is_binary(id) and id != "" and is_binary(text)

@@ -15,7 +15,7 @@ defmodule AB.Agent.Tools.FreehandExec do
   alias AB.Tools.Native.Shell
 
   @default_timeout_s 120
-  @max_timeout_s 300
+  @max_timeout_s 86_400
 
   @doc "Returns the registered tool name (`\"bash\"`)."
   @spec name() :: String.t()
@@ -27,7 +27,7 @@ defmodule AB.Agent.Tools.FreehandExec do
   @impl AB.Tools.Tool
   def description do
     "Run a command in the worktree (bash -lc on Unix, PowerShell on Windows). " <>
-      "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-300) to override the 120s default."
+      "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `bash`."

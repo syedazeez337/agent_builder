@@ -50,7 +50,11 @@ defmodule AB.Provider.Input do
 
   defp tool?(_), do: false
 
-  defp message?({role, text}) when role in [:system, :user], do: is_binary(text)
+  defp message?({:system, text}), do: is_binary(text)
+  defp message?({:user, text}) when is_binary(text), do: true
+
+  defp message?({:user, [_ | _] = parts}),
+    do: bounded_list?(parts, JSON.default_max_nodes(), &user_part?/1)
 
   defp message?({:assistant, [_ | _] = content}),
     do: bounded_list?(content, JSON.default_max_nodes(), &content?/1)
@@ -58,10 +62,14 @@ defmodule AB.Provider.Input do
   defp message?({:tool_result, id, text}), do: nonempty?(id) and is_binary(text)
   defp message?(_), do: false
 
+  defp user_part?(%{"image_url" => url}), do: nonempty?(url)
+  defp user_part?(text), do: is_binary(text)
+
   defp content?(%{"id" => id, "tool" => tool, "arguments" => arguments}),
     do: nonempty?(id) and nonempty?(tool) and is_map(arguments)
 
   defp content?(%{"reasoning" => text}), do: is_binary(text)
+  defp content?(%{"image_url" => url}), do: nonempty?(url)
 
   defp content?(text), do: is_binary(text)
   defp nonempty?(value), do: is_binary(value) and byte_size(value) > 0

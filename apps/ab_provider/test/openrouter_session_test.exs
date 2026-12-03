@@ -122,4 +122,54 @@ defmodule AB.Provider.OpenRouterSessionTest do
     assert assistant_msg["reasoning_content"] == "think step 1"
     assert assistant_msg["content"] == "final answer"
   end
+
+  test "encodes multimodal user image_url parts for chat completions" do
+    server = start_capture_server()
+    receiver = self()
+
+    fixture = File.read!(Path.join(__DIR__, "fixtures/numes_tool_result.sse"))
+
+    body_server =
+      start_supervised!(
+        {TestServer,
+         handler: fn request ->
+           send(receiver, {:mm_body, request.body})
+           {:stream, 200, [{"content-type", "text/event-stream"}], [{:chunk, fixture}, :done]}
+         end},
+        id: :mm_server
+      )
+
+    _ = server
+
+    req = %Request{
+      model: "deepseek/deepseek-v4.1-flash-1017",
+      messages: [
+        {:user,
+         ["Inspect this screenshot", %{"image_url" => "data:image/png;base64,iVBORw0KGgo="}]}
+      ],
+      max_tokens: 32
+    }
+
+    assert {:ok, %Result{}} =
+             OpenAICompatible.turn(req,
+               base_url: TestServer.info(body_server).url <> "/api/v1",
+               api_key: "sk-or-v1-test"
+             )
+
+    assert_received {:mm_body, raw}
+    decoded = JSON.decode!(raw)
+
+    assert [
+             %{
+               "role" => "user",
+               "content" => [
+                 %{"type" => "text", "text" => "Inspect this screenshot"},
+                 %{
+                   "type" => "image_url",
+                   "image_url" => %{"url" => "data:image/png;base64,iVBORw0KGgo="}
+                 }
+               ]
+             }
+           ] = decoded["messages"]
+  end
 end

@@ -40,6 +40,10 @@ defmodule AgentBuilder.MixProject do
       agent_builder: [
         applications: [ab_policy: :permanent],
         include_executables_for: [:unix, :windows]
+      ],
+      ab_agent: [
+        applications: [ab_agent: :permanent],
+        include_executables_for: [:unix]
       ]
     ]
   end

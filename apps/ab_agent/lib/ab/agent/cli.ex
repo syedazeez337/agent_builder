@@ -1,0 +1,147 @@
+defmodule AB.Agent.CLI do
+  @moduledoc """
+  Headless JSON entrypoint for running `AB.Agent` inside benchmark containers
+  (such as Harbor) from a self-contained OTP release without Mix.
+  """
+
+  alias AB.Agent
+  alias AB.Agent.Result
+
+  @native_prompt """
+  You are a fast, focused software engineering agent working inside a local directory.
+  Complete the task accurately in as few turns and tokens as possible.
+
+  Workflow:
+  1. Explore fast (2-4 turns): batch independent read_file, search, and list_files calls in parallel in a single turn (up to 16 per turn). Stop exploring once you have the needed files.
+  2. Implement and test together: batch create_file and edit_file calls when possible. Use create_file for new files only; use edit_file with the snapshot tag returned by read_file or create_file to update existing files.
+  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Verify your solution and stop immediately once all checks pass.
+
+  A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
+  """
+
+  @freehand_prompt """
+  You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.
+
+  Tool: bash (runs in the working directory; set timeout_s between 1 and 86400 seconds as needed). Combine independent inspection commands with && or pipes. Large outputs are middle-truncated with the full output saved to a file path shown in the notice.
+
+  Your editable context is stored as a JSON transcript under the run directory; if you edit it, your version is what gets sent next. To view an image, add an {"image_url": "data:image/png;base64,..."} part to a user message.
+
+  After each turn, a [meter: ...] line reports turn budget, context size, cache hit rate, tokens, cost, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.
+  """
+
+  @doc """
+  Runs one agent session configured by the JSON file at `config_path` and writes
+  the summary JSON to `config["output_path"]`.
+  """
+  @spec run_json(String.t()) :: :ok
+  def run_json(config_path) when is_binary(config_path) do
+    cfg = config_path |> File.read!() |> JSON.decode!()
+    mode = parse_mode(Map.get(cfg, "mode", "native"))
+    provider = parse_provider(Map.get(cfg, "provider", "failover"))
+    worktree = Map.fetch!(cfg, "worktree")
+    task = Map.fetch!(cfg, "task")
+    root = Map.get(cfg, "root", "/tmp/ab_agent_home")
+    output_path = Map.fetch!(cfg, "output_path")
+    max_turns = Map.get(cfg, "max_turns", 60)
+    wall_ms = Map.get(cfg, "wall_ms", 1_800_000)
+
+    default_prompt =
+      if mode == :freehand, do: String.trim(@freehand_prompt), else: String.trim(@native_prompt)
+
+    system_prompt = Map.get(cfg, "system_prompt") || default_prompt
+
+    opts = [
+      root: root,
+      worktree: worktree,
+      task: task,
+      mode: mode,
+      provider: provider,
+      max_turns: max_turns,
+      wall_ms: wall_ms,
+      system_prompt: system_prompt,
+      notify: self()
+    ]
+
+    opts =
+      case Map.get(cfg, "model") do
+        m when is_binary(m) and m != "" and provider != :failover -> Keyword.put(opts, :model, m)
+        _ -> opts
+      end
+
+    start_ms = System.monotonic_time(:millisecond)
+
+    payload =
+      case Agent.start(opts) do
+        {:ok, id, pid} ->
+          ref = Process.monitor(pid)
+
+          res =
+            receive do
+              {:ab_agent_result, ^id, %Result{} = r} -> r
+              {:DOWN, ^ref, :process, _, reason} -> {:down, reason}
+            after
+              wall_ms + 30_000 -> {:error, :timeout}
+            end
+
+          wall = System.monotonic_time(:millisecond) - start_ms
+          format_result(id, mode, res, wall)
+
+        {:error, reason} ->
+          %{
+            "status" => "failed",
+            "reason" => inspect(reason),
+            "mode" => Atom.to_string(mode),
+            "turns" => 0,
+            "tokens" => 0,
+            "cost_usd" => nil,
+            "wall_ms" => System.monotonic_time(:millisecond) - start_ms
+          }
+      end
+
+    File.mkdir_p!(Path.dirname(output_path))
+    File.write!(output_path, JSON.encode!(payload))
+    :ok
+  end
+
+  defp format_result(id, mode, %Result{} = r, wall_ms) do
+    cost_usd =
+      if is_integer(r.cost_nano_usd),
+        do: Float.round(r.cost_nano_usd / 1_000_000_000, 8),
+        else: nil
+
+    %{
+      "run_id" => id,
+      "mode" => Atom.to_string(mode),
+      "status" => Atom.to_string(r.status),
+      "reason" => inspect(r.reason),
+      "report" => r.report,
+      "turns" => r.turns,
+      "tokens" => r.tokens,
+      "cost_nano_usd" => r.cost_nano_usd,
+      "cost_usd" => cost_usd,
+      "target" => r.target,
+      "wall_ms" => wall_ms
+    }
+  end
+
+  defp format_result(id, mode, other, wall_ms) do
+    %{
+      "run_id" => id,
+      "mode" => Atom.to_string(mode),
+      "status" => "failed",
+      "reason" => inspect(other),
+      "turns" => 0,
+      "tokens" => 0,
+      "cost_usd" => nil,
+      "wall_ms" => wall_ms
+    }
+  end
+
+  defp parse_mode("freehand"), do: :freehand
+  defp parse_mode(_), do: :native
+
+  defp parse_provider("openai_compatible"), do: :openai_compatible
+  defp parse_provider("anthropic"), do: :anthropic
+  defp parse_provider("mock"), do: :mock
+  defp parse_provider(_), do: :failover
+end

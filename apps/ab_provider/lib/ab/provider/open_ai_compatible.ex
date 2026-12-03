@@ -185,6 +185,16 @@ defmodule AB.Provider.OpenAICompatible do
   defp message({:tool_result, id, text}),
     do: %{"role" => "tool", "tool_call_id" => id, "content" => text}
 
+  defp message({:user, parts}) when is_list(parts) do
+    encoded =
+      Enum.map(parts, fn
+        %{"image_url" => url} -> %{"type" => "image_url", "image_url" => %{"url" => url}}
+        text when is_binary(text) -> %{"type" => "text", "text" => text}
+      end)
+
+    %{"role" => "user", "content" => encoded}
+  end
+
   defp message({role, text}), do: %{"role" => Atom.to_string(role), "content" => text}
 
   defp call(%{"id" => id, "tool" => name, "arguments" => arguments}) do
