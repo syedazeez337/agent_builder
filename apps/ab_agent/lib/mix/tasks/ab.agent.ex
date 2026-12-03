@@ -23,6 +23,7 @@ defmodule Mix.Tasks.Ab.Agent do
     task: :string,
     provider: :string,
     model: :string,
+    mode: :string,
     max_turns: :integer,
     max_tokens: :integer,
     context_tokens: :integer,
@@ -41,6 +42,13 @@ defmodule Mix.Tasks.Ab.Agent do
 
   A [meter: ...] line after each turn's tool results shows turn budget, context size, tokens, and cost.
   """
+  @freehand_system_prompt """
+  You are a coding agent running inside a minimal loop: one tool (bash), one turn meter, and full control over how you approach the task. Complete the task accurately in as few turns and tokens as possible.
+
+  Tool: bash (runs in the worktree; set timeout_s if needed). Combine independent inspection commands with && or pipes in one call. Large outputs are middle-truncated with the full output saved to a file path shown in the notice.
+
+  After each turn, a [meter: ...] line reports turn budget, context size, cache hit rate, tokens, cost, and elapsed time. When the task is implemented and all checks pass, reply without calling a tool to finish.
+  """
   @max_wait 86_430_000
   @max_restarts 3
   @restart_grace_ms 1_000
@@ -52,11 +60,17 @@ defmodule Mix.Tasks.Ab.Agent do
     case OptionParser.parse(args, strict: @switches) do
       {opts, [], []} ->
         with {:ok, provider} <- provider(Keyword.get(opts, :provider, "failover")),
+             {:ok, mode} <- mode(Keyword.get(opts, :mode, "native")),
              true <- is_binary(opts[:task]) and is_binary(opts[:worktree]) do
-          opts = Keyword.put_new(opts, :system_prompt, String.trim(@default_system_prompt))
+          default_prompt =
+            if mode == :freehand,
+              do: String.trim(@freehand_system_prompt),
+              else: String.trim(@default_system_prompt)
+
+          opts = Keyword.put_new(opts, :system_prompt, default_prompt)
 
           start(fn runtime ->
-            Agent.start(Keyword.merge(opts, [provider: provider] ++ runtime))
+            Agent.start(Keyword.merge(opts, [provider: provider, mode: mode] ++ runtime))
           end)
         else
           _ -> usage_error()
@@ -254,6 +268,10 @@ defmodule Mix.Tasks.Ab.Agent do
   defp provider("openai_compatible"), do: {:ok, :openai_compatible}
   defp provider("anthropic"), do: {:ok, :anthropic}
   defp provider(_), do: {:error, :invalid_provider}
+
+  defp mode("native"), do: {:ok, :native}
+  defp mode("freehand"), do: {:ok, :freehand}
+  defp mode(_), do: {:error, :invalid_mode}
 
   defp fail(reason) when is_atom(reason), do: Mix.raise("Agent command failed (#{reason}).")
   defp fail(_), do: Mix.raise("Agent command failed.")

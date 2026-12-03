@@ -61,6 +61,8 @@ defmodule AB.Provider.Input do
   defp content?(%{"id" => id, "tool" => tool, "arguments" => arguments}),
     do: nonempty?(id) and nonempty?(tool) and is_map(arguments)
 
+  defp content?(%{"reasoning" => text}), do: is_binary(text)
+
   defp content?(text), do: is_binary(text)
   defp nonempty?(value), do: is_binary(value) and byte_size(value) > 0
 

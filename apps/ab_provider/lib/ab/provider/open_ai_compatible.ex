@@ -159,12 +159,21 @@ defmodule AB.Provider.OpenAICompatible do
   end
 
   defp message({:assistant, content}) do
-    {text, calls} = Enum.split_with(content, &is_binary/1)
+    {text, rest} = Enum.split_with(content, &is_binary/1)
+
+    {reasoning, calls} =
+      Enum.split_with(rest, fn item -> is_map(item) and Map.has_key?(item, "reasoning") end)
 
     message = %{
       "role" => "assistant",
       "content" => if(text == [], do: nil, else: Enum.join(text))
     }
+
+    message =
+      case reasoning do
+        [] -> message
+        blocks -> Map.put(message, "reasoning_content", Enum.map_join(blocks, & &1["reasoning"]))
+      end
 
     if calls == [] do
       message
@@ -302,15 +311,21 @@ defmodule AB.Provider.OpenAICompatible do
   defp error_frame_has_output?(_), do: false
 
   defp text_events(delta) do
+    reasoning_ev =
+      case Map.get(delta, "reasoning_content") || Map.get(delta, "reasoning") do
+        r when is_binary(r) and r != "" -> [{:reasoning_delta, r}]
+        _ -> []
+      end
+
     case {Map.get(delta, "content"), Map.get(delta, "refusal")} do
       {text, refusal} when text in [nil, ""] and refusal in [nil, ""] ->
-        {:ok, [], false}
+        {:ok, reasoning_ev, false}
 
       {text, refusal} when is_binary(text) and refusal in [nil, ""] ->
-        {:ok, [{:text_delta, text}], false}
+        {:ok, reasoning_ev ++ [{:text_delta, text}], false}
 
       {text, refusal} when text in [nil, ""] and is_binary(refusal) ->
-        {:ok, [{:text_delta, refusal}], true}
+        {:ok, reasoning_ev ++ [{:text_delta, refusal}], true}
 
       _ ->
         Turn.malformed()

@@ -6,7 +6,7 @@ defmodule AB.Agent.Engine do
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
 
-  @tools [
+  @native_tools [
     AB.Tools.Native.ReadFile,
     AB.Tools.Native.Search,
     AB.Tools.Native.EditFile,
@@ -15,7 +15,13 @@ defmodule AB.Agent.Engine do
     AB.Agent.Tools.Write,
     AB.Agent.Tools.List
   ]
-  @tool_names Enum.map(@tools, & &1.name())
+  @freehand_tools [
+    AB.Agent.Tools.FreehandExec
+  ]
+  @all_tools @native_tools ++ @freehand_tools
+  @read_only_tool_names MapSet.new(["read_file", "search", "list_files"])
+  @max_parallel_reads 8
+  @max_transcript_bytes 2 * 1024 * 1024
   @reasons %{
     completed: {:completed, "The model finished."},
     cancelled: {:cancelled, "The operator cancelled the run."},
@@ -160,6 +166,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp model(store, snapshot, runtime, deadline, kind) do
+    snapshot = maybe_reload_transcript(store, snapshot)
     operation = if kind == :compact, do: "model_compaction", else: "model_turn"
 
     with {:ok, context} <- context(store, snapshot, runtime),
@@ -216,6 +223,7 @@ defmodule AB.Agent.Engine do
       |> account(response, request)
       |> Map.put("target", target)
       |> apply_response(response, secrets, kind)
+      |> maybe_write_transcript(store)
 
     with {:ok, _, _, _} = checkpoint <- record_model(store, intent, :succeeded, updated, target) do
       emit(runtime, {:model_finished, target})
@@ -254,19 +262,25 @@ defmodule AB.Agent.Engine do
   end
 
   defp account(snapshot, response, request) do
-    {tokens, cost} =
+    {tokens, cost, in_tok, cache_tok} =
       case response.usage do
         %Usage{} = usage ->
-          {usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
-             usage.cache_write_tokens, usage_cost_nano_usd(usage)}
+          total =
+            usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
+              usage.cache_write_tokens
+
+          {total, usage_cost_nano_usd(usage), usage.input_tokens + usage.cache_read_tokens,
+           usage.cache_read_tokens}
 
         nil ->
-          {estimate([wire(request.messages), response.content]), nil}
+          {estimate([wire(request.messages), response.content]), nil, 0, 0}
       end
 
     snapshot
     |> Map.update!("turns", &(&1 + 1))
     |> Map.update!("tokens", &(&1 + tokens))
+    |> Map.update("input_tokens", in_tok, &(&1 + in_tok))
+    |> Map.update("cache_read_tokens", cache_tok, &(&1 + cache_tok))
     |> Map.update!("cost", fn total ->
       if is_integer(total) and is_integer(cost), do: total + cost
     end)
@@ -275,7 +289,7 @@ defmodule AB.Agent.Engine do
   defp apply_response(snapshot, response, secrets, kind) do
     content = Redact.redact(response.content, secrets)
     stop = response.stop_reason
-    calls = Enum.filter(content, &is_map/1)
+    calls = Enum.filter(content, &(is_map(&1) and Map.has_key?(&1, "tool")))
 
     cond do
       snapshot["limits"]["max_cost_nano_usd"] && is_nil(snapshot["cost"]) ->
@@ -416,7 +430,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp register_tools do
-    Enum.reduce_while(@tools, :ok, fn module, :ok ->
+    Enum.reduce_while(@all_tools, :ok, fn module, :ok ->
       case Registry.fetch(module.name()) do
         {:ok, %{module: ^module}} ->
           {:cont, :ok}
@@ -446,6 +460,94 @@ defmodule AB.Agent.Engine do
   end
 
   defp run_tool(store, snapshot, seq, runtime, deadline) do
+    pending = snapshot["pending"]
+
+    {read_batch, _rest} =
+      Enum.split_while(pending, &MapSet.member?(@read_only_tool_names, &1["tool"]))
+
+    if length(read_batch) >= 2 do
+      run_parallel_reads(store, snapshot, read_batch, runtime, deadline)
+    else
+      run_single_tool(store, snapshot, seq, runtime, deadline)
+    end
+  end
+
+  defp run_parallel_reads(store, snapshot, read_batch, runtime, deadline) do
+    with {:ok, context} <- context(store, snapshot, runtime),
+         :ok <- register_tools(),
+         remaining when remaining > 0 <- Clock.remaining(runtime.clock, deadline) do
+      results =
+        AB.Agent.Tasks
+        |> Task.Supervisor.async_stream_nolink(
+          read_batch,
+          fn call ->
+            {call, execute_read_only(call["tool"], call["arguments"], context, deadline)}
+          end,
+          max_concurrency: @max_parallel_reads,
+          ordered: true,
+          timeout: remaining + 5_000,
+          on_timeout: :kill_task
+        )
+        |> Enum.zip(read_batch)
+        |> Enum.map(fn
+          {{:ok, {call, {:ok, output}}}, _} ->
+            emit(runtime, {:tool_finished, call["tool"]})
+            format_live_output(output, spillover_opts(store, call["id"]))
+
+          {{:ok, {call, {:error, {:tool_failed, err}}}}, _} ->
+            emit(runtime, {:tool_finished, call["tool"]})
+            format_live_error(err)
+
+          {{:ok, {_call, {:error, reason}}}, _} ->
+            format_rejection(reason)
+
+          {{:exit, reason}, _call} ->
+            format_rejection({:tool_crashed, reason})
+        end)
+
+      updated =
+        Enum.reduce(results, snapshot, fn text, acc ->
+          add_tool_result(acc, text, runtime.clock)
+        end)
+        |> maybe_write_transcript(store)
+
+      save(store, updated)
+    else
+      remaining when is_integer(remaining) -> save(store, finish(snapshot, :deadline))
+      error -> error
+    end
+  end
+
+  defp execute_read_only(tool_name, raw_args, %Context{} = context, deadline) do
+    with {:ok, %AB.Tools.Tool.Entry{} = entry} <- Registry.fetch(tool_name),
+         :ok <- AB.Data.Schema.validate(entry.input_schema, raw_args),
+         {:ok, authorized} <-
+           Policy.authorize_input(context.actor, entry, raw_args, context.worktree) do
+      case entry.module.call(authorized, context, deadline) do
+        {:ok, output} ->
+          redacted = Redact.redact(output, Options.secrets())
+
+          wrapped =
+            if entry.untrusted_output?,
+              do: Untrusted.wrap(redacted, entry.name),
+              else: redacted
+
+          {:ok, wrapped}
+
+        {:error, reason} ->
+          redacted = Redact.redact(reason, Options.secrets())
+
+          wrapped =
+            if entry.untrusted_output?,
+              do: Untrusted.wrap(redacted, entry.name),
+              else: redacted
+
+          {:error, {:tool_failed, wrapped}}
+      end
+    end
+  end
+
+  defp run_single_tool(store, snapshot, seq, runtime, deadline) do
     [call | _] = snapshot["pending"]
 
     with {:ok, context} <- context(store, snapshot, runtime),
@@ -462,7 +564,7 @@ defmodule AB.Agent.Engine do
       end
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
-        recover_tool(store, snapshot, projection, result)
+        recover_tool(store, snapshot, projection, result, call["id"], runtime.clock)
       end
     else
       false -> save(store, finish(snapshot, :deadline))
@@ -470,11 +572,22 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp recover_tool(store, snapshot, %{intent: nil}, result) do
+  defp recover_tool(store, snapshot, %{intent: nil}, result, _call_id, clock) do
     case result do
-      {:error, {:journal_error, _}} -> {:error, :journal_unavailable}
-      {:error, reason} -> save(store, add_tool_result(snapshot, format_rejection(reason)))
-      _ -> save(store, add_tool_result(snapshot, "Tool rejected."))
+      {:error, {:journal_error, _}} ->
+        {:error, :journal_unavailable}
+
+      {:error, reason} ->
+        snapshot
+        |> add_tool_result(format_rejection(reason), clock)
+        |> maybe_write_transcript(store)
+        |> then(&save(store, &1))
+
+      _ ->
+        snapshot
+        |> add_tool_result("Tool rejected.", clock)
+        |> maybe_write_transcript(store)
+        |> then(&save(store, &1))
     end
   end
 
@@ -482,29 +595,41 @@ defmodule AB.Agent.Engine do
          store,
          snapshot,
          %{outcome: %{status: :succeeded}},
-         {:ok, %AB.Tools.Result{output: output}}
+         {:ok, %AB.Tools.Result{output: output}},
+         call_id,
+         clock
        ) do
-    save(store, add_tool_result(snapshot, format_live_output(output)))
+    text = format_live_output(output, spillover_opts(store, call_id))
+
+    snapshot
+    |> add_tool_result(text, clock)
+    |> maybe_write_transcript(store)
+    |> then(&save(store, &1))
   end
 
   defp recover_tool(
          store,
          snapshot,
          %{outcome: %{status: :failed}},
-         {:error, {:tool_failed, err, _}}
+         {:error, {:tool_failed, err, _}},
+         _call_id,
+         clock
        ) do
-    save(store, add_tool_result(snapshot, format_live_error(err)))
+    snapshot
+    |> add_tool_result(format_live_error(err), clock)
+    |> maybe_write_transcript(store)
+    |> then(&save(store, &1))
   end
 
-  defp recover_tool(store, snapshot, projection, _),
+  defp recover_tool(store, snapshot, projection, _, _call_id, _clock),
     do: restore(store, snapshot, projection, false)
 
-  defp add_tool_result(snapshot, text) do
+  defp add_tool_result(snapshot, text, clock \\ nil) do
     [call | pending] = snapshot["pending"]
 
     final_text =
       if pending == [],
-        do: text <> "\n" <> turn_meter(snapshot),
+        do: text <> "\n" <> turn_meter(snapshot, clock),
         else: text
 
     message = ["tool_result", call["id"], final_text]
@@ -523,12 +648,21 @@ defmodule AB.Agent.Engine do
 
   defp usage_cost_nano_usd(_), do: nil
 
-  defp turn_meter(snapshot) do
+  defp turn_meter(snapshot, clock) do
     turns = snapshot["turns"] || 0
     max_turns = get_in(snapshot, ["limits", "max_turns"]) || 0
     ctx_limit = get_in(snapshot, ["limits", "context_tokens"]) || 0
     ctx_est = estimate([snapshot["base"], snapshot["summary"], snapshot["groups"]])
     tokens = snapshot["tokens"] || 0
+
+    cache_part =
+      case {snapshot["input_tokens"], snapshot["cache_read_tokens"]} do
+        {inp, cached} when is_integer(inp) and inp > 0 and is_integer(cached) and cached > 0 ->
+          " | cache #{div(cached * 100, inp)}%"
+
+        _ ->
+          ""
+      end
 
     cost_part =
       case snapshot["cost"] do
@@ -539,7 +673,17 @@ defmodule AB.Agent.Engine do
           ""
       end
 
-    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)} | tokens #{format_k(tokens)}#{cost_part}]"
+    elapsed_part =
+      case {clock, snapshot["started_at_ms"]} do
+        {clk, start} when not is_nil(clk) and is_integer(start) ->
+          secs = max(div(Clock.system_time(clk) - start, 1_000), 0)
+          " | #{secs}s"
+
+        _ ->
+          ""
+      end
+
+    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}]"
   end
 
   defp format_k(n) when is_integer(n) and n >= 1_000,
@@ -548,24 +692,35 @@ defmodule AB.Agent.Engine do
   defp format_k(n) when is_integer(n), do: Integer.to_string(n)
   defp format_k(_), do: "0"
 
-  defp format_live_output(%Untrusted{} = envelope) do
-    text = format_tool_payload(envelope.content)
+  defp spillover_opts(store, call_id) do
+    dir = Path.join([Path.dirname(Path.dirname(store.log_path)), "outputs", store.run.id])
+    safe_id = String.replace(to_string(call_id || "call"), ~r/[^A-Za-z0-9._-]/, "_")
+    %{spillover_path: Path.join(dir, safe_id <> ".txt")}
+  end
+
+  defp format_live_output(%Untrusted{} = envelope, opts) do
+    text = format_tool_payload(envelope.content, opts)
     Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
   end
 
-  defp format_live_output(output), do: format_tool_payload(output)
+  defp format_live_output(output, opts), do: format_tool_payload(output, opts)
 
-  defp format_tool_payload(output) when is_binary(output),
-    do: middle_truncate(output, 16_000, 8_000, 6_000)
+  defp format_tool_payload(output, opts \\ %{})
 
-  defp format_tool_payload(%{
-         "path" => path,
-         "snapshot" => snapshot,
-         "content" => content,
-         "start_line" => start_line,
-         "end_line" => end_line,
-         "total_lines" => total_lines
-       })
+  defp format_tool_payload(output, opts) when is_binary(output),
+    do: middle_truncate(output, 16_000, 8_000, 6_000, nil, opts)
+
+  defp format_tool_payload(
+         %{
+           "path" => path,
+           "snapshot" => snapshot,
+           "content" => content,
+           "start_line" => start_line,
+           "end_line" => end_line,
+           "total_lines" => total_lines
+         },
+         opts
+       )
        when is_binary(path) and is_binary(snapshot) and is_binary(content) do
     body =
       middle_truncate(
@@ -573,20 +728,21 @@ defmodule AB.Agent.Engine do
         20_000,
         10_000,
         8_000,
-        "use start_line/end_line to read specific lines"
+        "use start_line/end_line to read specific lines",
+        opts
       )
 
     "path: #{path} (lines #{start_line}-#{end_line}/#{total_lines}, snapshot: #{snapshot})\n" <>
       body
   end
 
-  defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output})
+  defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
-    body = middle_truncate(output, 12_000, 4_000, 6_000)
+    body = middle_truncate(output, 12_000, 4_000, 6_000, nil, opts)
     "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
   end
 
-  defp format_tool_payload(%{"matches" => matches} = map) when is_list(matches) do
+  defp format_tool_payload(%{"matches" => matches} = map, opts) when is_list(matches) do
     lines =
       Enum.map(matches, fn
         %{"path" => p, "line" => l, "text" => t} -> "#{p}:#{l}: #{t}"
@@ -595,26 +751,104 @@ defmodule AB.Agent.Engine do
 
     truncated_note = if Map.get(map, "truncated"), do: "\n[search truncated]", else: ""
     text = Enum.join(lines, "\n") <> truncated_note
-    middle_truncate(text, 12_000, 6_000, 4_000)
+    middle_truncate(text, 12_000, 6_000, 4_000, nil, opts)
   end
 
-  defp format_tool_payload(output),
-    do: output |> JSON.encode!() |> middle_truncate(16_000, 8_000, 6_000)
+  defp format_tool_payload(output, opts),
+    do: output |> JSON.encode!() |> middle_truncate(16_000, 8_000, 6_000, nil, opts)
 
-  defp middle_truncate(text, max_bytes, head_bytes, tail_bytes, hint \\ nil)
+  defp middle_truncate(text, max_bytes, head_bytes, tail_bytes, hint, opts)
 
-  defp middle_truncate(text, max_bytes, _head_bytes, _tail_bytes, _hint)
+  defp middle_truncate(text, max_bytes, _head_bytes, _tail_bytes, _hint, _opts)
        when byte_size(text) <= max_bytes do
     text
   end
 
-  defp middle_truncate(text, _max_bytes, head_bytes, tail_bytes, hint) do
+  defp middle_truncate(text, _max_bytes, head_bytes, tail_bytes, hint, opts) do
     omitted = byte_size(text) - head_bytes - tail_bytes
     head = utf8_prefix(text, head_bytes)
     tail = utf8_suffix(text, tail_bytes)
-    suffix = if hint, do: "; " <> hint, else: ""
-    head <> "\n...[truncated #{omitted} bytes#{suffix}]...\n" <> tail
+    spill = maybe_write_spillover(text, opts)
+
+    extras =
+      [hint, spill]
+      |> Enum.reject(&is_nil/1)
+      |> case do
+        [] -> ""
+        parts -> "; " <> Enum.join(parts, "; ")
+      end
+
+    head <> "\n...[truncated #{omitted} bytes#{extras}]...\n" <> tail
   end
+
+  defp maybe_write_spillover(text, %{spillover_path: path}) when is_binary(path) do
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, text) do
+      "full output saved to #{path}"
+    else
+      _ -> nil
+    end
+  end
+
+  defp maybe_write_spillover(_, _), do: nil
+
+  defp transcript_path(store) do
+    Path.join([
+      Path.dirname(Path.dirname(store.log_path)),
+      "transcripts",
+      store.run.id <> ".json"
+    ])
+  end
+
+  defp maybe_write_transcript(%{"editable_context" => true} = snapshot, store) do
+    path = transcript_path(store)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         {:ok, encoded} <- AB.Data.JSON.encode_to_iodata(snapshot["groups"]),
+         bin = IO.iodata_to_binary(encoded),
+         :ok <- File.write(path, bin) do
+      sha = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower)
+      snapshot |> Map.put("transcript_path", path) |> Map.put("transcript_sha", sha)
+    else
+      _ -> snapshot
+    end
+  end
+
+  defp maybe_write_transcript(snapshot, _store), do: snapshot
+
+  defp maybe_reload_transcript(store, %{"editable_context" => true} = snapshot) do
+    path = snapshot["transcript_path"] || transcript_path(store)
+
+    with {:ok, stat} <- File.stat(path),
+         true <- stat.size > 0 and stat.size <= @max_transcript_bytes,
+         {:ok, bin} <- File.read(path),
+         sha = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower),
+         true <- sha != snapshot["transcript_sha"],
+         {:ok, groups} <- JSON.decode(bin),
+         true <- valid_groups?(groups) do
+      redacted = Redact.redact(groups, Options.secrets())
+      snapshot |> Map.put("groups", redacted) |> Map.put("transcript_sha", sha)
+    else
+      _ -> snapshot
+    end
+  end
+
+  defp maybe_reload_transcript(_store, snapshot), do: snapshot
+
+  defp valid_groups?(groups) when is_list(groups) do
+    Enum.all?(groups, fn group ->
+      is_list(group) and
+        Enum.all?(group, fn
+          ["user", text] -> is_binary(text)
+          ["system", text] -> is_binary(text)
+          ["assistant", content] -> is_list(content) and content != []
+          ["tool_result", id, text] -> is_binary(id) and id != "" and is_binary(text)
+          _ -> false
+        end)
+    end)
+  end
+
+  defp valid_groups?(_), do: false
 
   defp utf8_prefix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
 
@@ -703,10 +937,12 @@ defmodule AB.Agent.Engine do
 
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
+    tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: @native_tools
+    tool_names = Enum.map(tools, & &1.name())
 
     with {:ok, role} <-
            Policy.role(:worker,
-             allowed_tools: @tool_names,
+             allowed_tools: tool_names,
              allowed_effects: [:read, :write, :shell],
              path_scopes: [path]
            ),
@@ -726,6 +962,7 @@ defmodule AB.Agent.Engine do
   defp event_callback(runtime) do
     fn
       {:text_delta, _} -> emit(runtime, {:provider, :text_delta})
+      {:reasoning_delta, _} -> emit(runtime, {:provider, :reasoning_delta})
       {:tool_input_delta, _, _} -> emit(runtime, {:provider, :tool_input_delta})
       {:gateway_rejected, _, _, _} = event -> emit(runtime, event)
       {kind, _} -> emit(runtime, {:provider, kind})

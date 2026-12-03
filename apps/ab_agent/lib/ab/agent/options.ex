@@ -29,8 +29,8 @@ defmodule AB.Agent.Options do
     max_output_tokens: {16_384, 65_536}
   ]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model instruction_files skill_files system_prompt
-             max_cost_nano_usd clock notify on_event adapter provider_options)a
+          ~w(root worktree task provider model mode editable_context instruction_files skill_files
+             system_prompt max_cost_nano_usd clock notify on_event adapter provider_options)a
 
   def prepare(opts) do
     with true <- Keyword.keyword?(opts),
@@ -99,12 +99,16 @@ defmodule AB.Agent.Options do
   defp initial(opts, root, runtime) do
     task = Keyword.get(opts, :task)
     provider = Keyword.get(opts, :provider, :mock)
+    mode = Keyword.get(opts, :mode, :native)
+    editable_context = Keyword.get(opts, :editable_context, mode == :freehand)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
     system_prompt = Keyword.get(opts, :system_prompt)
     cost = Keyword.get(opts, :max_cost_nano_usd)
 
     with true <- text?(task, 16_384),
+         true <- mode in [:native, :freehand],
+         true <- is_boolean(editable_context),
          true <- is_nil(system_prompt) or text?(system_prompt, 8_192),
          {:ok, model, failover_models} <- models(provider, opts),
          true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
@@ -115,7 +119,8 @@ defmodule AB.Agent.Options do
          ^worktree <- Redact.redact_string(worktree, secrets),
          ^model <- Redact.redact_string(model, secrets),
          ^failover_models <- Redact.redact(failover_models, secrets),
-         expires_at = Clock.system_time(runtime.clock) + limits["wall_ms"],
+         started_at_ms = Clock.system_time(runtime.clock),
+         expires_at = started_at_ms + limits["wall_ms"],
          {:ok, context} <- Files.instructions(worktree, instructions, skills, secrets) do
       system_msgs =
         if is_binary(system_prompt),
@@ -128,15 +133,20 @@ defmodule AB.Agent.Options do
          "base" => system_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
+         "mode" => Atom.to_string(mode),
+         "editable_context" => editable_context,
          "model" => model,
          "failover_models" => failover_models,
          "limits" => Map.put(limits, "max_cost_nano_usd", cost),
+         "started_at_ms" => started_at_ms,
          "expires_at" => expires_at,
          "groups" => [],
          "pending" => [],
          "summary" => nil,
          "turns" => 0,
          "tokens" => 0,
+         "input_tokens" => 0,
+         "cache_read_tokens" => 0,
          "cost" => 0,
          "result" => nil
        }}

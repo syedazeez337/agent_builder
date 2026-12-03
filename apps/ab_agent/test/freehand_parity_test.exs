@@ -102,11 +102,101 @@ defmodule AB.Agent.FreehandParityTest do
     # Meter is appended only to the final tool result of the turn (c2, not c1).
     refute small_text =~ "[meter:"
 
-    # Oversized file is middle-truncated preserving head and tail.
+    # Oversized file is middle-truncated preserving head and tail, and full output saved to spillover file.
     assert big_text =~ "HEAD_MARKER"
     assert big_text =~ "TAIL_MARKER"
     assert big_text =~ "...[truncated "
+    assert big_text =~ "full output saved to "
+    [_, spill_path] = Regex.run(~r/full output saved to ([^\];\n]+)/, big_text)
+    assert File.exists?(spill_path)
+    assert File.read!(spill_path) =~ "HEAD_MARKER"
+    assert File.read!(spill_path) =~ "TAIL_MARKER"
+
     assert big_text =~ "[meter: turn 1/48 |"
-    assert big_text =~ "cost $0.0013]"
+    assert big_text =~ "cost $0.0013"
+    assert big_text =~ ~r/\|\s*\d+s\]/
+  end
+
+  test "mode: :freehand exposes only bash tool, executes compound commands, and supports self-edited transcript",
+       %{tmp_dir: root} do
+    worktree = Path.join(root, "fh_repo")
+    journal_root = Path.join(root, "fh_journal")
+    File.mkdir_p!(worktree)
+
+    recorder = start_supervised!({Elixir.Agent, fn -> [] end}, id: :fh_rec)
+
+    replies = [
+      {:ok,
+       %AB.Provider.Result{
+         content: [
+           %{"reasoning" => "run one compound command"},
+           %{
+             "id" => "b1",
+             "tool" => "bash",
+             "arguments" => %{"command" => "echo first_out && echo second_out"}
+           }
+         ],
+         stop_reason: :tool_use,
+         usage: %Usage{
+           input_tokens: 100,
+           output_tokens: 40,
+           cache_read_tokens: 900,
+           cache_write_tokens: 0,
+           provider_reported_cost: 0.0004
+         },
+         target: :openrouter
+       }},
+      {:ok,
+       %AB.Provider.Result{
+         content: ["Finished in freehand mode."],
+         stop_reason: :end_turn,
+         usage: %Usage{
+           input_tokens: 50,
+           output_tokens: 20,
+           cache_read_tokens: 950,
+           cache_write_tokens: 0,
+           provider_reported_cost: 0.0002
+         },
+         target: :openrouter
+       }}
+    ]
+
+    assert {:ok, id, _pid} =
+             Agent.start(
+               root: journal_root,
+               worktree: worktree,
+               task: "Check freehand mode",
+               mode: :freehand,
+               provider: :openai_compatible,
+               model: "deepseek/deepseek-v4.1-flash-1017",
+               adapter: RecordingAdapter,
+               provider_options: [recorder: recorder, replies: replies],
+               notify: self()
+             )
+
+    assert_receive {:ab_agent_result, ^id, %Result{} = result}, 10_000
+    assert result.status == :completed
+    assert result.turns == 2
+    assert result.cost_nano_usd == 600_000
+
+    [first_req, second_req] = Elixir.Agent.get(recorder, & &1)
+    assert Enum.map(first_req.tools, & &1["name"]) == ["bash"]
+
+    tool_msg =
+      Enum.find_value(second_req.messages, fn
+        {:tool_result, "b1", text} -> text
+        _ -> nil
+      end)
+
+    assert tool_msg =~ "exit_code: 0"
+    assert tool_msg =~ "first_out"
+    assert tool_msg =~ "second_out"
+    assert tool_msg =~ "cache 90%"
+
+    # Self-edited transcript file was materialized under the journal root.
+    transcript = Path.join([journal_root, "transcripts", id <> ".json"])
+    assert File.exists?(transcript)
+    assert {:ok, groups} = JSON.decode(File.read!(transcript))
+    assert length(groups) == 2
   end
 end
