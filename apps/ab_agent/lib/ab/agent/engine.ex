@@ -738,7 +738,7 @@ defmodule AB.Agent.Engine do
 
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
-    body = middle_truncate(output, 12_000, 4_000, 6_000, nil, opts)
+    body = middle_truncate(output, 8_192, 3_500, 4_000, nil, opts)
     "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
   end
 

@@ -83,6 +83,20 @@ defmodule AB.Agent.Tools.FreehandExec do
   end
 
   defp resolve_shell(command) do
+    case System.get_env("AB_DOCKER_CONTAINER") do
+      container when is_binary(container) and container != "" ->
+        workdir = System.get_env("AB_DOCKER_WORKDIR") || "/app"
+
+        with {:ok, exe} <- resolve_first(["docker"]) do
+          {:ok, exe, ["exec", "-w", workdir, container, "bash", "-lc", command]}
+        end
+
+      _ ->
+        resolve_local_shell(command)
+    end
+  end
+
+  defp resolve_local_shell(command) do
     case :os.type() do
       {:win32, _} ->
         case resolve_first(["pwsh", "powershell"]) do

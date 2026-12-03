@@ -24,7 +24,7 @@ defmodule AB.Agent.CLI do
 
   Tool: bash (runs in the working directory; set timeout_s between 1 and 86400 seconds as needed). Combine independent inspection commands with && or pipes. Large outputs are middle-truncated with the full output saved to a file path shown in the notice.
 
-  Your editable context is stored as a JSON transcript under the run directory; if you edit it, your version is what gets sent next. To view an image, add an {"image_url": "data:image/png;base64,..."} part to a user message.
+  Your editable context is stored under {root}/transcripts/<run_id>.json; if you edit it, your version is what gets sent next. To view an image, add an {"image_url": "data:image/png;base64,..."} part to a user message.
 
   After each turn, a [meter: ...] line reports turn budget, context size, cache hit rate, tokens, cost, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.
   """
@@ -35,6 +35,7 @@ defmodule AB.Agent.CLI do
   """
   @spec run_json(String.t()) :: :ok
   def run_json(config_path) when is_binary(config_path) do
+    {:ok, _} = Application.ensure_all_started(:ab_agent)
     cfg = config_path |> File.read!() |> JSON.decode!()
     mode = parse_mode(Map.get(cfg, "mode", "native"))
     provider = parse_provider(Map.get(cfg, "provider", "failover"))
@@ -42,11 +43,14 @@ defmodule AB.Agent.CLI do
     task = Map.fetch!(cfg, "task")
     root = Map.get(cfg, "root", "/tmp/ab_agent_home")
     output_path = Map.fetch!(cfg, "output_path")
-    max_turns = Map.get(cfg, "max_turns", 60)
+    max_turns = Map.get(cfg, "max_turns", 100)
+    max_tokens = Map.get(cfg, "max_tokens", 4_000_000)
     wall_ms = Map.get(cfg, "wall_ms", 1_800_000)
 
     default_prompt =
-      if mode == :freehand, do: String.trim(@freehand_prompt), else: String.trim(@native_prompt)
+      if mode == :freehand,
+        do: String.replace(String.trim(@freehand_prompt), "{root}", root),
+        else: String.trim(@native_prompt)
 
     system_prompt = Map.get(cfg, "system_prompt") || default_prompt
 
@@ -57,6 +61,7 @@ defmodule AB.Agent.CLI do
       mode: mode,
       provider: provider,
       max_turns: max_turns,
+      max_tokens: max_tokens,
       wall_ms: wall_ms,
       system_prompt: system_prompt,
       notify: self()
