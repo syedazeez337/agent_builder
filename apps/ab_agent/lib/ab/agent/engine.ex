@@ -15,10 +15,18 @@ defmodule AB.Agent.Engine do
     AB.Agent.Tools.Write,
     AB.Agent.Tools.List
   ]
+  @docker_native_tools [
+    AB.Agent.Tools.DockerNative.ReadFile,
+    AB.Agent.Tools.DockerNative.Search,
+    AB.Agent.Tools.DockerNative.EditFile,
+    AB.Agent.Tools.DockerNative.CreateFile,
+    AB.Agent.Tools.DockerNative.Shell,
+    AB.Agent.Tools.DockerNative.Write,
+    AB.Agent.Tools.DockerNative.List
+  ]
   @freehand_tools [
     AB.Agent.Tools.FreehandExec
   ]
-  @all_tools @native_tools ++ @freehand_tools
   @read_only_tool_names MapSet.new(["read_file", "search", "list_files"])
   @max_parallel_reads 8
   @max_transcript_bytes 2 * 1024 * 1024
@@ -429,8 +437,12 @@ defmodule AB.Agent.Engine do
     end
   end
 
+  defp active_native_tools do
+    if AB.Agent.Tools.DockerNative.enabled?(), do: @docker_native_tools, else: @native_tools
+  end
+
   defp register_tools do
-    Enum.reduce_while(@all_tools, :ok, fn module, :ok ->
+    Enum.reduce_while(active_native_tools() ++ @freehand_tools, :ok, fn module, :ok ->
       case Registry.fetch(module.name()) do
         {:ok, %{module: ^module}} ->
           {:cont, :ok}
@@ -938,7 +950,7 @@ defmodule AB.Agent.Engine do
 
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
-    tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: @native_tools
+    tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: active_native_tools()
     tool_names = Enum.map(tools, & &1.name())
 
     with {:ok, role} <-

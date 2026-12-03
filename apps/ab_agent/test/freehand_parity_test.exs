@@ -199,4 +199,32 @@ defmodule AB.Agent.FreehandParityTest do
     assert {:ok, groups} = JSON.decode(File.read!(transcript))
     assert length(groups) == 2
   end
+
+  test "DockerNative resolves container paths and mirrors all native tool schemas" do
+    alias AB.Agent.Tools.DockerNative
+
+    assert DockerNative.resolve_container_path(".", "/app") == "/app"
+    assert DockerNative.resolve_container_path("./", "/app") == "/app"
+    assert DockerNative.resolve_container_path("src/main.c", "/app") == "/app/src/main.c"
+
+    assert DockerNative.resolve_container_path("/etc/nginx/nginx.conf", "/app") ==
+             "/etc/nginx/nginx.conf"
+
+    pairs = [
+      {DockerNative.ReadFile, AB.Tools.Native.ReadFile},
+      {DockerNative.Search, AB.Tools.Native.Search},
+      {DockerNative.EditFile, AB.Tools.Native.EditFile},
+      {DockerNative.CreateFile, AB.Tools.Native.CreateFile},
+      {DockerNative.Shell, AB.Tools.Native.Shell},
+      {DockerNative.Write, AB.Agent.Tools.Write},
+      {DockerNative.List, AB.Agent.Tools.List}
+    ]
+
+    for {docker_mod, local_mod} <- pairs do
+      assert docker_mod.name() == local_mod.name()
+      assert docker_mod.effect_class() == local_mod.effect_class()
+      assert docker_mod.input_schema() == local_mod.input_schema()
+      assert docker_mod.path_fields() == []
+    end
+  end
 end
