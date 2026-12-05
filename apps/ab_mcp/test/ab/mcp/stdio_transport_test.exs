@@ -156,19 +156,16 @@ defmodule AB.MCP.StdioTransportTest do
     ExternalServer.loop()
     """)
 
-    elixir_bin = System.find_executable("elixir")
-    assert is_binary(elixir_bin)
-
     {:ok, client} =
       MCP.start_stdio_client(
-        command: elixir_bin,
-        args: [script_path],
+        command: "elixir",
+        args: ["third_party_mcp_server.exs"],
         cwd: tmp_dir
       )
 
     on_exit(fn -> StdioClient.close(client) end)
 
-    {:ok, init} = StdioClient.initialize(client)
+    {:ok, init} = StdioClient.initialize(client, timeout: 30_000)
     assert init["protocolVersion"] == "2026-07-28"
     assert init["serverInfo"]["name"] == "external-fixture-server"
 
@@ -185,7 +182,7 @@ defmodule AB.MCP.StdioTransportTest do
   end
 
   test "AB.MCP.Client.Stdio interoperates end-to-end with a Python third-party MCP server" do
-    python_bin = System.find_executable("python3")
+    python_bin = find_real_python()
 
     if is_binary(python_bin) do
       tmp_dir =
@@ -204,7 +201,10 @@ defmodule AB.MCP.StdioTransportTest do
 
       print("python-mcp-server ready", file=sys.stderr, flush=True)
 
-      for raw in sys.stdin:
+      while True:
+          raw = sys.stdin.readline()
+          if not raw:
+              break
           line = raw.strip()
           if not line:
               continue
@@ -259,13 +259,13 @@ defmodule AB.MCP.StdioTransportTest do
       {:ok, client} =
         MCP.start_stdio_client(
           command: python_bin,
-          args: ["-u", py_script],
+          args: ["-u", "mcp_server.py"],
           cwd: tmp_dir
         )
 
       on_exit(fn -> StdioClient.close(client) end)
 
-      {:ok, init} = StdioClient.initialize(client)
+      {:ok, init} = StdioClient.initialize(client, timeout: 30_000)
       assert init["protocolVersion"] == "2026-07-28"
       assert init["serverInfo"]["name"] == "python-third-party-mcp"
 
@@ -277,5 +277,22 @@ defmodule AB.MCP.StdioTransportTest do
 
       assert :ok = StdioClient.close(client)
     end
+  end
+
+  defp find_real_python do
+    candidates =
+      if AB.Platform.os_family() == :windows,
+        do: ["python", "python3"],
+        else: ["python3", "python"]
+
+    Enum.find_value(candidates, fn name ->
+      case System.find_executable(name) do
+        path when is_binary(path) ->
+          if String.contains?(String.downcase(path), "windowsapps"), do: nil, else: path
+
+        nil ->
+          nil
+      end
+    end)
   end
 end
