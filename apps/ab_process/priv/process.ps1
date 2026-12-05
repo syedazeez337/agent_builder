@@ -71,6 +71,7 @@ function Get-ProcessState([int]$processId, [string]$started) {
 
 function Stop-Tree([int]$ProcessId, [int]$timeoutMs = 3000) {
     if ($timeoutMs -le 0) { return $false }
+    if ($script:warmSecurity) { return Stop-WarmTree $ProcessId $timeoutMs }
     $killer = [Diagnostics.ProcessStartInfo]::new($taskkill, "/T /F /PID $ProcessId")
     $killer.UseShellExecute = $false
     $killer.CreateNoWindow = $true
@@ -326,11 +327,14 @@ function Stop-VerifiedChildRecord([string]$childPath, [int]$budgetMs = 4000, [bo
 
 function Write-ChildRecord([string]$lease, $child, [string]$fileName, [AllowEmptyString()][string]$arguments = '') {
     if (!$lease) { return }
-    $target = $lease + '.child'
-    $stage = Join-Path ([IO.Path]::GetDirectoryName($lease)) ('.ab-write-' + [Guid]::NewGuid().ToString('N'))
     $cmdDigest = 'sha256:' + (Get-Sha256Hex (Get-ExpectedCommandLine $fileName $arguments))
     $lines = @("$($child.Id)", $child.StartTime.ToUniversalTime().Ticks.ToString(), $cmdDigest, 'job')
-    $bytes = $utf8.GetBytes(($lines -join "`n") + "`n")
+    Write-NativeRecord ($lease + '.child') (($lines -join "`n") + "`n")
+}
+
+function Write-NativeRecord([string]$target, [string]$value) {
+    $stage = Join-Path ([IO.Path]::GetDirectoryName($target)) ('.ab-write-' + [Guid]::NewGuid().ToString('N'))
+    $bytes = $utf8.GetBytes($value)
     $delay = 10
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         try {
@@ -430,6 +434,11 @@ function Reap-SingleLease([string]$leasePath, $budget, [int]$budgetMs) {
         $doneExists = [IO.File]::Exists($donePath)
         $childExists = [IO.File]::Exists($childPath)
         if (!$leaseExists -and !$doneExists -and !$childExists) { return $true }
+        $lease = if ($leaseExists) { @(Read-Record $leasePath) } else { @() }
+        if ($leaseExists -and $lease.Count -ne 3) {
+            if (!(Test-WarmLease $lease $leasePath)) { return $false }
+            if (!(Test-CleanupReceipt $donePath)) { return Reap-WarmLease $lease $leasePath }
+        }
         if (Test-CleanupReceipt $donePath) {
             Remove-LeaseFiles $leasePath
             return $true
@@ -446,7 +455,6 @@ function Reap-SingleLease([string]$leasePath, $budget, [int]$budgetMs) {
             Remove-FileWithRetry $donePath
             return $true
         }
-        $lease = @(Read-Record $leasePath)
         $remMs = if ($budget) { [int]($budgetMs - $budget.ElapsedMilliseconds) } else { 3000 }
         if ($remMs -le 0) { return $false }
         if (Stop-VerifiedLease $lease ([Math]::Min(3000, $remMs))) {
@@ -482,9 +490,11 @@ function Reap-SingleLease([string]$leasePath, $budget, [int]$budgetMs) {
 
 $script:sweepCursor = $null
 $script:leaseCursors = @{}
+$script:warmRecoveryPending = $false
 
 function Reap-Session([string]$session, $budget = $null, [int]$budgetMs = 0) {
     $pending = $false
+    $held = $false
     $shardDirs = @(Get-ChildItem -LiteralPath $session -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -cmatch '^[0-9a-f]{2}$' -and
         !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
@@ -521,7 +531,7 @@ function Reap-Session([string]$session, $budget = $null, [int]$budgetMs = 0) {
             $script:leaseCursors[$session] = $item.Name
             try {
                 if (!(Reap-SingleLease $item.FullName $budget $budgetMs)) {
-                    $pending = $true
+                    if (Test-HeldLease $item.FullName) { $held = $true } else { $pending = $true }
                 }
             } catch {
                 $pending = $true
@@ -531,6 +541,9 @@ function Reap-Session([string]$session, $budget = $null, [int]$budgetMs = 0) {
     if ($pending) {
         [Console]::Write("PENDING`n")
         return $false
+    } elseif ($held) {
+        $script:leaseCursors.Remove($session)
+        return $true
     } else {
         $script:leaseCursors.Remove($session)
         foreach ($shard in $shardDirs) {
@@ -543,7 +556,7 @@ function Reap-Session([string]$session, $budget = $null, [int]$budgetMs = 0) {
             try { [IO.Directory]::Delete($shard.FullName) } catch [IO.IOException] {}
         }
         foreach ($item in Get-ChildItem -LiteralPath $session -File -Force -ErrorAction SilentlyContinue) {
-            if ($item.Name -cmatch '^r-[0-9a-f]{32}\.(?:done|child)$|^\.ab-write-' -and
+            if ($item.Name -cmatch '^r-[0-9a-f]{32}\.(?:done|child)$|^\.ab-write-|^dead-[0-9a-f]{32}$|^host$' -and
                 !($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 Remove-FileWithRetry $item.FullName
             }
@@ -557,6 +570,7 @@ function Reap-Session([string]$session, $budget = $null, [int]$budgetMs = 0) {
 function Sweep-DeadSessions([string]$root, [string]$session, [int]$budgetMs = 8000) {
     $budget = [Diagnostics.Stopwatch]::StartNew()
     $allClean = $true
+    $script:warmRecoveryPending = $false
     foreach ($tracked in @($script:leaseCursors.Keys)) {
         if (![IO.Directory]::Exists($tracked)) {
             $script:leaseCursors.Remove($tracked)
@@ -589,6 +603,24 @@ function Sweep-DeadSessions([string]$root, [string]$session, [int]$budgetMs = 80
         $script:sweepCursor = $dir.Name
         try {
             $old = @(Read-Record (Join-Path $dir.FullName 'owner'))
+            $previous = $dir.Name -ceq $env:AB_PROCESS_PREVIOUS_SESSION
+            $warm = Test-Path -LiteralPath (Join-Path $dir.FullName 'warm')
+            if ($warm -or $previous) {
+                if (!$previous -and !(Test-WarmOwnerDead $dir.FullName $old)) { continue }
+                $fence = Fence-WarmHelper $dir.FullName
+                if ($fence -eq 'pending') {
+                    $allClean = $false
+                    $script:warmRecoveryPending = $true
+                    [Console]::Write("PENDING`n")
+                    continue
+                }
+                if ($fence -eq 'held') { continue }
+                if (!(Reap-Session $dir.FullName $budget $budgetMs)) {
+                    $allClean = $false
+                    $script:warmRecoveryPending = $true
+                }
+                continue
+            }
             if ($old.Count -eq 3) {
                 $verified = Test-Identity $old
                 if ($verified -eq $false) {
@@ -615,16 +647,67 @@ function Start-Guardian {
     $stage = Join-Path $session 'owner.stage'
     [IO.File]::WriteAllLines($stage, $identity, $utf8)
     [IO.File]::Move($stage, (Join-Path $session 'owner'))
+    $warmEnabled = $env:AB_PROCESS_WARM_GUARDIAN -ceq '1'
+    $testDir = $env:AB_PROCESS_WARM_TEST_DIR
+    $watch = $null
+    $reader = $null
+    if ($warmEnabled) {
+        Write-WarmHost $session
+        $reader = New-ControlReader
+    }
 
-    [void](Sweep-DeadSessions $root $session 8000)
     try {
+        $clean = Sweep-DeadSessions $root $session 8000
         if (!(Test-JobObjectSupport)) {
             [Console]::Write("UNAVAILABLE job_object`n")
             return
         }
+        if ($warmEnabled -or $script:warmRecoveryPending) {
+            if (!$reader) { $reader = New-ControlReader }
+            $delay = 100
+            while (!$clean -and ($warmEnabled -or $script:warmRecoveryPending)) {
+                if ($null -ne (Read-ControlLine $reader) -or $reader.Closed) { return }
+                [Threading.Thread]::Sleep($delay)
+                $delay = [Math]::Min(4000, $delay * 2)
+                $clean = Sweep-DeadSessions $root $session 5000
+            }
+        }
         [Console]::Write("READY`n")
-        while ($null -ne ($cmd = [Console]::In.ReadLine())) {
-            if ($cmd -eq 'SWEEP') {
+        while ($true) {
+            if ($warmEnabled) {
+                if ($testDir -and [IO.File]::Exists((Join-Path $testDir 'guardian.control.hold'))) {
+                    $checkpoint = @{
+                        Id = 'guardian'; TestDir = $testDir
+                        Cancel = [Threading.Tasks.TaskCompletionSource[bool]]::new()
+                    }
+                    if (!(Wait-WarmCheckpoint $checkpoint 'control')) { return }
+                }
+                if ($watch -and !(Update-WarmWatch $watch)) {
+                    Close-WarmWatch $watch
+                    $watch = $null
+                }
+                $cmd = Read-ControlLine $reader
+                if ($reader.Closed) { break }
+                if ($null -eq $cmd) {
+                    [Threading.Thread]::Sleep(20)
+                    continue
+                }
+            } else {
+                $cmd = [Console]::In.ReadLine()
+                if ($null -eq $cmd) { break }
+            }
+            if ($warmEnabled -and $cmd -ceq 'FENCE') {
+                Close-WarmWatch $watch
+                $watch = $null
+                $fence = Fence-WarmHelper $session
+                $status = if ($fence -eq 'clean') { 'ok' } else { 'pending' }
+                [Console]::Write("WARM $status`n")
+            } elseif ($warmEnabled -and $cmd -ceq 'WATCH') {
+                Close-WarmWatch $watch
+                $watch = New-WarmWatch $session
+                $status = if ($watch) { 'ok' } else { 'pending' }
+                [Console]::Write("WARM $status`n")
+            } elseif ($cmd -eq 'SWEEP') {
                 try {
                     if (Sweep-DeadSessions $root $session 5000) {
                         [Console]::Write("SWEPT`n")
@@ -654,11 +737,17 @@ function Start-Guardian {
             }
         }
     } finally {
-        [void](Reap-Session $session)
+        if ($reader) { Close-ControlReader $reader }
+        Close-WarmWatch $watch
+        if (!$warmEnabled) {
+            [void](Reap-Session $session)
+        } elseif ((Fence-WarmHelper $session) -eq 'clean') {
+            [void](Reap-Session $session $([Diagnostics.Stopwatch]::StartNew()) 8000)
+        }
     }
 }
 
-function Read-Field($stream, $controlRead, $clock, [int]$timeout = 12000) {
+function Read-Field($stream, $controlRead, $clock, [int]$timeout = 12000, $frame = $null) {
     $field = [IO.MemoryStream]::new()
     try {
         while (!$controlRead.IsCompleted -and $clock.ElapsedMilliseconds -lt $timeout) {
@@ -670,6 +759,10 @@ function Read-Field($stream, $controlRead, $clock, [int]$timeout = 12000) {
                     $cause.SocketErrorCode -in @('TimedOut', 'WouldBlock')) { continue }
                 throw
             }
+            if ($frame) {
+                $frame.Remaining--
+                if ($frame.Remaining -lt 0) { throw 'Launch frame too large' }
+            }
             if ($byte -eq 0) { return $utf8.GetString($field.ToArray()) }
             if ($byte -lt 0 -or $field.Length -ge 262144) { throw 'Invalid launch frame' }
             $field.WriteByte([byte]$byte)
@@ -680,8 +773,8 @@ function Read-Field($stream, $controlRead, $clock, [int]$timeout = 12000) {
     }
 }
 
-function Read-Count($stream, $controlRead, $clock) {
-    $field = Read-Field $stream $controlRead $clock
+function Read-Count($stream, $controlRead, $clock, $frame = $null) {
+    $field = Read-Field $stream $controlRead $clock 12000 $frame
     if ($field -notmatch '^[0-9]{1,4}$' -or [int]$field -gt 4096) { throw 'Invalid count' }
     return [int]$field
 }
@@ -975,6 +1068,7 @@ function Start-Worker {
     try {
         [void]$child.StartTime
         [void]$child.Handle
+        [Console]::Write("CREATED $($child.StartTime.ToUniversalTime().Ticks)`n")
         Write-ChildRecord $lease $child $start.FileName $start.Arguments
         [Console]::Write("INPUT`n")
         Pump-Child $child $client $inputStream $network $controlRead $lease
@@ -1062,7 +1156,8 @@ function Pump-Child($child, $client, $inputStream, $network, $controlRead, $leas
     $handle = [Microsoft.Win32.SafeHandles.SafePipeHandle]::new($stdin.SafeFileHandle.DangerousGetHandle(), $false)
     $pipe = [IO.Pipes.AnonymousPipeClientStream]::new([IO.Pipes.PipeDirection]::Out, $handle)
     try {
-        Invoke-Pump $child $client $stdin $pipe $inputStream $network $controlRead $lease
+        Invoke-Pump $child $client $stdin $pipe $inputStream $network $controlRead $lease `
+            $child.StandardOutput.BaseStream $child.StandardError.BaseStream
     } finally {
         $pipe.Dispose()
         $stdin.Dispose()
@@ -1075,25 +1170,34 @@ function Test-PendingAck($pump) {
     )
 }
 
-function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $controlRead, $lease) {
+function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $controlRead, $lease,
+    $stdout, $stderr, $warmJob = [IntPtr]::Zero, $warmRequest = $null) {
     $inputSocket = $client.GetStream()
     $pump = @{
         Stream = $inputStream; Buffer = [byte[]]::new(8192)
         HeaderSize = 0; Remaining = 0; Ack = $utf8.GetBytes("WRITTEN`n")
     }
     Read-InputPart $pump 'header' 0 8
-    $sources = @($child.StandardOutput.BaseStream, $child.StandardError.BaseStream)
+    $sources = @($stdout, $stderr)
     $buffers = @([byte[]]::new(8192), [byte[]]::new(8192))
     $reads = @($sources[0].ReadAsync($buffers[0], 0, 8192), $sources[1].ReadAsync($buffers[1], 0, 8192))
     $write = $null
     $prefer = 0
     $swept = $false
     $ackClock = $null
+    $cleanupClock = $null
 
     while (!$swept -or $reads[0] -or $reads[1] -or $write -or (Test-PendingAck $pump)) {
         if ($controlRead.IsCompleted) {
+            if (!$cleanupClock) { $cleanupClock = [Diagnostics.Stopwatch]::StartNew() }
+            if ($warmJob -ne [IntPtr]::Zero) {
+                $warmRequest.Cleanup = $cleanupClock
+                if (!$swept -and !(Stop-OwnedChild $child)) { throw 'Warm job cleanup failed' }
+                return 'clean'
+            }
             if (!$swept -and !(Stop-OwnedChild $child)) { exit 125 }
             Complete-WorkerCleanup $lease 'clean'
+            [Console]::Write("CLEANUP $($cleanupClock.ElapsedMilliseconds)`n")
             [Console]::Write("CLEAN`n")
             return
         }
@@ -1113,7 +1217,15 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
             }
         }
         if (!$swept -and $child.HasExited) {
-            if (!(Stop-RemainingChildren $child)) { exit 125 }
+            $cleanupClock = [Diagnostics.Stopwatch]::StartNew()
+            if ($warmJob -ne [IntPtr]::Zero) {
+                $warmRequest.Cleanup = $cleanupClock
+                if (!(Test-WarmJobEmpty $warmJob)) {
+                    if (!(Wait-WarmCheckpoint $warmRequest 'cleanup') -or !(Stop-RemainingChildren $child)) {
+                        throw 'Warm descendant cleanup failed'
+                    }
+                }
+            } elseif (!(Stop-RemainingChildren $child)) { exit 125 }
             $swept = $true
         }
         if ($write -and $write.IsCompleted) {
@@ -1148,8 +1260,10 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
     if ($pump) {
         try { $client.Client.Shutdown([Net.Sockets.SocketShutdown]::Send) } catch {}
     }
+    if ($warmJob -ne [IntPtr]::Zero) { return "exit $($child.ExitCode)" }
     $status = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$child.ExitCode), 0)
     Complete-WorkerCleanup $lease "exit $status"
+    [Console]::Write("CLEANUP $($cleanupClock.ElapsedMilliseconds)`n")
     [Console]::Write("EXIT $status`n")
 }
 
@@ -1172,9 +1286,15 @@ try {
     $witness = [Threading.EventWaitHandle]::new($true, [Threading.EventResetMode]::ManualReset,
         (Get-WitnessName $identity))
     try {
+        if ($Mode -in @('guardian', 'warm')) { . (Join-Path $PSScriptRoot 'warm.ps1') }
         switch ($Mode) {
             'guardian' { Start-Guardian }
             'worker' { Start-Worker }
+            'warm' {
+                try { Start-WarmLauncher } catch { [Environment]::Exit(125) }
+                # Disposing the runspace pool can wait for blocked native I/O.
+                [Environment]::Exit(0)
+            }
             default { exit 125 }
         }
     } finally {

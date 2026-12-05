@@ -28,6 +28,12 @@ defmodule AB.Process.Guardian do
 
   def session(server \\ __MODULE__), do: GenServer.call(server, :session, @boot_timeout + 1_000)
 
+  def warm_command(server, command) when command in [:fence, :watch] do
+    GenServer.call(server, {:warm_command, command}, @reap_timeout + 500)
+  catch
+    :exit, _ -> {:error, :guardian_unavailable}
+  end
+
   def reap_lease(id, timeout \\ 4_500, server \\ __MODULE__)
       when is_binary(id) and is_integer(timeout) and timeout > 0 do
     GenServer.call(server, {:reap_lease, id, timeout}, timeout)
@@ -94,6 +100,8 @@ defmodule AB.Process.Guardian do
       worker_monitors: %{},
       reap_waiters: %{},
       waiters: [],
+      warm_request: nil,
+      windows_backend: Keyword.get(opts, :windows_backend, :per_job),
       dir: nil,
       retry: @retry_min,
       root: Keyword.fetch!(opts, :root),
@@ -125,7 +133,7 @@ defmodule AB.Process.Guardian do
 
     with {:ok, root} <- state.root,
          {:ok, helper} <- state.helper,
-         {:ok, port} <- state.open.(helper, "guardian", id, [{"AB_PROCESS_ROOT", root}]) do
+         {:ok, port} <- state.open.(helper, "guardian", id, guardian_env(state, root)) do
       monitor = Port.monitor(port)
       timer = Process.send_after(self(), {:boot_timeout, monitor}, @boot_timeout)
 
@@ -140,6 +148,28 @@ defmodule AB.Process.Guardian do
        }}
     else
       {:error, reason} -> {:noreply, retry(state, reason)}
+    end
+  end
+
+  defp guardian_env(state, root) do
+    base = [{"AB_PROCESS_ROOT", root}]
+    previous = :persistent_term.get({__MODULE__, :warm_session}, nil)
+
+    base =
+      case previous do
+        {^root, dir} -> [{"AB_PROCESS_PREVIOUS_SESSION", Path.basename(dir)} | base]
+        _ -> base
+      end
+
+    if state.windows_backend == :warm do
+      [
+        {"AB_PROCESS_WARM_GUARDIAN", "1"},
+        {"AB_PROCESS_NODE_PID", System.pid()},
+        {"AB_PROCESS_WARM_TEST_DIR", Application.get_env(:ab_process, :windows_test_dir) || false}
+        | base
+      ]
+    else
+      base
     end
   end
 
@@ -160,6 +190,25 @@ defmodule AB.Process.Guardian do
 
   def handle_call(:session, _from, state), do: {:reply, {:error, :guardian_unavailable}, state}
 
+  def handle_call(
+        {:warm_command, command},
+        from,
+        %{phase: :ready, windows_backend: :warm, warm_request: nil} = state
+      ) do
+    frame = if command == :fence, do: "FENCE\n", else: "WATCH\n"
+
+    if send_port_command(state.port, frame) do
+      token = make_ref()
+      timer = Process.send_after(self(), {:warm_timeout, token}, @reap_timeout)
+      {:noreply, %{state | warm_request: {from, timer, token}}}
+    else
+      {:reply, {:error, :guardian_unavailable}, state}
+    end
+  end
+
+  def handle_call({:warm_command, _command}, _from, state),
+    do: {:reply, {:error, :guardian_unavailable}, state}
+
   def handle_call({:reap_lease, id, timeout}, from, %{phase: :ready, port: port} = state)
       when is_port(port) and is_integer(timeout) and timeout > 0 do
     state = prune_reap_waiters(state)
@@ -178,6 +227,7 @@ defmodule AB.Process.Guardian do
         case add_reap_waiter(state, id, from, timeout) do
           {:ok, next_state} ->
             if send_port_command(port, "REAP #{id}\n") do
+              notify_warm_reap(state, id)
               seq = next_state.reap_seq + 1
               in_flight = Map.put(next_state.in_flight_reaps, id, %{kind: :initial, seq: seq})
               pending = List.delete(next_state.pending_reaps, id)
@@ -265,8 +315,30 @@ defmodule AB.Process.Guardian do
   end
 
   @impl true
+  def handle_info(
+        {port, {:data, {:eol, "WARM " <> result}}},
+        %{port: port, warm_request: {from, timer, _}} = state
+      )
+      when result in ["ok", "pending"] do
+    Process.cancel_timer(timer)
+    GenServer.reply(from, if(result == "ok", do: :ok, else: {:error, :recovery_pending}))
+    {:noreply, %{state | warm_request: nil}}
+  end
+
+  def handle_info({:warm_timeout, token}, %{warm_request: {from, _, token}} = state) do
+    GenServer.reply(from, {:error, :guardian_unavailable})
+    report(:warm_command_timeout)
+    {:stop, :normal, %{state | warm_request: nil}}
+  end
+
   def handle_info({port, {:data, {:eol, "READY"}}}, %{port: port, phase: :booting} = state) do
     Process.cancel_timer(state.timer)
+
+    if state.windows_backend == :warm do
+      {:ok, root} = state.root
+      :persistent_term.put({__MODULE__, :warm_session}, {root, state.dir})
+    end
+
     Enum.each(state.waiters, &GenServer.reply(&1, {:ok, session_value(state)}))
     report(:ready)
 
@@ -557,6 +629,7 @@ defmodule AB.Process.Guardian do
     {in_flight, seq, unsent} =
       Enum.reduce(batch, init, fn id, {acc, cur_seq, failed} ->
         if send_port_command(port, "REAP #{id}\n") do
+          notify_warm_reap(state, id)
           next_seq = cur_seq + 1
           {Map.put(acc, id, %{kind: :retry, seq: next_seq}), next_seq, failed}
         else
@@ -610,6 +683,7 @@ defmodule AB.Process.Guardian do
         eligible? = not active_worker?(state, id) and not tracked?
 
         if eligible? and send_port_command(port, "REAP #{id}\n") do
+          notify_warm_reap(state, id)
           next_seq = cur_seq + 1
           {Map.put(acc, id, %{kind: :sweep, seq: next_seq}), next_seq, id}
         else
@@ -958,6 +1032,13 @@ defmodule AB.Process.Guardian do
 
   defp valid_id?(id), do: is_binary(id) and Regex.match?(~r/\A[0-9a-f]{32}\z/, id)
 
+  defp notify_warm_reap(%{windows_backend: :warm}, id) do
+    if launcher = Process.whereis(AB.Process.Launcher),
+      do: send(launcher, {:reap_warm_job, self(), id})
+  end
+
+  defp notify_warm_reap(_state, _id), do: :ok
+
   defp send_port_command(port, command) do
     Port.command(port, command, [:nosuspend])
   rescue
@@ -993,8 +1074,8 @@ defmodule AB.Process.Guardian do
 
   defp maybe_schedule_sweep(state), do: state
 
-  defp session_value(%{dir: dir, helper: {:ok, helper}}),
-    do: %{dir: dir, helper: helper, guardian: self()}
+  defp session_value(%{dir: dir, helper: {:ok, helper}} = state),
+    do: %{dir: dir, helper: helper, guardian: self(), windows_backend: state.windows_backend}
 
   defp close(port) when is_port(port) do
     if Port.info(port), do: Port.close(port)

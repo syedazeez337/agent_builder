@@ -1,9 +1,36 @@
 ExUnit.start()
+ExUnit.configure(exclude: [:bench | ExUnit.configuration()[:exclude] || []])
 
 defmodule AB.Process.TestFixture do
   import ExUnit.Assertions
 
   alias AB.Platform.Executable
+
+  def configure_process_app(settings) do
+    previous =
+      Enum.map(settings, fn {key, _} -> {key, Application.fetch_env(:ab_process, key)} end)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      :ok = Application.stop(:ab_process)
+
+      Enum.each(previous, fn
+        {key, {:ok, value}} -> Application.put_env(:ab_process, key, value)
+        {key, :error} -> Application.delete_env(:ab_process, key)
+      end)
+
+      assert {:ok, _} = Application.ensure_all_started(:ab_process)
+    end)
+
+    restart_process_app(settings)
+  end
+
+  def restart_process_app(settings) do
+    assert :ok = Application.stop(:ab_process)
+    Enum.each(settings, fn {key, value} -> Application.put_env(:ab_process, key, value) end)
+    started = System.monotonic_time()
+    assert {:ok, _} = Application.ensure_all_started(:ab_process)
+    started
+  end
 
   def unix_helper_shell do
     case AB.Process.Transport.helper_config() do

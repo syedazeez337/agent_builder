@@ -2,6 +2,7 @@ defmodule AB.Process.RegistrationTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
+  alias AB.Platform.Files.Adapter
   alias AB.Process.{TestFixture, Transport}
 
   @tag :tmp_dir
@@ -60,6 +61,96 @@ defmodule AB.Process.RegistrationTest do
 
     {_socket, task, _} = connect(Path.join(existing, "lease"), "token", "token")
     assert {:error, {:state_file, _}} = Task.await(task, 3_000)
+  end
+
+  @tag :tmp_dir
+  test "warm registration rejects a full disk or denied write before dispatch", %{tmp_dir: root} do
+    warm = %{controller: self(), generation: Transport.id(), identity: "7\n123\nhelper\n"}
+    path = Transport.lease_path(root, Transport.id())
+    tokens = {Transport.id(), Transport.id()}
+
+    for {reason, adapter} <- [
+          {:enospc, %Adapter{sync: fn _ -> {:error, :enospc} end}},
+          {:eacces, %Adapter{open: fn _, _ -> {:error, :eacces} end}}
+        ] do
+      assert {:error, {:state_file, ^reason}} =
+               Transport.register_warm(
+                 nil,
+                 self(),
+                 tokens,
+                 path,
+                 Transport.id(),
+                 warm,
+                 1,
+                 System.monotonic_time(:millisecond) + 2_000,
+                 adapter: adapter,
+                 retries: 0
+               )
+
+      refute File.exists?(path)
+    end
+  end
+
+  @tag :tmp_dir
+  test "warm data channels authenticate in both directions after intent publication", %{
+    tmp_dir: root
+  } do
+    parent = self()
+    {:ok, listener} = Transport.listen()
+    {:ok, {_, port}} = :inet.sockname(listener)
+    id = Transport.id()
+    generation = Transport.id()
+    token = Transport.id()
+    proof = Transport.id()
+    identity = "7\n123\nhelper\n"
+    path = Transport.lease_path(root, id)
+
+    controller =
+      start_supervised!(
+        {Task,
+         fn ->
+           receive do
+             {:"$gen_call", from,
+              {:launch, ^generation, ^parent, ^id, {^token, ^proof}, ^port, _}} ->
+               send(parent, {:launch, File.read(path)})
+               GenServer.reply(from, :ok)
+           after
+             2_000 -> :ok
+           end
+         end}
+      )
+
+    task =
+      Task.Supervisor.async_nolink(AB.Process.Tasks, fn ->
+        warm = %{controller: controller, generation: generation, identity: identity}
+
+        Transport.register_warm(
+          listener,
+          parent,
+          {token, proof},
+          path,
+          id,
+          warm,
+          port,
+          System.monotonic_time(:millisecond) + 2_000
+        )
+      end)
+
+    intent = "warm-v1\n#{generation}\n#{id}\n#{identity}"
+    assert_receive {:launch, {:ok, ^intent}}, 2_000
+    peer_options = [:binary, active: false]
+    proof_frame = proof <> <<0>>
+
+    peers =
+      for _ <- 1..2 do
+        assert {:ok, peer} = :gen_tcp.connect({127, 0, 0, 1}, port, peer_options, 2_000)
+        assert :ok = :gen_tcp.send(peer, [token, "\n"])
+        assert {:ok, ^proof_frame} = :gen_tcp.recv(peer, 33, 2_000)
+        peer
+      end
+
+    assert {:ok, {_, _}} = Task.await(task, 2_000)
+    Enum.each(peers, &:gen_tcp.close/1)
   end
 
   property "a launch field containing NUL is rejected before opening a helper" do

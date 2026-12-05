@@ -7,6 +7,16 @@ defmodule AB.Process.RunnerTest do
 
   @moduletag :native_process
 
+  setup_all do
+    if AB.Platform.os_family() == :windows and System.get_env("AB_PROCESS_TEST_BACKEND") == "warm" do
+      TestFixture.configure_process_app(windows_backend: :warm)
+      assert {:ok, session} = AB.Process.Guardian.session()
+      assert {:ok, %{warm: _}} = AB.Process.Launcher.session(session)
+    end
+
+    :ok
+  end
+
   test "streams merged output and reports the actual exit status" do
     job = start("IO.write(\"notice\\r\\ntail\"); System.halt(7)")
     assert Runner.next(job) == {:ok, {:line, "notice"}}

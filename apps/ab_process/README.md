@@ -109,6 +109,78 @@ and enters `:configuration_error` with `{:error, :job_object_unavailable}`
 (and telemetry `outcome: :job_object_unavailable`) if Windows rejects
 nesting; worker-level assignment failures return `{:error, :job_object_failed}`.
 
+### Warm Windows backend
+
+`:per_job` remains the default. To opt in, set
+`config :ab_process, :windows_backend, :warm` before the app starts.
+The controller waits for the guardian's recovery and probes the actual
+process-creation path before `AB.Process.start/2` admits work. When nested
+jobs work and Windows lacks the required process creation attributes, the
+controller selects the per-job backend for that session.
+
+The controller and the helper use private inherited pipes for versioned
+control frames with a generation and an increasing request sequence. The
+helper shares the emitted bindings across up to 32 PowerShell runspaces.
+Each runspace opens two mutually authenticated loopback data channels
+and creates a Job Object before using `CreateProcessW` with an explicit
+job list and stdio handle list. Each target inherits its own stdio handles.
+Closing an armed job handle reaps its contained tree.
+
+The guardian verifies a helper's PID, creation time and kernel witness
+while holding its process handle. A stale or wedged generation is fenced
+before new work is admitted. The helper exits on control EOF, six seconds
+without control traffic, or loss of its native guardian. The guardian
+watches helper progress and terminates a pinned helper after eight seconds
+without progress. A controller failure or native helper loss can end all
+jobs in that generation. During normal cancellation, the controller sends
+a job-specific signal independently of the data sockets. If the runspace
+stalls during cancellation, the helper can terminate that job after six
+seconds.
+
+Warm leases record the format, generation, job ID and helper identity.
+The helper checks the intent before creating the target. It records
+`.child` and flushes `.done` before disarming containment. Reaping a
+single lease asks the live controller to cancel the named job. If the
+native receipt is missing, recovery retains the intent while its helper
+is live. Once the generation is fenced, recovery uses its archived helper
+identity to reconcile outstanding leases. Ambiguous records remain on
+disk for inspection. The guardian still reads the original lease format.
+
+Windows timings under `[:ab, :process]` include `:launcher` for warm
+readiness and dispatch queue depth, `:intent`, `:handshake`,
+`:target_created`, `:native_cleanup` and `:cleanup` for ledger cleanup.
+The target creation event includes the Windows process creation time in
+Unix-epoch nanoseconds. Duration measurements use monotonic time.
+
+Run the native checks in a regular Windows shell. From the repository
+root, run `mix check`. From `apps/ab_process`, run the warm fault suite
+and the benchmark.
+
+```powershell
+mix test test/warm_launcher_test.exs
+$env:AB_PROCESS_TEST_BACKEND = 'warm'
+mix test test/runner_test.exs
+Remove-Item Env:AB_PROCESS_TEST_BACKEND
+mix test test/warm_bench_test.exs --include bench --trace
+```
+
+The benchmark reports cold readiness separately and measures 100
+sequential and 100 concurrent launches per backend with concurrency
+eight. It prints p50 and p95 for target creation, terminal delivery
+and the measured stages. Also record the `ab_workspace` suite wall
+time in both modes on the same host. From `apps/ab_workspace`, run:
+
+```powershell
+Measure-Command { mix test }
+$env:MIX_ENV = 'test'
+Measure-Command {
+    mix run --no-start -e 'Application.put_env(:ab_process, :windows_backend, :warm); Mix.Task.run("test")'
+}
+Remove-Item Env:MIX_ENV
+```
+
+Run `mix check` on macOS and Linux to cover the Unix path.
+
 ## Supported limits
 
 - **Unix PID-reuse races.** Pure-shell helpers cannot use `pidfd` for atomic

@@ -3,7 +3,7 @@ defmodule AB.Process.Worker do
   @behaviour :gen_statem
   require Logger
 
-  alias AB.Process.{Admissions, Framer, Guardian, Transport}
+  alias AB.Process.{Admissions, Framer, Guardian, Launcher, Transport}
 
   @setup_timeout 14_000
   @cleanup_timeout 8_000
@@ -57,6 +57,7 @@ defmodule AB.Process.Worker do
       guardian: session.guardian,
       lease: Transport.lease_path(session.dir, id),
       helper: session.helper,
+      warm: Map.get(session, :warm),
       admission_token: token,
       admission_deadline: admission_deadline,
       spec: nil,
@@ -183,7 +184,13 @@ defmodule AB.Process.Worker do
         registered: true
     }
 
-    case task(fn -> Transport.send_spec(input_socket, wire) end) do
+    send_spec =
+      case Map.get(data, :warm) do
+        nil -> fn -> Transport.send_spec(input_socket, wire) end
+        _ -> fn -> Transport.send_spec(input_socket, wire, data.deadline) end
+      end
+
+    case task(send_spec) do
       {:ok, ref} -> progress(:running, %{data | task: {ref, :spec}})
       {:error, reason} -> stop(%{data | not_launched: true}, reason)
     end
@@ -213,7 +220,23 @@ defmodule AB.Process.Worker do
         %{task: {ref, :register}} = data
       ) do
     Process.demonitor(ref, [:flush])
-    stop(%{data | task: nil}, :state_unwritable)
+
+    if Map.get(data, :warm) do
+      finish(%{data | task: nil}, {:error, :state_unwritable})
+    else
+      stop(%{data | task: nil}, :state_unwritable)
+    end
+  end
+
+  def handle_event(
+        :info,
+        {ref, {:error, reason}},
+        :starting,
+        %{task: {ref, :register}, warm: warm} = data
+      )
+      when not is_nil(warm) and reason in [:overloaded, :timeout, :launcher_unavailable] do
+    Process.demonitor(ref, [:flush])
+    stop(%{data | task: nil}, reason)
   end
 
   def handle_event(:info, {ref, {:error, _}}, :starting, %{task: {ref, :register}} = data) do
@@ -231,8 +254,55 @@ defmodule AB.Process.Worker do
     initial_input(%{data | accepts_input: true})
   end
 
+  def handle_event(
+        :info,
+        {port, {:data, {:eol, "CREATED " <> ticks}}},
+        phase,
+        %{port: port} = data
+      )
+      when phase in [:running, :stopping] do
+    case Integer.parse(ticks) do
+      {ticks, ""} when ticks > 621_355_968_000_000_000 ->
+        :telemetry.execute(
+          [:ab, :process, :target_created],
+          %{
+            system_time: (ticks - 621_355_968_000_000_000) * 100,
+            duration: System.monotonic_time() - data.started
+          },
+          %{job_id: data.id, worker: self()}
+        )
+
+      _ ->
+        :ok
+    end
+
+    :keep_state_and_data
+  end
+
   def handle_event(:info, {:DOWN, ref, :process, _, _}, :finished, %{owner_monitor: ref} = data),
     do: {:stop, :normal, data}
+
+  def handle_event(
+        :info,
+        {port, {:data, {:eol, "CLEANUP " <> millis}}},
+        phase,
+        %{port: port} = data
+      )
+      when phase in [:running, :stopping] do
+    case Integer.parse(millis) do
+      {elapsed, ""} when elapsed >= 0 ->
+        :telemetry.execute(
+          [:ab, :process, :native_cleanup],
+          %{duration: System.convert_time_unit(elapsed, :millisecond, :native)},
+          %{job_id: data.id}
+        )
+
+      _ ->
+        :ok
+    end
+
+    :keep_state_and_data
+  end
 
   def handle_event(:info, {:DOWN, ref, :process, _, _}, phase, %{owner_monitor: ref} = data)
       when phase in [:stopping, :reconciling] do
@@ -312,6 +382,11 @@ defmodule AB.Process.Worker do
     progress(phase, %{data | native_result: :job_object_failed, not_launched: true})
   end
 
+  def handle_event(:info, {port, {:data, {:eol, "TIMED_OUT"}}}, phase, %{port: port} = data)
+      when phase in [:starting, :running] do
+    stop(data, :timeout)
+  end
+
   def handle_event(:info, {port, {:data, {:eol, message}}}, phase, %{port: port} = data)
       when phase in [:starting, :running, :stopping] and message in ["SPAWN", "CLEAN"] do
     native_result = if message == "SPAWN", do: :spawn_failed, else: :clean
@@ -323,6 +398,15 @@ defmodule AB.Process.Worker do
       do: progress(phase, %{data | port_exit: true, port_status: status})
 
   def handle_event(:info, {:DOWN, ref, :port, _, _}, phase, %{port_monitor: ref} = data)
+      when phase in [:starting, :running, :stopping],
+      do: progress(phase, %{data | port_exit: true})
+
+  def handle_event(
+        :info,
+        {:DOWN, ref, :process, pid, _},
+        phase,
+        %{port_monitor: ref, port: pid} = data
+      )
       when phase in [:starting, :running, :stopping],
       do: progress(phase, %{data | port_exit: true})
 
@@ -412,7 +496,7 @@ defmodule AB.Process.Worker do
 
   @impl true
   def terminate(_reason, _phase, data) do
-    signal(data.port)
+    signal_job(data)
     close_port(data.port)
     close_socket(data.input)
     close_socket(data.socket)
@@ -427,6 +511,24 @@ defmodule AB.Process.Worker do
       {key, _} when key in [:queue, :postponed, :log] -> {key, []}
       entry -> entry
     end)
+  end
+
+  defp start_helper(%{warm: %{controller: controller} = warm} = data) do
+    {:ok, {_ip, number}} = :inet.sockname(data.listener)
+    tokens = {Transport.id(), Transport.id()}
+    owner = self()
+    %{listener: listener, lease: path, id: id} = data
+    monitor = Process.monitor(controller)
+    data = %{data | port: controller, port_monitor: monitor}
+
+    deadline = data.deadline
+
+    case task(fn ->
+           Transport.register_warm(listener, owner, tokens, path, id, warm, number, deadline)
+         end) do
+      {:ok, ref} -> {:keep_state, %{data | task: {ref, :register}}}
+      {:error, reason} -> finish(data, {:error, reason})
+    end
   end
 
   defp start_helper(data) do
@@ -491,6 +593,10 @@ defmodule AB.Process.Worker do
   end
 
   defp input_result(:spec, :ok, data), do: initial_input(data)
+
+  defp input_result(:spec, {:error, :timeout}, %{warm: warm} = data) when not is_nil(warm),
+    do: stop(data, :timeout)
+
   defp input_result(:spec, {:error, _}, data), do: stop(data, :registration_failed)
   defp input_result(:initial, :ok, data), do: progress(:running, data)
 
@@ -601,7 +707,7 @@ defmodule AB.Process.Worker do
   defp progress(phase, data, actions), do: {:next_state, phase, data, actions}
 
   defp stop(data, reason, actions \\ []) do
-    signal(data.port)
+    signal_job(data)
     close_socket(data.listener)
     {data, actions} = finish_input(data, actions)
     data = close_input(data)
@@ -650,6 +756,7 @@ defmodule AB.Process.Worker do
 
   defp finish_input(data, actions), do: {data, actions}
 
+  defp receipt_value(data) when is_map_key(data, :warm) and not is_nil(data.warm), do: :recorded
   defp receipt_value(%{not_launched: true}), do: "not_launched"
 
   # CLEAN is sent only after the native helper has verified target cleanup.
@@ -678,7 +785,18 @@ defmodule AB.Process.Worker do
     value = receipt_value(data)
 
     case task(AB.Process.Receipts, {:ab_process_receipt, id}, fn ->
-           reconcile_lease(id, lease, value, guardian)
+           started = System.monotonic_time()
+           result = reconcile_lease(id, lease, value, guardian)
+
+           if AB.Platform.os_family() == :windows do
+             :telemetry.execute(
+               [:ab, :process, :cleanup],
+               %{duration: System.monotonic_time() - started},
+               %{job_id: id, outcome: if(result == :ok, do: :ok, else: :pending)}
+             )
+           end
+
+           result
          end) do
       {:ok, ref} ->
         {:next_state, :reconciling, %{data | task: {ref, :receipt}},
@@ -772,13 +890,16 @@ defmodule AB.Process.Worker do
 
   defp signal(nil), do: false
 
+  defp signal_job(%{warm: warm, id: id}) when not is_nil(warm), do: Launcher.cancel(warm, id)
+  defp signal_job(data), do: signal(data.port)
+
   defp close_port(port) when is_port(port) do
     if Port.info(port), do: Port.close(port)
   rescue
     ArgumentError -> :ok
   end
 
-  defp close_port(nil), do: :ok
+  defp close_port(_shared_or_nil), do: :ok
 
   defp close_socket(nil), do: :ok
   defp close_socket(socket), do: :gen_tcp.close(socket)

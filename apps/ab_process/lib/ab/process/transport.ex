@@ -4,6 +4,7 @@ defmodule AB.Process.Transport do
   alias AB.Platform.{Executable, Files, Retry}
   alias AB.Platform.Executable.Launch
   alias AB.Platform.Path, as: PlatformPath
+  alias AB.Process.Launcher
 
   @setup_timeout 12_000
   @spec_limit 256 * 1024
@@ -148,11 +149,85 @@ defmodule AB.Process.Transport do
 
   def register(listener, owner, token, lease_path, port_pid, id) do
     deadline = System.monotonic_time(:millisecond) + @setup_timeout
+    started = System.monotonic_time()
 
-    with {:ok, input} <- :gen_tcp.accept(listener, remaining(deadline)) do
-      result = register_input(listener, input, owner, token, lease_path, port_pid, id, deadline)
+    result =
+      with {:ok, input} <- :gen_tcp.accept(listener, remaining(deadline)) do
+        result = register_input(listener, input, owner, token, lease_path, port_pid, id, deadline)
+        if match?({:error, _}, result), do: :gen_tcp.close(input)
+        result
+      end
+
+    stage(:handshake, started, id, nil, result)
+    result
+  end
+
+  def register_warm(
+        listener,
+        owner,
+        tokens,
+        path,
+        id,
+        warm,
+        number,
+        run_deadline,
+        file_opts \\ []
+      ) do
+    deadline = min(System.monotonic_time(:millisecond) + @setup_timeout, run_deadline)
+    started = System.monotonic_time()
+    intent = ["warm-v1\n", warm.generation, "\n", id, "\n", warm.identity]
+    result = publish_intent(path, intent, file_opts)
+    stage(:intent, started, id, warm.generation, result)
+
+    with :ok <- result,
+         :ok <- registration_event(id, owner),
+         started = System.monotonic_time(),
+         :ok <- Launcher.launch(warm, owner, id, tokens, number, deadline),
+         {:ok, input} <- :gen_tcp.accept(listener, remaining(deadline)) do
+      result = register_warm_pair(listener, input, owner, tokens, deadline)
       if match?({:error, _}, result), do: :gen_tcp.close(input)
+      stage(:handshake, started, id, warm.generation, result)
       result
+    else
+      {:error, _} = error -> error
+    end
+  end
+
+  defp register_warm_pair(listener, input, owner, {token, proof}, deadline) do
+    with {:ok, line} when line == token <> "\n" <- recv(input, deadline),
+         :ok <- :gen_tcp.send(input, [proof, <<0>>]),
+         {:ok, output} <- :gen_tcp.accept(listener, remaining(deadline)) do
+      result =
+        with {:ok, ^line} <- recv(output, deadline),
+             :ok <- :gen_tcp.send(output, [proof, <<0>>]),
+             :ok <- :inet.setopts(output, packet: :raw),
+             :ok <- :gen_tcp.controlling_process(input, owner),
+             :ok <- :gen_tcp.controlling_process(output, owner) do
+          {:ok, {input, output}}
+        else
+          _ -> {:error, :registration_failed}
+        end
+
+      if match?({:error, _}, result), do: :gen_tcp.close(output)
+      result
+    else
+      _ -> {:error, :registration_failed}
+    end
+  end
+
+  defp stage(event, started, id, generation, result) do
+    if generation || AB.Platform.os_family() == :windows do
+      outcome = if match?({:error, _}, result), do: :error, else: :ok
+
+      :telemetry.execute(
+        [:ab, :process, event],
+        %{duration: System.monotonic_time() - started},
+        %{
+          job_id: id,
+          generation: generation,
+          outcome: outcome
+        }
+      )
     end
   end
 
@@ -184,7 +259,7 @@ defmodule AB.Process.Transport do
          :ok <- :inet.setopts(output, packet: :raw),
          :ok <- registration_event(id, owner),
          true <- Process.alive?(owner),
-         :ok <- publish_intent(path, identity) do
+         :ok <- publish_intent_stage(path, identity, id) do
       case :gen_tcp.controlling_process(input, owner) do
         :ok ->
           case :gen_tcp.controlling_process(output, owner) do
@@ -201,6 +276,13 @@ defmodule AB.Process.Transport do
     end
   end
 
+  defp publish_intent_stage(path, identity, id) do
+    started = System.monotonic_time()
+    result = publish_intent(path, identity)
+    stage(:intent, started, id, nil, result)
+    result
+  end
+
   defp abandon_registration(path) do
     # No launch frame was sent, so there is no external effect to reconcile.
     _ = remove(path)
@@ -212,15 +294,15 @@ defmodule AB.Process.Transport do
     :telemetry.execute([:ab, :process, :register], %{count: 1}, %{job_id: id, worker: owner})
   end
 
-  defp publish_intent(path, identity, attempts \\ 3) do
+  defp publish_intent(path, identity, file_opts \\ [], attempts \\ 3) do
     parent = Path.dirname(path)
 
     with :ok <- File.mkdir_p(parent),
-         {:ok, _path} <- Files.write_new(path, identity) do
+         {:ok, _path} <- Files.write_new(path, identity, file_opts) do
       :ok
     else
       {:error, :enoent} when attempts > 1 ->
-        publish_intent(path, identity, attempts - 1)
+        publish_intent(path, identity, file_opts, attempts - 1)
 
       {:error, reason} ->
         {:error, {:state_file, reason}}
@@ -251,6 +333,17 @@ defmodule AB.Process.Transport do
   end
 
   def send_spec(socket, wire), do: :gen_tcp.send(socket, wire)
+
+  def send_spec(socket, wire, deadline) do
+    case remaining(deadline) do
+      0 ->
+        {:error, :timeout}
+
+      budget ->
+        with :ok <- :inet.setopts(socket, send_timeout: min(@send_timeout, budget)),
+             do: send_spec(socket, wire)
+    end
+  end
 
   def write_input(socket, data, timeout \\ @send_timeout)
 

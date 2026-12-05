@@ -20,7 +20,7 @@ defmodule AB.Process do
   """
 
   alias AB.Platform.Executable.Launch
-  alias AB.Process.{Admissions, Guardian, Transport}
+  alias AB.Process.{Admissions, Guardian, Launcher, Transport}
 
   @opaque job :: pid()
   @type format :: :lines | :json_lines | :bytes
@@ -48,6 +48,8 @@ defmodule AB.Process do
   Starts a job asynchronously. Read the stream for launch failures and the
   exit status. Returns `{:error, :overloaded}` when all child slots are in use,
   or `{:error, :admission_timeout}` if child admission exceeds its deadline.
+  With the warm Windows backend, start waits for the bounded creation probe
+  before admission.
 
   The default deadline is 30 seconds. Output is capped at 8 MiB and each
   line at 256 KiB by default. Override those bounds up to one hour, 64 MiB
@@ -58,7 +60,8 @@ defmodule AB.Process do
   def start(launch, opts \\ []) do
     with {:ok, options} <- options(opts),
          {:ok, spec} <- Transport.encode(launch, @stdin_limit),
-         {:ok, session} <- Guardian.session() do
+         {:ok, session} <- Guardian.session(),
+         {:ok, session} <- Launcher.session(session) do
       admit(self(), session, spec, options)
     end
   catch

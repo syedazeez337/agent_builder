@@ -13,14 +13,31 @@ defmodule AB.Process.Application do
     root = Transport.state_dir(configured, System.tmp_dir(), home)
     helper = Transport.helper_config()
 
-    children = [
-      {Registry, keys: :unique, name: AB.Process.Registry},
-      {Task.Supervisor, name: AB.Process.Tasks, max_children: 64},
-      {Task.Supervisor, name: AB.Process.Receipts, max_children: 32},
-      {AB.Process.Guardian, root: root, helper: helper},
-      {DynamicSupervisor, name: AB.Process.Children, strategy: :one_for_one, max_children: 32},
-      AB.Process.Admissions
-    ]
+    backend =
+      if AB.Platform.os_family() == :windows,
+        do: Application.get_env(:ab_process, :windows_backend, :per_job),
+        else: :per_job
+
+    launcher =
+      if backend == :warm do
+        [{Task.Supervisor, name: AB.Process.Launcher.Tasks, max_children: 1}, AB.Process.Launcher]
+      else
+        []
+      end
+
+    children =
+      [
+        {Registry, keys: :unique, name: AB.Process.Registry},
+        {Task.Supervisor, name: AB.Process.Tasks, max_children: 64},
+        {Task.Supervisor, name: AB.Process.Receipts, max_children: 32},
+        {AB.Process.Guardian, root: root, helper: helper, windows_backend: backend}
+      ] ++
+        launcher ++
+        [
+          {DynamicSupervisor,
+           name: AB.Process.Children, strategy: :one_for_one, max_children: 32},
+          AB.Process.Admissions
+        ]
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: AB.Process.Supervisor)
   end
