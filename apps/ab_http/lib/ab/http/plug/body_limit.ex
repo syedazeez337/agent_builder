@@ -167,7 +167,7 @@ defmodule AB.HTTP.Plug.BodyLimit do
 
     @impl Plug.Conn.Adapter
     def get_sock_data({inner_mod, inner_state, _remaining, _deadline_ms}) do
-      if function_exported?(inner_mod, :get_sock_data, 1) do
+      if Code.ensure_loaded?(inner_mod) and function_exported?(inner_mod, :get_sock_data, 1) do
         inner_mod.get_sock_data(inner_state)
       else
         raise "get_sock_data not supported by #{inspect(inner_mod)}"
@@ -176,7 +176,7 @@ defmodule AB.HTTP.Plug.BodyLimit do
 
     @impl Plug.Conn.Adapter
     def get_ssl_data({inner_mod, inner_state, _remaining, _deadline_ms}) do
-      if function_exported?(inner_mod, :get_ssl_data, 1) do
+      if Code.ensure_loaded?(inner_mod) and function_exported?(inner_mod, :get_ssl_data, 1) do
         inner_mod.get_ssl_data(inner_state)
       else
         raise "get_ssl_data not supported by #{inspect(inner_mod)}"
@@ -262,6 +262,7 @@ defmodule AB.HTTP.Plug.BodyLimit do
          max_bytes,
          read_timeout
        ) do
+    _ = Code.ensure_loaded?(Adapter)
     deadline_ms = System.monotonic_time(:millisecond) + read_timeout
     %{conn | adapter: {Adapter, {inner_mod, inner_state, max_bytes, deadline_ms}}}
   end
