@@ -1,0 +1,58 @@
+/* Design tokens: light (default) and dark themes. Pure CSS custom properties. */
+:root,
+[data-theme="light"] {
+  --ab-bg: #f8fafc;
+  --ab-surface: #ffffff;
+  --ab-surface-muted: #f1f5f9;
+  --ab-surface-elevated: #ffffff;
+  --ab-border: #cbd5e1;
+  --ab-border-strong: #94a3b8;
+  --ab-text: #0f172a;
+  --ab-text-muted: #475569;
+  --ab-accent: #1d4ed8;
+  --ab-accent-hover: #1e40af;
+  --ab-accent-soft: #dbeafe;
+  --ab-accent-contrast: #ffffff;
+  --ab-success: #15803d;
+  --ab-success-soft: #dcfce7;
+  --ab-warning: #a16207;
+  --ab-warning-soft: #fef9c3;
+  --ab-danger: #b91c1c;
+  --ab-danger-soft: #fee2e2;
+  --ab-code-bg: #0f172a;
+  --ab-code-text: #e2e8f0;
+  --ab-code-line-highlight: rgba(59, 130, 246, 0.22);
+  --ab-focus-ring: 0 0 0 3px rgba(29, 78, 216, 0.45);
+  --ab-shadow: 0 10px 25px rgba(15, 23, 42, 0.12);
+  --ab-radius-sm: 4px;
+  --ab-radius-md: 8px;
+  --ab-radius-lg: 12px;
+  --ab-font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --ab-font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, monospace;
+}
+
+[data-theme="dark"] {
+  --ab-bg: #0b1120;
+  --ab-surface: #111827;
+  --ab-surface-muted: #1e293b;
+  --ab-surface-elevated: #1f2937;
+  --ab-border: #334155;
+  --ab-border-strong: #475569;
+  --ab-text: #f1f5f9;
+  --ab-text-muted: #94a3b8;
+  --ab-accent: #60a5fa;
+  --ab-accent-hover: #93c5fd;
+  --ab-accent-soft: rgba(96, 165, 250, 0.18);
+  --ab-accent-contrast: #0b1120;
+  --ab-success: #4ade80;
+  --ab-success-soft: rgba(74, 222, 128, 0.15);
+  --ab-warning: #facc15;
+  --ab-warning-soft: rgba(250, 204, 21, 0.15);
+  --ab-danger: #f87171;
+  --ab-danger-soft: rgba(248, 113, 113, 0.16);
+  --ab-code-bg: #020617;
+  --ab-code-text: #e2e8f0;
+  --ab-code-line-highlight: rgba(96, 165, 250, 0.25);
+  --ab-focus-ring: 0 0 0 3px rgba(96, 165, 250, 0.55);
+  --ab-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
+}
