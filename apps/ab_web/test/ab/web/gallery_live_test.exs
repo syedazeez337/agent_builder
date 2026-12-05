@@ -153,6 +153,38 @@ defmodule AB.Web.GalleryLiveTest do
       )
 
     assert bad_origin_status == 403
+
+    # 6. /_auth exchanges a valid session token for an HttpOnly SameSite=Strict cookie
+    {:ok, bad_auth_status, _} =
+      raw_get(info.port, "127.0.0.1:#{info.port}", "/_auth?token=wrong", nil)
+
+    assert bad_auth_status == 401
+
+    {:ok, auth_status, auth_resp} =
+      raw_get(
+        info.port,
+        "127.0.0.1:#{info.port}",
+        "/_auth?token=#{raw_token}&next=/gallery",
+        nil
+      )
+
+    assert auth_status == 302
+    assert auth_resp =~ "_ab_http_token=#{raw_token}"
+    assert String.downcase(auth_resp) =~ "httponly"
+    assert String.downcase(auth_resp) =~ "samesite=strict"
+    assert String.downcase(auth_resp) =~ "location: /gallery"
+
+    # Open redirect attempt is sanitized back to /console
+    {:ok, safe_redir_status, safe_redir_resp} =
+      raw_get(
+        info.port,
+        "127.0.0.1:#{info.port}",
+        "/_auth?token=#{raw_token}&next=//evil.example.com",
+        nil
+      )
+
+    assert safe_redir_status == 302
+    assert String.downcase(safe_redir_resp) =~ "location: /console"
   end
 
   defp raw_ws_upgrade(port, host_header, origin, token) do

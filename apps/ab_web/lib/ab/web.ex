@@ -9,6 +9,7 @@ defmodule AB.Web do
   """
 
   alias AB.HTTP
+  alias AB.Web.ServerPlug
 
   @doc """
   Starts a loopback `AB.HTTP.Server` serving `AB.Web.Endpoint` with Rung 14
@@ -16,15 +17,22 @@ defmodule AB.Web do
 
   Accepts both `Authorization: Bearer <token>` and the `_ab_http_token` cookie
   by default so browser subresources and LiveView WebSocket upgrades inherit
-  the same per-session token verification.
+  the same per-session token verification. Also exposes `/_auth?token=...` to
+  exchange a valid per-session token for an `HttpOnly; SameSite=Strict` cookie
+  and redirect cleanly to `/console` or `/gallery`.
   """
   @spec start_server(keyword()) :: DynamicSupervisor.on_start_child() | {:error, term()}
   def start_server(opts \\ []) do
+    server_id = Keyword.get(opts, :id, :"ab_web_#{System.unique_integer([:positive])}")
+    auth_path = ServerPlug.auth_path()
+
     opts =
       opts
-      |> Keyword.put_new(:plug, {AB.Web.Endpoint, []})
+      |> Keyword.put(:id, server_id)
+      |> Keyword.put_new(:plug, {ServerPlug, [server_id: server_id]})
       |> Keyword.put_new(:port, 0)
-      |> Keyword.put_new(:token_sources, [:bearer, {:cookie, "_ab_http_token"}])
+      |> Keyword.put_new(:token_sources, [:bearer, {:cookie, ServerPlug.cookie_name()}])
+      |> Keyword.update(:exempt_paths, [auth_path], &[auth_path | &1])
 
     HTTP.start_server(opts)
   end
