@@ -181,85 +181,91 @@ defmodule AB.MCP.StdioTransportTest do
     assert :ok = StdioClient.close(client)
   end
 
-  test "AB.MCP.Client.Stdio interoperates end-to-end with a Python third-party MCP server" do
-    python_bin = find_real_python()
+  test "AB.MCP.Client.Stdio interoperates end-to-end with a Node.js third-party MCP server" do
+    node_bin = System.find_executable("node")
 
-    if is_binary(python_bin) do
+    if is_binary(node_bin) do
       tmp_dir =
         Path.join(
           System.tmp_dir!(),
-          "ab_mcp_py_server_#{System.unique_integer([:positive, :monotonic])}"
+          "ab_mcp_node_server_#{System.unique_integer([:positive, :monotonic])}"
         )
 
       File.mkdir_p!(tmp_dir)
       on_exit(fn -> File.rm_rf(tmp_dir) end)
 
-      py_script = Path.join(tmp_dir, "mcp_server.py")
+      js_script = Path.join(tmp_dir, "mcp_server.mjs")
 
-      File.write!(py_script, ~S"""
-      import json, sys
+      File.write!(js_script, ~S"""
+      import readline from "node:readline";
 
-      print("python-mcp-server ready", file=sys.stderr, flush=True)
+      process.stderr.write("node-mcp-server ready\n");
 
-      while True:
-          raw = sys.stdin.readline()
-          if not raw:
-              break
-          line = raw.strip()
-          if not line:
-              continue
-          msg = json.loads(line)
-          method = msg.get("method")
-          req_id = msg.get("id")
-          if method == "initialize":
-              resp = {
-                  "jsonrpc": "2.0",
-                  "id": req_id,
-                  "result": {
-                      "protocolVersion": msg.get("params", {}).get("protocolVersion", "2026-07-28"),
-                      "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "python-third-party-mcp", "version": "1.0.0"},
+      const rl = readline.createInterface({
+        input: process.stdin,
+        crlfDelay: Infinity,
+      });
+
+      rl.on("line", (raw) => {
+        const line = raw.trim();
+        if (!line) return;
+        const msg = JSON.parse(line);
+        const { method, id: reqId, params } = msg;
+
+        if (method === "initialize") {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqId,
+              result: {
+                protocolVersion: params?.protocolVersion ?? "2026-07-28",
+                capabilities: { tools: {} },
+                serverInfo: { name: "node-third-party-mcp", version: "1.0.0" },
+              },
+            }) + "\n"
+          );
+        } else if (method === "notifications/initialized") {
+          return;
+        } else if (method === "tools/list") {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqId,
+              result: {
+                tools: [
+                  {
+                    name: "uppercase",
+                    description: "Uppercases a string",
+                    inputSchema: {
+                      type: "object",
+                      properties: { value: { type: "string" } },
+                      required: ["value"],
+                    },
                   },
-              }
-              print(json.dumps(resp), flush=True)
-          elif method == "notifications/initialized":
-              continue
-          elif method == "tools/list":
-              resp = {
-                  "jsonrpc": "2.0",
-                  "id": req_id,
-                  "result": {
-                      "tools": [
-                          {
-                              "name": "uppercase",
-                              "description": "Uppercases a string",
-                              "inputSchema": {
-                                  "type": "object",
-                                  "properties": {"value": {"type": "string"}},
-                                  "required": ["value"],
-                              },
-                          }
-                      ]
-                  },
-              }
-              print(json.dumps(resp), flush=True)
-          elif method == "tools/call":
-              args = msg.get("params", {}).get("arguments", {})
-              resp = {
-                  "jsonrpc": "2.0",
-                  "id": req_id,
-                  "result": {
-                      "content": [{"type": "text", "text": args["value"].upper()}],
-                      "isError": False,
-                  },
-              }
-              print(json.dumps(resp), flush=True)
+                ],
+              },
+            }) + "\n"
+          );
+        } else if (method === "tools/call") {
+          const args = params?.arguments ?? {};
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqId,
+              result: {
+                content: [{ type: "text", text: String(args.value).toUpperCase() }],
+                isError: false,
+              },
+            }) + "\n"
+          );
+        }
+      });
       """)
 
       {:ok, client} =
         MCP.start_stdio_client(
-          command: python_bin,
-          args: ["-u", "mcp_server.py"],
+          command: node_bin,
+          args: ["mcp_server.mjs"],
           cwd: tmp_dir
         )
 
@@ -267,7 +273,7 @@ defmodule AB.MCP.StdioTransportTest do
 
       {:ok, init} = StdioClient.initialize(client, timeout: 30_000)
       assert init["protocolVersion"] == "2026-07-28"
-      assert init["serverInfo"]["name"] == "python-third-party-mcp"
+      assert init["serverInfo"]["name"] == "node-third-party-mcp"
 
       {:ok, tools} = StdioClient.list_tools(client)
       assert [%{"name" => "uppercase"}] = tools
@@ -277,22 +283,5 @@ defmodule AB.MCP.StdioTransportTest do
 
       assert :ok = StdioClient.close(client)
     end
-  end
-
-  defp find_real_python do
-    candidates =
-      if AB.Platform.os_family() == :windows,
-        do: ["python", "python3"],
-        else: ["python3", "python"]
-
-    Enum.find_value(candidates, fn name ->
-      case System.find_executable(name) do
-        path when is_binary(path) ->
-          if String.contains?(String.downcase(path), "windowsapps"), do: nil, else: path
-
-        nil ->
-          nil
-      end
-    end)
   end
 end
