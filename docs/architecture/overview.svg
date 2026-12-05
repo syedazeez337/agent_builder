@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2575" height="1118" viewBox="0 0 2575 1118" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+      <path d="M0,0 L12,6 L0,12 z" fill="#86857F"/>
+    </marker>
+  </defs>
+
+  <rect width="2575" height="1118" fill="#F9F8F5"/>
+
+  <!-- Your machine -->
+  <rect x="66" y="66" width="1750" height="994" rx="24" fill="#FEFEFC" stroke="#DCDAD5" stroke-width="3"/>
+  <text x="941" y="138" text-anchor="middle" font-size="38" font-weight="700" fill="#55534E" letter-spacing="0.5">YOUR MACHINE</text>
+  <text x="941" y="176" text-anchor="middle" font-size="24" fill="#86857F">Windows, macOS or Linux. Native, no WSL or Docker</text>
+
+  <!-- Optional: harness plugins -->
+  <rect x="690" y="202" width="458" height="166" rx="18" fill="none" stroke="#A9A8A3" stroke-width="3" stroke-dasharray="9 7"/>
+  <text x="919" y="276" text-anchor="middle" font-size="38" fill="#1A1A1A">Harness plugins</text>
+  <text x="919" y="324" text-anchor="middle" font-size="30" fill="#1A1A1A">(Claude Code, Codex, agy)</text>
+
+  <!-- Optional: MCP and language servers -->
+  <rect x="1277" y="202" width="458" height="166" rx="18" fill="none" stroke="#A9A8A3" stroke-width="3" stroke-dasharray="9 7"/>
+  <text x="1506" y="276" text-anchor="middle" font-size="38" fill="#1A1A1A">MCP clients and</text>
+  <text x="1506" y="324" text-anchor="middle" font-size="38" fill="#1A1A1A">language servers</text>
+
+  <line x1="919" y1="450" x2="919" y2="382" stroke="#86857F" stroke-width="3" stroke-dasharray="6 6" marker-end="url(#arrow)"/>
+  <text x="940" y="410" font-size="23" font-weight="700" fill="#1A1A1A">Worker engines</text>
+  <text x="940" y="438" font-size="23" fill="#1A1A1A">brief in, typed result out</text>
+
+  <line x1="1506" y1="450" x2="1506" y2="382" stroke="#86857F" stroke-width="3" stroke-dasharray="6 6" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="1527" y="410" font-size="23" font-weight="700" fill="#1A1A1A">Tools and code intel</text>
+  <text x="1527" y="438" font-size="23" fill="#1A1A1A">over MCP and LSP</text>
+
+  <!-- Operator -->
+  <rect x="131" y="481" width="346" height="208" rx="22" fill="#E0E0DE"/>
+  <text x="304" y="562" text-anchor="middle" font-size="46" fill="#1A1A1A">Operator</text>
+  <text x="304" y="612" text-anchor="middle" font-size="26" fill="#3A3A38">CLI, browser console,</text>
+  <text x="304" y="646" text-anchor="middle" font-size="26" fill="#3A3A38">desktop window</text>
+
+  <line x1="481" y1="585" x2="684" y2="585" stroke="#86857F" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="583" y="530" text-anchor="middle" font-size="26" font-weight="700" fill="#1A1A1A">CLI and</text>
+  <text x="583" y="562" text-anchor="middle" font-size="26" font-weight="700" fill="#1A1A1A">loopback HTTP</text>
+  <text x="583" y="624" text-anchor="middle" font-size="26" fill="#1A1A1A">Host check,</text>
+  <text x="583" y="656" text-anchor="middle" font-size="26" fill="#1A1A1A">session token</text>
+
+  <!-- The node -->
+  <rect x="690" y="455" width="1051" height="260" rx="20" fill="#0A0A0A"/>
+  <text x="1215" y="522" text-anchor="middle" font-size="48" font-weight="600" fill="#FFFFFF">agent_builder node (OTP)</text>
+
+  <rect x="720" y="555" width="317" height="132" rx="14" fill="#232322" stroke="#3C3C3A" stroke-width="2"/>
+  <text x="878" y="600" text-anchor="middle" font-size="28" font-weight="600" fill="#FFFFFF">Software factory</text>
+  <text x="878" y="636" text-anchor="middle" font-size="22" fill="#BDBCB8">ledger, review, gate,</text>
+  <text x="878" y="664" text-anchor="middle" font-size="22" fill="#BDBCB8">merge by dispatcher</text>
+
+  <rect x="1057" y="555" width="317" height="132" rx="14" fill="#232322" stroke="#3C3C3A" stroke-width="2"/>
+  <text x="1215" y="600" text-anchor="middle" font-size="28" font-weight="600" fill="#FFFFFF">Agent teams</text>
+  <text x="1215" y="636" text-anchor="middle" font-size="22" fill="#BDBCB8">frozen plan, ownership,</text>
+  <text x="1215" y="664" text-anchor="middle" font-size="22" fill="#BDBCB8">verify, typed verdict</text>
+
+  <rect x="1394" y="555" width="317" height="132" rx="14" fill="#232322" stroke="#3C3C3A" stroke-width="2"/>
+  <text x="1552" y="600" text-anchor="middle" font-size="28" font-weight="600" fill="#FFFFFF">Code explorer</text>
+  <text x="1552" y="636" text-anchor="middle" font-size="22" fill="#BDBCB8">index, components,</text>
+  <text x="1552" y="664" text-anchor="middle" font-size="22" fill="#BDBCB8">graphs, served over MCP</text>
+
+  <!-- Work queue -->
+  <line x1="919" y1="729" x2="919" y2="818" stroke="#86857F" stroke-width="3" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="944" y="754" font-size="26" font-weight="700" fill="#1A1A1A">Work queue</text>
+  <text x="944" y="784" font-size="25" fill="#1A1A1A">worker runs tools in a private</text>
+  <text x="944" y="813" font-size="25" fill="#1A1A1A">worktree, returns a candidate</text>
+
+  <!-- State -->
+  <line x1="1506" y1="729" x2="1506" y2="818" stroke="#86857F" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="1531" y="754" font-size="26" font-weight="700" fill="#1A1A1A">State</text>
+  <text x="1531" y="784" font-size="25" fill="#1A1A1A">intent before,</text>
+  <text x="1531" y="813" font-size="25" fill="#1A1A1A">outcome after</text>
+
+  <rect x="690" y="830" width="458" height="160" rx="18" fill="#E0E0DE"/>
+  <text x="919" y="895" text-anchor="middle" font-size="40" fill="#1A1A1A">Worktrees</text>
+  <text x="919" y="938" text-anchor="middle" font-size="24" fill="#3A3A38">git worktree per issue,</text>
+  <text x="919" y="968" text-anchor="middle" font-size="24" fill="#3A3A38">guarded process trees</text>
+
+  <rect x="1277" y="830" width="458" height="160" rx="18" fill="#E0E0DE"/>
+  <text x="1506" y="895" text-anchor="middle" font-size="40" fill="#1A1A1A">Journal and stores</text>
+  <text x="1506" y="938" text-anchor="middle" font-size="24" fill="#3A3A38">disk_log, ETS, CubDB,</text>
+  <text x="1506" y="968" text-anchor="middle" font-size="24" fill="#3A3A38">content-addressed blobs</text>
+
+  <!-- Legend and footer -->
+  <line x1="131" y1="1022" x2="197" y2="1022" stroke="#86857F" stroke-width="4"/>
+  <text x="214" y="1031" font-size="24" fill="#1A1A1A">Required connection</text>
+  <line x1="478" y1="1022" x2="538" y2="1022" stroke="#86857F" stroke-width="4" stroke-dasharray="9 8"/>
+  <text x="561" y="1031" font-size="24" fill="#1A1A1A">Optional connection</text>
+  <text x="1741" y="1031" text-anchor="end" font-size="24" fill="#86857F">Supervised, journaled, all-weather (W1 to W11). Pure Erlang/Elixir</text>
+
+  <!-- Model calls -->
+  <line x1="1745" y1="500" x2="2052" y2="500" stroke="#86857F" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="1905" y="478" text-anchor="middle" font-size="26" font-weight="700" fill="#1A1A1A">Model calls</text>
+  <text x="1905" y="538" text-anchor="middle" font-size="26" fill="#1A1A1A">prompts out,</text>
+  <text x="1905" y="570" text-anchor="middle" font-size="26" fill="#1A1A1A">completions back</text>
+
+  <!-- Forge -->
+  <line x1="1745" y1="680" x2="2052" y2="680" stroke="#86857F" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="1905" y="658" text-anchor="middle" font-size="26" font-weight="700" fill="#1A1A1A">Forge</text>
+  <text x="1905" y="718" text-anchor="middle" font-size="26" fill="#1A1A1A">PRs, checks, merge</text>
+  <text x="1905" y="750" text-anchor="middle" font-size="26" fill="#1A1A1A">at the reviewed head</text>
+
+  <text x="1905" y="952" text-anchor="middle" font-size="28" font-weight="700" fill="#1A1A1A">Network</text>
+  <text x="1905" y="986" text-anchor="middle" font-size="28" font-weight="700" fill="#1A1A1A">boundary</text>
+
+  <!-- External: model providers -->
+  <rect x="2060" y="290" width="450" height="300" rx="26" fill="#ECE9E2"/>
+  <text x="2285" y="366" text-anchor="middle" font-size="44" font-weight="600" fill="#1A1A1A">Model providers</text>
+  <text x="2285" y="430" text-anchor="middle" font-size="28" fill="#1A1A1A">Anthropic Messages API,</text>
+  <text x="2285" y="466" text-anchor="middle" font-size="28" fill="#1A1A1A">OpenAI-compatible</text>
+  <text x="2285" y="536" text-anchor="middle" font-size="28" fill="#1A1A1A">Model inference</text>
+
+  <!-- External: GitHub -->
+  <rect x="2060" y="630" width="450" height="260" rx="26" fill="#ECE9E2"/>
+  <text x="2285" y="704" text-anchor="middle" font-size="44" font-weight="600" fill="#1A1A1A">GitHub</text>
+  <text x="2285" y="766" text-anchor="middle" font-size="28" fill="#1A1A1A">gh or REST</text>
+  <text x="2285" y="826" text-anchor="middle" font-size="28" fill="#1A1A1A">Merge credentials only</text>
+  <text x="2285" y="862" text-anchor="middle" font-size="28" fill="#1A1A1A">with the dispatcher</text>
+</svg>
