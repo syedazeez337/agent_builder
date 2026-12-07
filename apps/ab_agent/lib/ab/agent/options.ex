@@ -21,12 +21,14 @@ defmodule AB.Agent.Options do
   defstruct [:initial, :runtime]
 
   @limits [
-    max_turns: {48, 1_000},
-    max_tokens: {2_000_000, 100_000_000},
-    context_tokens: {64_000, 128_000},
-    wall_ms: {900_000, 86_400_000},
-    turn_timeout_ms: {180_000, 600_000},
-    max_output_tokens: {16_384, 65_536}
+    max_turns: {1, 48, 1_000},
+    max_tokens: {1, 2_000_000, 100_000_000},
+    context_tokens: {1, 64_000, 128_000},
+    wall_ms: {1, 900_000, 86_400_000},
+    turn_timeout_ms: {1, 180_000, 600_000},
+    max_output_tokens: {1, 32_768, 65_536},
+    chunk_timeout_ms: {1, 120_000, 600_000},
+    max_retries: {0, 2, 5}
   ]
   @keys Keyword.keys(@limits) ++
           ~w(root worktree task provider model mode editable_context instruction_files skill_files
@@ -144,6 +146,7 @@ defmodule AB.Agent.Options do
          "pending" => [],
          "summary" => nil,
          "turns" => 0,
+         "incomplete_retries" => 0,
          "tokens" => 0,
          "input_tokens" => 0,
          "cache_read_tokens" => 0,
@@ -168,6 +171,8 @@ defmodule AB.Agent.Options do
       end
 
     retry_429? = length(configured) == 1
+    chunk_timeout_ms = get_in(snapshot, ["limits", "chunk_timeout_ms"])
+    max_retries = get_in(snapshot, ["limits", "max_retries"])
 
     targets =
       Enum.with_index(configured, fn opts, index ->
@@ -175,12 +180,17 @@ defmodule AB.Agent.Options do
         default = if index == 0, do: timeout, else: @fallback_timeout_ms
         limit = min(Map.get(runtime.target_timeouts, name, default), timeout)
 
-        {Gateway,
-         Keyword.merge(opts,
-           timeout_ms: limit,
-           retry_429?: retry_429?,
-           agent_gateway: {name, runtime.clock, deadline, callback}
-         )}
+        target_opts =
+          opts
+          |> maybe_put_opt(:chunk_timeout_ms, chunk_timeout_ms)
+          |> Keyword.merge(
+            timeout_ms: limit,
+            retry_429?: retry_429?,
+            gateway_max_retries: max_retries,
+            agent_gateway: {name, runtime.clock, deadline, callback}
+          )
+
+        {Gateway, target_opts}
       end)
 
     opts =
@@ -200,6 +210,15 @@ defmodule AB.Agent.Options do
       if is_binary(session_id) and snapshot["provider"] == "openai_compatible",
         do: Keyword.put(preset, :session_id, session_id),
         else: preset
+
+    base =
+      if snapshot["provider"] in ["openai_compatible", "anthropic"] do
+        base
+        |> maybe_put_opt(:chunk_timeout_ms, get_in(snapshot, ["limits", "chunk_timeout_ms"]))
+        |> maybe_put_opt(:max_retries, get_in(snapshot, ["limits", "max_retries"]))
+      else
+        base
+      end
 
     opts =
       base
@@ -363,11 +382,14 @@ defmodule AB.Agent.Options do
   defp paths?(paths),
     do: is_list(paths) and length(paths) <= 8 and Enum.all?(paths, &text?(&1, 512))
 
+  defp maybe_put_opt(opts, _key, nil), do: opts
+  defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
+
   defp limits(opts) do
-    Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {default, maximum}}, {:ok, limits} ->
+    Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {minimum, default, maximum}}, {:ok, limits} ->
       value = Keyword.get(opts, key, default)
 
-      if is_integer(value) and value in 1..maximum do
+      if is_integer(value) and value in minimum..maximum do
         {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
       else
         {:halt, {:error, {:invalid_budget, key}}}

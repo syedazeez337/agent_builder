@@ -484,20 +484,129 @@ defmodule AB.Provider.AdapterTest do
     assert TestServer.request_count(server) == 1
   end
 
-  test "does not retry a rejected response without Retry-After" do
-    {server, opts} = serve(fn _ -> {:response, 529, [], fixture("overloaded.json")} end)
+  test "retries rejected 529 without Retry-After up to max_retries and respects max_retries: 0" do
+    clock = start_supervised!(TestClock)
+    tasks = start_supervised!(Task.Supervisor)
+
+    {server, opts} =
+      serve(fn
+        %{count: 1} -> {:response, 529, [], fixture("overloaded.json")}
+        _ -> sse([fixture("anthropic_tool.sse")])
+      end)
+
+    task =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        Anthropic.turn(request(), opts ++ [clock: TestClock.clock(clock), max_retries: 1])
+      end)
+
+    assert :ok = TestClock.await_pending(clock, 1)
+    assert TestServer.request_count(server) == 1
+    assert :ok = TestClock.advance(clock, 250)
+    assert {:ok, %Result{}} = Task.await(task, 2_000)
+    assert TestServer.request_count(server) == 2
+
+    {no_retry_server, no_retry_opts} =
+      serve(fn _ -> {:response, 529, [], fixture("overloaded.json")} end)
 
     assert {:error, %Error{type: :overloaded, status: 529, retry_after_ms: nil}} =
-             Anthropic.turn(request(), opts)
+             Anthropic.turn(request(), Keyword.put(no_retry_opts, :max_retries, 0))
 
-    assert TestServer.request_count(server) == 1
+    assert TestServer.request_count(no_retry_server) == 1
   end
 
-  test "treats a connection closed before response headers as an unknown outcome" do
+  test "treats a connection closed before response headers as an unknown outcome when retries are exhausted" do
+    clock = start_supervised!(TestClock)
+    tasks = start_supervised!(Task.Supervisor)
     {server, opts} = serve(fn _ -> :close_immediately end)
 
     assert {:error, %Error{type: :timeout_unknown_outcome}} =
-             Anthropic.turn(request(), opts)
+             Anthropic.turn(request(), Keyword.put(opts, :max_retries, 0))
+
+    assert TestServer.request_count(server) == 1
+
+    # With max_retries: 1, pre-response :closed retries once on the monotonic clock
+    # and recovers if the next connection succeeds.
+    {recover_server, recover_opts} =
+      serve(fn
+        %{count: 1} -> :close_immediately
+        _ -> sse([fixture("anthropic_tool.sse")])
+      end)
+
+    task =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        Anthropic.turn(request(), recover_opts ++ [clock: TestClock.clock(clock), max_retries: 1])
+      end)
+
+    assert :ok = TestClock.await_pending(clock, 1)
+    assert TestServer.request_count(recover_server) == 1
+    assert :ok = TestClock.advance(clock, 250)
+    assert {:ok, %Result{}} = Task.await(task, 2_000)
+    assert TestServer.request_count(recover_server) == 2
+  end
+
+  test "retries HTTP 503 and marked 502 with exponential backoff, but never retries unmarked 500/502 or nxdomain" do
+    clock = start_supervised!(TestClock)
+    tasks = start_supervised!(Task.Supervisor)
+
+    {server, opts} =
+      serve(fn
+        %{count: 1} ->
+          {:response, 503, [], ""}
+
+        %{count: 2} ->
+          {:response, 502, [],
+           ~s({"error":{"code":502,"metadata":{"error_type":"provider_unavailable"}}})}
+
+        _ ->
+          sse([fixture("openai_tool.sse")])
+      end)
+
+    task =
+      Task.Supervisor.async_nolink(tasks, fn ->
+        OpenAICompatible.turn(request(), opts ++ [clock: TestClock.clock(clock), max_retries: 2])
+      end)
+
+    assert :ok = TestClock.await_pending(clock, 1)
+    assert TestServer.request_count(server) == 1
+    assert :ok = TestClock.advance(clock, 250)
+
+    assert :ok = TestClock.await_pending(clock, 1)
+    assert TestServer.request_count(server) == 2
+    assert :ok = TestClock.advance(clock, 500)
+
+    assert {:ok, %Result{}} = Task.await(task, 2_000)
+    assert TestServer.request_count(server) == 3
+
+    # Unmarked HTTP 500 and 502 are not proven :not_processed, so never retried.
+    for status <- [500, 502] do
+      {unmarked_server, unmarked_opts} = serve(fn _ -> {:response, status, [], ""} end)
+
+      assert {:error, %Error{type: :server_error, status: ^status}} =
+               OpenAICompatible.turn(request(), Keyword.put(unmarked_opts, :max_retries, 3))
+
+      assert TestServer.request_count(unmarked_server) == 1
+    end
+
+    # :nxdomain is excluded from transport retries.
+    {nx_server, nx_opts} = serve(fn _ -> sse([fixture("openai_tool.sse")]) end)
+    ref = http_fault(nx_server, :open, {:error, :nxdomain})
+
+    assert {:error, %Error{type: :transport, reason: :nxdomain, outcome: :not_processed}} =
+             OpenAICompatible.turn(request(), Keyword.put(nx_opts, :max_retries, 3))
+
+    assert Fault.hits(ref) == 1
+    assert TestServer.request_count(nx_server) == 0
+  end
+
+  test "skips retry when backoff exceeds remaining deadline on monotonic clock" do
+    clock = start_supervised!(TestClock)
+    {server, opts} = serve(fn _ -> {:response, 503, [], ""} end)
+
+    assert {:error, %Error{type: :server_error, status: 503, outcome: :not_processed}} =
+             OpenAICompatible.turn(
+               request(),
+               opts ++ [clock: TestClock.clock(clock), timeout_ms: 200, max_retries: 3]
+             )
 
     assert TestServer.request_count(server) == 1
   end

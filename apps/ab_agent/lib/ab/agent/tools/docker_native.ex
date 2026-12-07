@@ -632,23 +632,166 @@ defmodule AB.Agent.Tools.DockerNative.Shell do
     command = Map.fetch!(input, "command")
     args = Map.get(input, "args", [])
     raw_cwd = Map.fetch!(input, "cwd")
+    follow_ups = Map.get(input, "then", [])
 
     with {:ok, _container, workdir} <- DockerNative.target(),
-         container_cwd = DockerNative.resolve_container_path(raw_cwd, workdir),
-         {:ok, result} <-
-           DockerNative.exec(
-             context,
-             deadline,
-             [command | args],
-             cwd: container_cwd,
-             env: Map.get(input, "env", %{}),
-             stdin: Map.get(input, "stdin"),
-             timeout_ms: Map.get(input, "timeout_ms", 120_000),
-             max_output_bytes: Map.get(input, "max_output_bytes", 64 * 1024),
-             output_mode: Map.get(input, "output_mode"),
-             filter: Map.get(input, "filter")
-           ) do
-      {:ok, Map.put(result, "cwd", container_cwd)}
+         container_cwd = DockerNative.resolve_container_path(raw_cwd, workdir) do
+      base_opts = [
+        cwd: container_cwd,
+        env: Map.get(input, "env", %{}),
+        stdin: Map.get(input, "stdin"),
+        timeout_ms: Map.get(input, "timeout_ms", 120_000),
+        max_output_bytes: Map.get(input, "max_output_bytes", 64 * 1024),
+        output_mode: Map.get(input, "output_mode"),
+        filter: Map.get(input, "filter")
+      ]
+
+      case follow_ups do
+        [] ->
+          run_single(context, deadline, [command | args], container_cwd, base_opts)
+
+        many ->
+          steps = [
+            %{"command" => command, "args" => args, "stdin" => Map.get(input, "stdin")} | many
+          ]
+
+          run_chain(context, deadline, steps, container_cwd, base_opts)
+      end
     end
+  end
+
+  defp run_single(context, deadline, argv, container_cwd, opts) do
+    case DockerNative.exec(context, deadline, argv, opts) do
+      {:ok, result} ->
+        {:ok, Map.put(result, "cwd", container_cwd)}
+
+      {:error, %{"error" => "command_timeout"} = err} ->
+        {:error, Map.put(err, "cwd", container_cwd)}
+
+      error ->
+        error
+    end
+  end
+
+  defp run_chain(context, deadline, steps, container_cwd, base_opts) do
+    total_timeout = Keyword.fetch!(base_opts, :timeout_ms)
+
+    chain_deadline =
+      min(deadline, AB.Observe.Clock.monotonic_time(context.clock, :millisecond) + total_timeout)
+
+    total_steps = length(steps)
+
+    do_run_chain(
+      steps,
+      1,
+      total_steps,
+      context,
+      deadline,
+      chain_deadline,
+      total_timeout,
+      container_cwd,
+      base_opts,
+      [],
+      0
+    )
+  end
+
+  defp do_run_chain(
+         [step | rest],
+         step_num,
+         total_steps,
+         context,
+         deadline,
+         chain_deadline,
+         total_timeout,
+         container_cwd,
+         base_opts,
+         outputs,
+         bytes_read
+       ) do
+    cmd = Map.fetch!(step, "command")
+    args = Map.get(step, "args", [])
+    remaining = chain_deadline - AB.Observe.Clock.monotonic_time(context.clock, :millisecond)
+
+    if remaining <= 0 do
+      combined = outputs |> Enum.reverse() |> Enum.join("\n")
+
+      {:error,
+       %{
+         "error" => "command_timeout",
+         "timeout_ms" => total_timeout,
+         "cleanup_confirmed" => true,
+         "output" => combined,
+         "truncated" => false,
+         "bytes_read" => bytes_read,
+         "bytes_returned" => byte_size(combined),
+         "cwd" => container_cwd,
+         "steps_completed" => step_num - 1,
+         "steps_total" => total_steps
+       }}
+    else
+      step_opts =
+        base_opts
+        |> Keyword.put(:stdin, Map.get(step, "stdin"))
+        |> Keyword.put(:timeout_ms, remaining)
+
+      case DockerNative.exec(context, deadline, [cmd | args], step_opts) do
+        {:ok, %{"exit_code" => 0} = res} when rest != [] ->
+          entry = format_step(cmd, 0, res["output"])
+
+          do_run_chain(
+            rest,
+            step_num + 1,
+            total_steps,
+            context,
+            deadline,
+            chain_deadline,
+            total_timeout,
+            container_cwd,
+            base_opts,
+            [entry | outputs],
+            bytes_read + res["bytes_read"]
+          )
+
+        {:ok, %{"exit_code" => code} = res} ->
+          entry = format_step(cmd, code, res["output"])
+          combined = [entry | outputs] |> Enum.reverse() |> Enum.join("\n")
+
+          {:ok,
+           %{
+             "exit_code" => code,
+             "output" => combined,
+             "truncated" => res["truncated"],
+             "bytes_read" => bytes_read + res["bytes_read"],
+             "bytes_returned" => byte_size(combined),
+             "cwd" => container_cwd,
+             "steps_completed" => step_num,
+             "steps_total" => total_steps
+           }}
+
+        {:error, %{"error" => "command_timeout"} = err} ->
+          entry = format_step(cmd, :timeout, err["output"])
+          combined = [entry | outputs] |> Enum.reverse() |> Enum.join("\n")
+
+          {:error,
+           Map.merge(err, %{
+             "timeout_ms" => total_timeout,
+             "output" => combined,
+             "bytes_read" => bytes_read + err["bytes_read"],
+             "bytes_returned" => byte_size(combined),
+             "cwd" => container_cwd,
+             "steps_completed" => step_num - 1,
+             "steps_total" => total_steps
+           })}
+
+        error ->
+          error
+      end
+    end
+  end
+
+  defp format_step(cmd, status, output) do
+    header = "$ #{cmd} [#{status}]"
+    if output == "", do: header, else: header <> "\n" <> output
   end
 end

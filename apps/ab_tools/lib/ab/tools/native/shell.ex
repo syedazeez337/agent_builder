@@ -30,6 +30,7 @@ defmodule AB.Tools.Native.Shell do
   @hard_process_output_bytes 1024 * 1024
   @max_timeout_ms 86_400_000
   @poll_slice_ms 5_000
+  @cleanup_confirm_ms 8_000
 
   @valid_env_key ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
 
@@ -76,6 +77,7 @@ defmodule AB.Tools.Native.Shell do
   def description do
     "Run an executable directly with explicit argv inside a directory in the worktree. " <>
       "Uses a clean environment and bounded output without a shell interpreter. " <>
+      "Optional then array chains dependent sequential commands (stops on first non-zero exit). " <>
       "Optional output_mode (\"head\", \"tail\", \"head_tail\") and filter (case-insensitive substring) bound noisy output."
   end
 
@@ -119,6 +121,24 @@ defmodule AB.Tools.Native.Shell do
           "type" => "string",
           "minLength" => 1,
           "maxLength" => 256
+        },
+        "then" => %{
+          "type" => "array",
+          "maxItems" => 7,
+          "items" => %{
+            "type" => "object",
+            "required" => ["command"],
+            "additionalProperties" => false,
+            "properties" => %{
+              "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 512},
+              "args" => %{
+                "type" => "array",
+                "items" => %{"type" => "string", "maxLength" => 16_384},
+                "maxItems" => 256
+              },
+              "stdin" => %{"type" => "string", "maxLength" => 65_536}
+            }
+          }
         }
       }
     }
@@ -156,27 +176,233 @@ defmodule AB.Tools.Native.Shell do
     max_output_bytes = Map.get(input, "max_output_bytes", @default_max_output_bytes)
     output_mode = Map.get(input, "output_mode", "head")
     filter = Map.get(input, "filter")
+    follow_ups = Map.get(input, "then", [])
+
+    primary_step = %{"command" => command, "args" => args, "stdin" => stdin}
+    steps = [primary_step | follow_ups]
 
     with {:ok, canonical_cwd} <- PathGuard.verify_directory(raw_cwd, context),
-         :ok <- validate_no_nul(command, args),
-         :ok <- validate_no_credentials(command, args, stdin, filter, context),
          {:ok, env_list} <- validate_env(raw_env, context),
-         {:ok, effective_timeout} <- compute_timeout(context.clock, deadline, requested_timeout),
-         {:ok, executable} <- Executable.resolve(command),
-         {:ok, launch} <- Executable.prepare(executable, args, stdin) do
-      launch = %{launch | env: launch.env ++ env_list}
+         {:ok, prepared_steps} <- prepare_steps(steps, env_list, filter, context),
+         {:ok, effective_timeout, per_command_timeout?} <-
+           compute_timeout(context.clock, deadline, requested_timeout) do
+      case prepared_steps do
+        [{_cmd, launch}] ->
+          run_process(
+            launch,
+            canonical_cwd,
+            effective_timeout,
+            per_command_timeout?,
+            max_output_bytes,
+            output_mode,
+            filter,
+            context,
+            deadline
+          )
 
-      run_process(
-        launch,
-        canonical_cwd,
-        effective_timeout,
-        max_output_bytes,
-        output_mode,
-        filter,
-        context,
-        deadline
-      )
+        many ->
+          run_chain(
+            many,
+            canonical_cwd,
+            effective_timeout,
+            per_command_timeout?,
+            max_output_bytes,
+            output_mode,
+            filter,
+            context,
+            deadline
+          )
+      end
     end
+  end
+
+  defp prepare_steps(steps, env_list, filter, context) do
+    Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, acc} ->
+      cmd = Map.fetch!(step, "command")
+      step_args = Map.get(step, "args", [])
+      step_stdin = Map.get(step, "stdin", "")
+
+      with :ok <- validate_no_nul(cmd, step_args),
+           :ok <- validate_no_credentials(cmd, step_args, step_stdin, filter, context),
+           {:ok, executable} <- Executable.resolve(cmd),
+           {:ok, launch} <- Executable.prepare(executable, step_args, step_stdin) do
+        {:cont, {:ok, [{cmd, %{launch | env: launch.env ++ env_list}} | acc]}}
+      else
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, prepared} -> {:ok, Enum.reverse(prepared)}
+      error -> error
+    end
+  end
+
+  defp run_chain(
+         steps,
+         cwd,
+         timeout_ms,
+         per_command_timeout?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         run_deadline
+       ) do
+    chain_deadline =
+      min(run_deadline, Clock.monotonic_time(context.clock, :millisecond) + timeout_ms)
+
+    total_steps = length(steps)
+
+    do_run_chain(
+      steps,
+      1,
+      total_steps,
+      cwd,
+      timeout_ms,
+      per_command_timeout?,
+      max_output_bytes,
+      output_mode,
+      filter,
+      context,
+      chain_deadline,
+      run_deadline,
+      [],
+      0
+    )
+  end
+
+  defp do_run_chain(
+         [{cmd, launch} | rest],
+         step_num,
+         total_steps,
+         cwd,
+         total_timeout_ms,
+         per_command_timeout?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         chain_deadline,
+         run_deadline,
+         outputs,
+         bytes_read
+       ) do
+    remaining = chain_deadline - Clock.monotonic_time(context.clock, :millisecond)
+
+    if remaining <= 0 do
+      if per_command_timeout? and Clock.remaining(context.clock, run_deadline) > 0 do
+        {combined, truncated?} =
+          finalize_chain_output(outputs, max_output_bytes, output_mode, false)
+
+        {:error,
+         %{
+           "error" => "command_timeout",
+           "timeout_ms" => total_timeout_ms,
+           "cleanup_confirmed" => true,
+           "output" => combined,
+           "truncated" => truncated?,
+           "bytes_read" => bytes_read,
+           "bytes_returned" => byte_size(combined),
+           "cwd" => cwd,
+           "steps_completed" => step_num - 1,
+           "steps_total" => total_steps
+         }}
+      else
+        {:error, {:unknown_effect, :timeout}}
+      end
+    else
+      case run_process(
+             launch,
+             cwd,
+             remaining,
+             per_command_timeout?,
+             max_output_bytes,
+             output_mode,
+             filter,
+             context,
+             run_deadline
+           ) do
+        {:ok, %{"exit_code" => 0} = res} when rest != [] ->
+          entry = format_chain_step(cmd, 0, res["output"])
+
+          do_run_chain(
+            rest,
+            step_num + 1,
+            total_steps,
+            cwd,
+            total_timeout_ms,
+            per_command_timeout?,
+            max_output_bytes,
+            output_mode,
+            filter,
+            context,
+            chain_deadline,
+            run_deadline,
+            [entry | outputs],
+            bytes_read + res["bytes_read"]
+          )
+
+        {:ok, %{"exit_code" => exit_code} = res} ->
+          entry = format_chain_step(cmd, exit_code, res["output"])
+          all_outputs = [entry | outputs]
+
+          {combined, truncated?} =
+            finalize_chain_output(all_outputs, max_output_bytes, output_mode, res["truncated"])
+
+          {:ok,
+           %{
+             "exit_code" => exit_code,
+             "output" => combined,
+             "truncated" => truncated?,
+             "bytes_read" => bytes_read + res["bytes_read"],
+             "bytes_returned" => byte_size(combined),
+             "cwd" => cwd,
+             "steps_completed" => step_num,
+             "steps_total" => total_steps
+           }}
+
+        {:error, %{"error" => "command_timeout"} = err} ->
+          entry = format_chain_step(cmd, :timeout, err["output"])
+
+          {combined, truncated?} =
+            finalize_chain_output(
+              [entry | outputs],
+              max_output_bytes,
+              output_mode,
+              err["truncated"]
+            )
+
+          {:error,
+           Map.merge(err, %{
+             "timeout_ms" => total_timeout_ms,
+             "output" => combined,
+             "truncated" => truncated?,
+             "bytes_read" => bytes_read + err["bytes_read"],
+             "bytes_returned" => byte_size(combined),
+             "steps_completed" => step_num - 1,
+             "steps_total" => total_steps
+           })}
+
+        {:error, _} = err ->
+          err
+      end
+    end
+  end
+
+  defp format_chain_step(cmd, status, output) do
+    header = "$ #{cmd} [#{status}]"
+    if output == "", do: header, else: header <> "\n" <> output
+  end
+
+  defp finalize_chain_output(outputs_rev, max_output_bytes, output_mode, truncated?) do
+    combined = outputs_rev |> Enum.reverse() |> Enum.join("\n")
+
+    slice_output(
+      combined,
+      max_output_bytes,
+      output_mode,
+      truncated? or byte_size(combined) > max_output_bytes
+    )
   end
 
   defp validate_no_nul(command, args) do
@@ -246,11 +472,14 @@ defmodule AB.Tools.Native.Shell do
       remaining <= 0 ->
         {:error, :timeout}
 
+      is_integer(requested_timeout) and requested_timeout < remaining ->
+        {:ok, requested_timeout, true}
+
       is_integer(requested_timeout) ->
-        {:ok, min(remaining, requested_timeout)}
+        {:ok, min(remaining, requested_timeout), false}
 
       true ->
-        {:ok, min(remaining, @max_timeout_ms)}
+        {:ok, min(remaining, @max_timeout_ms), false}
     end
   end
 
@@ -258,6 +487,7 @@ defmodule AB.Tools.Native.Shell do
          launch,
          cwd,
          timeout_ms,
+         per_command_timeout?,
          max_output_bytes,
          output_mode,
          filter,
@@ -287,11 +517,14 @@ defmodule AB.Tools.Native.Shell do
           drain_job(
             job,
             cwd,
+            timeout_ms,
+            per_command_timeout?,
             max_output_bytes,
             output_mode,
             filter,
             context,
             effective_deadline,
+            deadline,
             [],
             0,
             0,
@@ -309,20 +542,38 @@ defmodule AB.Tools.Native.Shell do
   defp drain_job(
          job,
          cwd,
+         timeout_ms,
+         per_command_timeout?,
          max_output_bytes,
          output_mode,
          filter,
          context,
-         deadline,
+         effective_deadline,
+         run_deadline,
          chunks,
          bytes_kept,
          total_bytes,
          truncated?
        ) do
-    remaining = deadline - Clock.monotonic_time(context.clock, :millisecond)
+    remaining = effective_deadline - Clock.monotonic_time(context.clock, :millisecond)
 
     if remaining <= 0 do
-      {:error, {:unknown_effect, :timeout}}
+      handle_timeout(
+        job,
+        cwd,
+        timeout_ms,
+        per_command_timeout?,
+        false,
+        max_output_bytes,
+        output_mode,
+        filter,
+        context,
+        run_deadline,
+        chunks,
+        bytes_kept,
+        total_bytes,
+        truncated?
+      )
     else
       wait_ms = min(remaining, @poll_slice_ms)
 
@@ -343,11 +594,14 @@ defmodule AB.Tools.Native.Shell do
           drain_job(
             job,
             cwd,
+            timeout_ms,
+            per_command_timeout?,
             max_output_bytes,
             output_mode,
             filter,
             context,
-            deadline,
+            effective_deadline,
+            run_deadline,
             next_chunks,
             next_kept,
             total_bytes + byte_size(chunk),
@@ -355,22 +609,15 @@ defmodule AB.Tools.Native.Shell do
           )
 
         {:ok, {:exit, exit_code}} ->
-          raw_output =
-            chunks
-            |> Enum.reverse()
-            |> IO.iodata_to_binary()
-            |> sanitize_utf8()
-
-          redacted_full = Redact.redact_string(raw_output, context)
-          filtered = apply_line_filter(redacted_full, filter)
-
           {redacted_output, final_truncated?} =
-            slice_output(
-              filtered,
+            format_captured_output(
+              chunks,
+              bytes_kept,
               max_output_bytes,
               output_mode,
-              truncated? or (is_nil(filter) and bytes_kept > max_output_bytes) or
-                byte_size(filtered) > max_output_bytes
+              filter,
+              context,
+              truncated?
             )
 
           {:ok,
@@ -387,11 +634,32 @@ defmodule AB.Tools.Native.Shell do
           drain_job(
             job,
             cwd,
+            timeout_ms,
+            per_command_timeout?,
             max_output_bytes,
             output_mode,
             filter,
             context,
-            deadline,
+            effective_deadline,
+            run_deadline,
+            chunks,
+            bytes_kept,
+            total_bytes,
+            truncated?
+          )
+
+        {:error, :timeout} ->
+          handle_timeout(
+            job,
+            cwd,
+            timeout_ms,
+            per_command_timeout?,
+            true,
+            max_output_bytes,
+            output_mode,
+            filter,
+            context,
+            run_deadline,
             chunks,
             bytes_kept,
             total_bytes,
@@ -402,6 +670,123 @@ defmodule AB.Tools.Native.Shell do
           {:error, {:unknown_effect, reason}}
       end
     end
+  end
+
+  defp handle_timeout(
+         job,
+         cwd,
+         timeout_ms,
+         per_command_timeout?,
+         already_terminated?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         run_deadline,
+         chunks,
+         bytes_kept,
+         total_bytes,
+         truncated?
+       ) do
+    run_remaining = Clock.remaining(context.clock, run_deadline)
+
+    if per_command_timeout? and run_remaining > 0 do
+      cleanup =
+        if already_terminated?,
+          do: :confirmed,
+          else: confirm_cancel(job, context.clock, run_deadline)
+
+      case cleanup do
+        :confirmed ->
+          {redacted_output, final_truncated?} =
+            format_captured_output(
+              chunks,
+              bytes_kept,
+              max_output_bytes,
+              output_mode,
+              filter,
+              context,
+              truncated?
+            )
+
+          {:error,
+           %{
+             "error" => "command_timeout",
+             "timeout_ms" => timeout_ms,
+             "cleanup_confirmed" => true,
+             "output" => redacted_output,
+             "truncated" => final_truncated?,
+             "bytes_read" => total_bytes,
+             "bytes_returned" => byte_size(redacted_output),
+             "cwd" => cwd
+           }}
+
+        :unconfirmed ->
+          {:error, {:unknown_effect, :timeout}}
+      end
+    else
+      {:error, {:unknown_effect, :timeout}}
+    end
+  end
+
+  defp confirm_cancel(job, clock, run_deadline) do
+    case AB.Process.cancel(job) do
+      :ok ->
+        drain_until_terminal(
+          job,
+          clock,
+          min(run_deadline, Clock.monotonic_time(clock, :millisecond) + @cleanup_confirm_ms)
+        )
+
+      {:error, :closed} ->
+        :confirmed
+
+      {:error, _} ->
+        :unconfirmed
+    end
+  end
+
+  defp drain_until_terminal(job, clock, cleanup_deadline) do
+    remaining = cleanup_deadline - Clock.monotonic_time(clock, :millisecond)
+
+    if remaining <= 0 do
+      :unconfirmed
+    else
+      case AB.Process.next(job, min(remaining, 2_000)) do
+        {:ok, {:data, _chunk}} -> drain_until_terminal(job, clock, cleanup_deadline)
+        {:ok, {:exit, _code}} -> :confirmed
+        {:error, reason} when reason in [:cancelled, :timeout, :closed] -> :confirmed
+        {:error, :receive_timeout} -> drain_until_terminal(job, clock, cleanup_deadline)
+        {:error, _} -> :unconfirmed
+      end
+    end
+  end
+
+  defp format_captured_output(
+         chunks,
+         bytes_kept,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         truncated?
+       ) do
+    raw_output =
+      chunks
+      |> Enum.reverse()
+      |> IO.iodata_to_binary()
+      |> sanitize_utf8()
+
+    redacted_full = Redact.redact_string(raw_output, context)
+    filtered = apply_line_filter(redacted_full, filter)
+
+    slice_output(
+      filtered,
+      max_output_bytes,
+      output_mode,
+      truncated? or (is_nil(filter) and bytes_kept > max_output_bytes) or
+        byte_size(filtered) > max_output_bytes
+    )
   end
 
   defp apply_line_filter(text, nil), do: text
