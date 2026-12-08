@@ -7,6 +7,7 @@ defmodule AB.Web.Application do
     children = [
       {Phoenix.PubSub, name: AB.Web.PubSub},
       AB.Web.Console.Hub,
+      AB.Web.Explorer.Workspace,
       AB.Web.Endpoint
     ]
 

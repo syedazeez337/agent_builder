@@ -824,6 +824,98 @@ defmodule AB.Bench.State do
     {mfa, :temporary, :brutal_kill, :worker, [Task]}
   end
 
+  @max_retained_handle_retries 3
+
+  @doc false
+  @spec retain_handle(reference(), module(), term()) :: :ok
+  def retain_handle(lease, adapter, handle) when is_reference(lease) and is_atom(adapter) do
+    key = {:retained_handles, lease}
+
+    existing =
+      case :ets.lookup(@meta_table, key) do
+        [{^key, list}] when is_list(list) -> list
+        _ -> []
+      end
+
+    already_present? =
+      Enum.any?(existing, fn {a, h, _left} -> a == adapter and h == handle end)
+
+    updated =
+      if already_present? do
+        existing
+      else
+        [{adapter, handle, @max_retained_handle_retries} | Enum.take(existing, 31)]
+      end
+
+    :ets.insert(@meta_table, {key, updated})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc false
+  @spec retained_handles(reference()) :: [{module(), term()}]
+  def retained_handles(lease) when is_reference(lease) do
+    case :ets.lookup(@meta_table, {:retained_handles, lease}) do
+      [{{:retained_handles, ^lease}, list}] when is_list(list) ->
+        Enum.map(list, fn {adapter, handle, _left} -> {adapter, handle} end)
+
+      _ ->
+        []
+    end
+  rescue
+    ArgumentError -> []
+  end
+
+  @doc false
+  @spec retry_retained_handles(reference()) :: :ok | {:error, :handles_remaining}
+  def retry_retained_handles(lease) when is_reference(lease) do
+    key = {:retained_handles, lease}
+
+    case :ets.lookup(@meta_table, key) do
+      [{{:retained_handles, ^lease}, handles}] when is_list(handles) and handles != [] ->
+        remaining =
+          Enum.flat_map(handles, fn {adapter, handle, left} ->
+            closed? =
+              try do
+                adapter.close(handle) == :ok
+              rescue
+                _ -> false
+              catch
+                _, _ -> false
+              end
+
+            cond do
+              closed? -> []
+              left > 1 -> [{adapter, handle, left - 1}]
+              true -> []
+            end
+          end)
+
+        if remaining == [] do
+          :ets.delete(@meta_table, key)
+          :ok
+        else
+          :ets.insert(@meta_table, {key, remaining})
+          {:error, :handles_remaining}
+        end
+
+      _ ->
+        :ok
+    end
+  rescue
+    ArgumentError -> :ok
+  end
+
+  @doc false
+  @spec clear_retained_handles(reference()) :: :ok
+  def clear_retained_handles(lease) when is_reference(lease) do
+    :ets.delete(@meta_table, {:retained_handles, lease})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
   @doc false
   @spec start_bounded_task(integer(), {pid(), reference()} | nil, (-> any())) ::
           {:ok, pid()} | :ignore

@@ -76,4 +76,56 @@ export const Hooks = {
       this.el.removeEventListener("click", this._onClick);
     },
   },
+
+  // D6 documented JS hook: pan and zoom for Explorer SVG visualizations.
+  PanZoom: {
+    mounted() {
+      this._scale = 1;
+      this._tx = 0;
+      this._ty = 0;
+      this._dragging = false;
+      this._startX = 0;
+      this._startY = 0;
+
+      const apply = () => {
+        const svg = this.el.querySelector("svg");
+        if (svg) {
+          svg.style.transformOrigin = "0 0";
+          svg.style.transform = `translate(${this._tx}px, ${this._ty}px) scale(${this._scale})`;
+        }
+      };
+
+      this._onWheel = (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.9;
+        this._scale = Math.min(4, Math.max(0.25, this._scale * factor));
+        apply();
+      };
+      this._onDown = (e) => {
+        this._dragging = true;
+        this._startX = e.clientX - this._tx;
+        this._startY = e.clientY - this._ty;
+      };
+      this._onMove = (e) => {
+        if (!this._dragging) return;
+        this._tx = e.clientX - this._startX;
+        this._ty = e.clientY - this._startY;
+        apply();
+      };
+      this._onUp = () => {
+        this._dragging = false;
+      };
+
+      this.el.addEventListener("wheel", this._onWheel, { passive: false });
+      this.el.addEventListener("mousedown", this._onDown);
+      window.addEventListener("mousemove", this._onMove);
+      window.addEventListener("mouseup", this._onUp);
+    },
+    destroyed() {
+      this.el.removeEventListener("wheel", this._onWheel);
+      this.el.removeEventListener("mousedown", this._onDown);
+      window.removeEventListener("mousemove", this._onMove);
+      window.removeEventListener("mouseup", this._onUp);
+    },
+  },
 };

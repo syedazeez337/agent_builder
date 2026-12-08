@@ -21,6 +21,8 @@ defmodule AB.Web.Router do
     live("/", ConsoleLive, :index)
     live("/console", ConsoleLive, :index)
     live("/gallery", GalleryLive, :index)
+    live("/explorer", ExplorerLive, :index)
+    live("/explorer/visualizations", VisualizationsLive, :index)
   end
 
   scope "/", AB.Web do
