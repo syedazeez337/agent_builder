@@ -29,6 +29,7 @@ defmodule AB.Agent.Engine do
   ]
   @read_only_tool_names MapSet.new(["read_file", "search", "list_files"])
   @max_parallel_reads 8
+  @max_incomplete_retries 2
   @dispatch_max_output_bytes 512 * 1024
   @max_transcript_bytes 2 * 1024 * 1024
   @reasons %{
@@ -198,7 +199,7 @@ defmodule AB.Agent.Engine do
       if timeout == 0 do
         record_model(store, intent, :failed, finish(snapshot, :deadline))
       else
-        max_output = snapshot["limits"]["max_output_tokens"] || 16_384
+        max_output = snapshot["limits"]["max_output_tokens"] || 32_768
 
         request = %Request{
           model: snapshot["model"],
@@ -322,24 +323,79 @@ defmodule AB.Agent.Engine do
           snapshot["cost"] > snapshot["limits"]["max_cost_nano_usd"] ->
         finish(snapshot, :cost_budget)
 
-      estimate(content) > 32_768 ->
+      estimate(content) > response_token_limit(snapshot) ->
         finish(snapshot, :context_too_large)
 
       kind == :compact ->
         apply_summary(snapshot, stop, content)
 
-      stop == :tool_use and calls != [] and length(calls) <= 16 ->
+      stop in [:tool_use, :end_turn, :stop_sequence] and calls != [] and length(calls) <= 16 ->
         snapshot
+        |> Map.put("incomplete_retries", 0)
         |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
         |> Map.put("pending", calls)
 
-      stop in [:end_turn, :stop_sequence] and calls == [] ->
+      stop in [:end_turn, :stop_sequence] and calls == [] and non_empty_content?(content) ->
         snapshot
+        |> Map.put("incomplete_retries", 0)
         |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
         |> finish(:completed)
 
       true ->
-        finish(snapshot, :incomplete_turn)
+        recover_incomplete_turn(snapshot, stop, content, calls)
+    end
+  end
+
+  defp response_token_limit(snapshot) do
+    max_output = get_in(snapshot, ["limits", "max_output_tokens"]) || 32_768
+    max(32_768, min(max_output * 2, 131_072))
+  end
+
+  defp non_empty_content?(content) when is_list(content) do
+    Enum.any?(content, fn
+      text when is_binary(text) -> String.trim(text) != ""
+      %{"reasoning" => r} when is_binary(r) -> String.trim(r) != ""
+      _ -> false
+    end)
+  end
+
+  defp non_empty_content?(_), do: false
+
+  defp recover_incomplete_turn(snapshot, stop, content, calls) do
+    retries = snapshot["incomplete_retries"] || 0
+
+    if retries < @max_incomplete_retries and length(calls) <= 16 do
+      # Never retain unexecuted tool_calls in history without matching tool_results.
+      kept =
+        Enum.reject(content, fn item -> is_map(item) and Map.has_key?(item, "tool") end)
+
+      nudge =
+        if stop == :max_tokens do
+          "Your previous response hit the output token limit before finishing. " <>
+            "Be concise, keep reasoning brief, and immediately issue your next tool call or final answer."
+        else
+          "Your previous response was incomplete. " <>
+            "Continue concisely and issue your next tool call or final answer."
+        end
+
+      group =
+        if non_empty_content?(kept) do
+          [["assistant", kept], ["user", nudge]]
+        else
+          [["user", nudge]]
+        end
+
+      :telemetry.execute(
+        [:ab, :agent, :incomplete_turn_retry],
+        %{count: 1, attempt: retries + 1},
+        %{stop_reason: stop}
+      )
+
+      snapshot
+      |> Map.put("incomplete_retries", retries + 1)
+      |> Map.update!("groups", &(&1 ++ [group]))
+    else
+      finish(snapshot, :incomplete_turn)
     end
   end
 
@@ -949,6 +1005,21 @@ defmodule AB.Agent.Engine do
 
   defp format_live_error(other) do
     "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()))
+  end
+
+  defp format_error_value(%{
+         "error" => "command_timeout",
+         "timeout_ms" => ms,
+         "output" => output
+       })
+       when is_integer(ms) and is_binary(output) do
+    body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
+
+    header =
+      "Command timed out after #{ms}ms (process terminated cleanly). " <>
+        "Adjust the command or pass a higher timeout_ms/timeout_s."
+
+    if body == "", do: header, else: header <> "\n" <> body
   end
 
   defp format_error_value(value) when is_binary(value), do: value

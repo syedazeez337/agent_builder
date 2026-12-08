@@ -10,6 +10,7 @@ defmodule AgentBuilder.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: [],
       aliases: aliases(),
+      default_release: :agent_builder,
       releases: releases()
     ]
   end

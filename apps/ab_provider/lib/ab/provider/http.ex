@@ -43,7 +43,7 @@ defmodule AB.Provider.HTTP do
         deadline = Clock.monotonic_time(config.clock) + config.timeout
         config = Map.merge(config, %{deadline: deadline, provider: provider})
 
-        with {:ok, stream} <- open(request_opts, config, config.retries) do
+        with {:ok, stream} <- open(request_opts, config, config.retries, 0) do
           try do
             stream_outcome(consume(stream, config, turn, decode, protocol, 0, 0))
           after
@@ -119,7 +119,7 @@ defmodule AB.Provider.HTTP do
     retries = Keyword.get(opts, :max_retries, 1)
 
     if is_integer(timeout) and timeout in 1..600_000 and
-         is_integer(chunk) and chunk in 1..600_000 and is_integer(retries) and retries in 0..3 do
+         is_integer(chunk) and chunk in 1..600_000 and is_integer(retries) and retries in 0..5 do
       {:ok,
        %{
          timeout: timeout,
@@ -152,7 +152,7 @@ defmodule AB.Provider.HTTP do
 
   defp safe_endpoint(_, _), do: invalid(:invalid_endpoint)
 
-  defp open(request, config, retries_left) do
+  defp open(request, config, retries_left, attempt) do
     case Clock.remaining(config.clock, config.deadline) do
       0 ->
         unknown(:deadline)
@@ -168,26 +168,30 @@ defmodule AB.Provider.HTTP do
 
         case HTTPC.stream_sse(request, opts) do
           {:ok, stream} -> {:ok, stream}
-          {:error, %Error{} = error} -> retry(request, config, retries_left, error)
+          {:error, %Error{} = error} -> retry(request, config, retries_left, attempt, error)
         end
     end
   end
 
-  defp retry(request, config, retries_left, error) do
-    delay = retry_delay(error)
+  defp retry(request, config, retries_left, attempt, error) do
+    delay = retry_delay(error, attempt)
     remaining = Clock.remaining(config.clock, config.deadline)
 
     if retries_left > 0 and is_integer(delay) and delay < remaining do
-      Telemetry.execute([:ab, :provider, :turn, :retry], %{count: 1, delay_ms: delay}, %{
-        provider: config.provider,
-        status: error.status,
-        type: error.type
-      })
+      Telemetry.execute(
+        [:ab, :provider, :turn, :retry],
+        %{count: 1, delay_ms: delay, attempt: attempt + 1},
+        %{
+          provider: config.provider,
+          status: error.status,
+          type: error.type
+        }
+      )
 
       Clock.sleep(config.clock, delay)
 
       if Clock.remaining(config.clock, config.deadline) > 0 do
-        open(request, config, retries_left - 1)
+        open(request, config, retries_left - 1, attempt + 1)
       else
         map_open_error(error)
       end
@@ -196,13 +200,40 @@ defmodule AB.Provider.HTTP do
     end
   end
 
-  defp retry_delay(%Error{type: :transport, reason: :econnrefused, status: nil}), do: 100
+  defp retry_delay(%Error{type: :transport, reason: :econnrefused, status: nil}, attempt) do
+    min(100 * Integer.pow(2, attempt), 5_000)
+  end
 
-  defp retry_delay(%Error{type: :http_status, status: status, retry_after_ms: delay})
-       when status in [429, 529] and is_integer(delay) and delay >= 0,
-       do: delay
+  defp retry_delay(%Error{type: :transport, reason: reason, status: nil}, attempt)
+       when reason in [:closed, :econnreset] do
+    backoff_ms(attempt)
+  end
 
-  defp retry_delay(_), do: nil
+  defp retry_delay(%Error{type: :http_status, status: status, retry_after_ms: delay}, _attempt)
+       when status in [429, 503, 529] and is_integer(delay) and delay >= 0 do
+    delay
+  end
+
+  defp retry_delay(%Error{type: :http_status, status: status}, attempt)
+       when status in [429, 503, 529] do
+    backoff_ms(attempt)
+  end
+
+  defp retry_delay(
+         %Error{type: :http_status, status: status, body: body, retry_after_ms: delay},
+         attempt
+       )
+       when status in [500, 502] do
+    if not is_nil(gateway_rejection(status, body)) do
+      if is_integer(delay) and delay >= 0, do: delay, else: backoff_ms(attempt)
+    else
+      nil
+    end
+  end
+
+  defp retry_delay(_, _), do: nil
+
+  defp backoff_ms(attempt), do: min(250 * Integer.pow(2, attempt), 10_000)
 
   defp consume(stream, config, turn, decode, protocol, total_bytes, total_events) do
     case Clock.remaining(config.clock, config.deadline) do

@@ -13,8 +13,8 @@ defmodule AB.Agent.CLI do
 
   Workflow:
   1. Explore fast (2-4 turns): batch independent read_file, search, and list_files calls in parallel in a single turn (up to 16 per turn). Use start_line/end_line when inspecting large files.
-  2. Implement cleanly: use create_file for new files and edit_file with the snapshot tag from read_file for existing files. When making multiple edits to the same file, pass them together in edit_file's edits array in one call instead of separate edit_file calls on the same file.
-  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Use shell's output_mode ("tail" or "head_tail") and filter for noisy test or build output. Stop immediately once checks pass.
+  2. Implement cleanly: batch independent edits and file creations in one turn (up to 16 calls per turn). Use create_file for new files and edit_file with the snapshot tag from read_file for existing files, passing multiple edits to the same file in edit_file's edits array in one call.
+  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Use shell's optional then array to chain dependent sequential commands (stops on first non-zero exit) in one turn, use output_mode ("tail" or "head_tail") and filter for noisy output, and pass timeout_ms for slow builds or tests. Stop immediately once checks pass.
 
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
@@ -46,6 +46,10 @@ defmodule AB.Agent.CLI do
     max_turns = Map.get(cfg, "max_turns", 100)
     max_tokens = Map.get(cfg, "max_tokens", 4_000_000)
     wall_ms = Map.get(cfg, "wall_ms", 1_800_000)
+    max_output_tokens = Map.get(cfg, "max_output_tokens", 32_768)
+    chunk_timeout_ms = Map.get(cfg, "chunk_timeout_ms", 120_000)
+    max_retries = Map.get(cfg, "max_retries", 2)
+    turn_timeout_ms = Map.get(cfg, "turn_timeout_ms", 180_000)
 
     default_prompt =
       if mode == :freehand,
@@ -63,6 +67,10 @@ defmodule AB.Agent.CLI do
       max_turns: max_turns,
       max_tokens: max_tokens,
       wall_ms: wall_ms,
+      max_output_tokens: max_output_tokens,
+      chunk_timeout_ms: chunk_timeout_ms,
+      max_retries: max_retries,
+      turn_timeout_ms: turn_timeout_ms,
       system_prompt: system_prompt,
       notify: self()
     ]
