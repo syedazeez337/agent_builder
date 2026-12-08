@@ -7,7 +7,7 @@ defmodule AB.Web.GalleryLive do
   10,000-item virtualized list, code view frame, and live toast notifications.
   """
 
-  use Phoenix.LiveView, layout: {AB.Web.Layouts, :root}
+  use Phoenix.LiveView
 
   import AB.Web.Components
 

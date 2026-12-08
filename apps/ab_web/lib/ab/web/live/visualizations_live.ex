@@ -6,7 +6,7 @@ defmodule AB.Web.VisualizationsLive do
   focus mode, and direct links back to `/explorer` component pages.
   """
 
-  use Phoenix.LiveView, layout: {AB.Web.Layouts, :root}
+  use Phoenix.LiveView
 
   alias AB.Web.Explorer.{Visualizations, Workspace}
 

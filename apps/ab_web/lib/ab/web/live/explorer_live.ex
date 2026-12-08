@@ -13,7 +13,7 @@ defmodule AB.Web.ExplorerLive do
     implemented behaviours, referencing tests, and git blame/history
   """
 
-  use Phoenix.LiveView, layout: {AB.Web.Layouts, :root}
+  use Phoenix.LiveView
 
   alias AB.Index
   alias AB.Source

@@ -56,6 +56,19 @@ defmodule AB.Provider.Usage do
     end
   end
 
+  @doc "Returns total input tokens including cached reads (`input_tokens + cache_read_tokens`)."
+  @spec total_input_tokens(t()) :: non_neg_integer()
+  def total_input_tokens(%__MODULE__{input_tokens: input, cache_read_tokens: cached}) do
+    input + cached
+  end
+
+  @doc "Returns the prompt-cache hit ratio in `[0.0, 1.0]` (`cache_read_tokens / total_input_tokens`)."
+  @spec cache_hit_ratio(t()) :: float()
+  def cache_hit_ratio(%__MODULE__{cache_read_tokens: cached} = usage) do
+    total = total_input_tokens(usage)
+    if total == 0, do: 0.0, else: cached / total
+  end
+
   defp valid_update?({:provider_reported_cost, cost}), do: is_number(cost) and cost >= 0
   defp valid_update?({key, value}), do: key in @fields and count?(value)
 

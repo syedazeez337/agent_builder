@@ -23,11 +23,12 @@ Source studied: all 16 chapters across 6 parts of `https://simonwillison.net/gui
 
 | Issue | Milestone | Gap addressed | Source chapters |
 | --- | --- | --- | --- |
-| #121 | Hardening, speed and simplification | Lightweight read-only `Explore` and `TestRunner` subagent primitive in `ab_agent` | Subagents |
-| #122 | Hardening, speed and simplification | Prefix-cache immutability invariant and `cached_input_tokens` accounting in `ab_agent` and `ab_provider` | How coding agents work |
+| #121 | Hardening, speed and simplification | Lightweight read-only `Explore` and `TestRunner` subagent primitive in `ab_agent` (implemented in M3 pass) | Subagents |
+| #122 | Hardening, speed and simplification | Prefix-cache immutability invariant and `cached_input_tokens` accounting in `ab_agent` and `ab_provider` (implemented in M3 pass) | How coding agents work |
 | #123 | M5 Grow the factory | Showboat-style mechanically captured proof-of-work reports (`note`, `exec`, `image`) | Anti-patterns, Agentic manual testing, Linear walkthroughs |
 | #124 | M5 Grow the factory | Multimodal vision input in `ab_provider` and live UI/browser manual testing in `ab_factory` | Agentic manual testing, Annotated prompts |
 | #125 | M5 Grow the factory | Automated compound engineering retrospective loop in `ab_factory` | AI should help us produce better code |
-| #126 | M4 Native code explorer | Searchable working-example hoard and recombination index in `ab_index` and `ab_mcp` | Hoard things you know how to do, Adding a new content type |
-| #127 | M4 Native code explorer | Linear walkthrough generator and interactive explanations in `/explorer` | Linear walkthroughs, Interactive explanations |
-| #128 | Hardening, speed and simplification | Red/green TDD and test-first worker briefs, `git bisect` workflows, and self-teaching `--help` across `mix ab.*` CLIs | First run the tests, Red/green TDD, Using Git, Agentic manual testing |
+| #126 | M4 Native code explorer | Searchable working-example hoard and recombination index in `ab_index` and `ab_mcp` (merged in PR #129) | Hoard things you know how to do, Adding a new content type |
+| #127 | M4 Native code explorer | Linear walkthrough generator and interactive explanations in `/explorer` (merged in PR #129; UI revamp in #130) | Linear walkthroughs, Interactive explanations |
+| #128 | Hardening, speed and simplification | Red/green TDD and test-first worker briefs, `git bisect` workflows, and self-teaching `--help` across `mix ab.*` CLIs (implemented in M3 pass) | First run the tests, Red/green TDD, Using Git, Agentic manual testing |
+| #130 | Hardening, speed and simplification | Production IDE-grade Explorer & Visualizations UI revamp with mandatory real-browser screenshot verification | Agentic manual testing, Artifacts |
