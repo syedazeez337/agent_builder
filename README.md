@@ -12,7 +12,7 @@ The upstream projects are reference material only. Nothing of theirs is installe
 
 ## Status
 
-Building. Milestone 1 (`One issue end to end`) is implemented across all code rungs (0 to 13): `mix ab.agent run --worktree PATH --task TEXT` runs a single agent on a local git worktree with numes.ai and crowllm (failover), journaled and resumable after a crash, and `mix ab.factory` runs the minimal end-to-end issue factory. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
+Building. Milestone 1 (`One issue end to end`, rungs 0 to 13), Milestone 2 (`Watch and connect`, rungs 11 and 14 to 17), and Milestone 4 (`Native code explorer`, rungs 19 to 27 plus MCP explorer tools) are implemented. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
 
 ## Timeline
 
@@ -32,9 +32,9 @@ The application becomes usable at step 7 (one agent from the command line) and d
 | 8 | **Other agents as workers.** Claude Code, Codex and agy as optional worker plugins with typed results. | 11 | Done |
 | 9 | **GitHub.** Pull requests, checks and comments; merge only at the reviewed head commit. | 12 | Done |
 | 10 | **Milestone 1: one issue, end to end.** An issue in the ledger becomes a reviewed, merged pull request; the gate decides, and policy approval is needed only for tier C changes. An effect whose outcome cannot be established after a crash (for example an interrupted merge) is held for the owner. Command line only. | 13 | Done (PR #81 merged) |
-| 11 | **Milestone 2: watch and connect.** A local browser console to watch and control runs; agents connect over MCP. | 14 to 17 | Planned (rung 14 parked) |
+| 11 | **Milestone 2: watch and connect.** A local browser console to watch and control runs; agents connect over MCP. | 14 to 17 | Done (PR #119 merged) |
 | 12 | **Milestone 3: teams.** Agent teams with a frozen plan, write ownership, a task graph and a verdict used as gate evidence. | 18 | Planned |
-| 13 | **Milestone 4: code explorer.** Code index, syntax highlighting, a browser and components viewer, visualizations, summaries, language-server plugins and a desktop window. Serving the explorer to agents over MCP needs an integration step on top of rungs 17 and 20 that the ladder does not yet name. | 20, 21, 23 to 27 | Planned (frozen until milestone 1) |
+| 13 | **Milestone 4: code explorer.** Code index (`ab_index`), syntax highlighting (`ab_source`), browser and components viewer (`/explorer`), visualizations (`/explorer/visualizations`), dataflow summaries and embeddings (`ab_summary`), language-server plugins (`ab_lsp`), desktop window (`ab_desktop`), and MCP explorer tools (`AB.Index.MCP`). | 19 to 27 | Done |
 | 14 | **Milestone 6: packaging.** Installable releases that run in the background. | 28 | Planned |
 | 15 | **Milestone 5: grow the factory.** Measurement, retrospectives, triage, routines and similar features, each when a real need appears. | | On demand |
 | 16 | **[Hardening, speed and simplification](https://github.com/syedazeez337/agent_builder/milestone/7).** Performance hot paths (`#68` to `#80`), formal invariants and property tests (`#85`), explicit state machines (`#83`), and zero-breakage codebase simplification (`#84`). Runs alongside milestones 1 to 6. | | In progress (PR #87 merged) |

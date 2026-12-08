@@ -33,6 +33,7 @@ defmodule AB.MCP.MixProject do
       {:ab_process, in_umbrella: true},
       {:ab_httpc, in_umbrella: true},
       {:ab_http, in_umbrella: true},
+      {:ab_index, in_umbrella: true},
       {:ab_tools, in_umbrella: true},
       {:ab_observe, in_umbrella: true}
     ]

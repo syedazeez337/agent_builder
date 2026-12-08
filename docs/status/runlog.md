@@ -2,9 +2,9 @@
 
 The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-12-02; Milestone 1 CLOSED 20/20; PR #101, #102, #103 & #111 merged on main)
+## Current state (2026-12-08; Milestones 1, 2, and 4 complete)
 
-Main head `a8988cb` (after squash-merging PR #101 closing `#92` to `#100`, PR #102 consolidating duplicated platform helpers and removing dead `AB.Agent.Tools.Read`, PR #103 adding Lynx Lean 4 formal verification for `AB.Factory.Gate`, and PR #111 fixing P0/P1 security and reliability gaps in `Search`, `Workspace.Git`, `PathGuard`, `EditFile`, `Shell`, `Provider.HTTP`, and `Factory.Workflow`/`Issue`). **Milestone 1 (`M1 One issue end to end`) is CLOSED (`20/20` issues closed, `0` open)**, and **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)** is live with `lean-verify` passing in CI. Perf story `#53` (ADR 0003 warm Windows launcher) is in Milestone 7.
+Main head `c379ad9` plus Milestone 4 implementation in the working tree. **Milestone 1 (`M1 One issue end to end`) is CLOSED (`20/20`)**, **Milestone 2 (`Watch and connect`, PR #119)** is merged (`ab_http`, `ab_web`, `ab_mcp`), and **Milestone 4 (`Native code explorer`, Rungs 19 to 27 plus MCP explorer tools)** is implemented across `ab_bench`, `ab_graph`, `ab_index`, `ab_source`, `ab_summary`, `ab_lsp`, `ab_web` (`/explorer` and `/explorer/visualizations`), `ab_mcp`, and `ab_desktop`. **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)** is live with `lean-verify` passing in CI. Perf story `#53` (ADR 0003 warm Windows launcher) is in Milestone 7.
 
 **Real-project trial (`Entelligence-AI/agentplay` Issue #76) completed on `box-c40b62`:**
 - `mix ab.agent run` with OpenRouter `deepseek/deepseek-v4.1-flash-1017` autonomously fixed `python/src/agentplay/builder.py` (+119/-23 lines) on `box-c40b62:/data/home/ab/agentplay` (`fix/issue-76`); all 3 Issue #76 repro cases and full `pytest` passed (`1715 passed, 3 skipped`).
@@ -49,8 +49,9 @@ Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (
    - **Hard-kill chaos + remaining P1 audit items:** `AB.Journal.Disk.Writer` 32 MB repair inside 16 MB heap + zero-filled tail recovery, `ab_agent` 2 KB crash-replay truncation, Windows `KILL_ON_JOB_CLOSE` grandchild reaping, and `ab_httpc` SSE sub-binary `:binary.copy/1`.
    - **ADR 0003 warm Windows launcher (`#53`, `feat/warm-helper`):** finish and verify natively on Windows.
    - **Remaining B4 state machines (`#83`), Tier 2 simplification (`#84`), perf stories (`#68`, `#71` to `#80`), and property tests (`#85`).**
-5. **Milestones 3, 4 and 6 (after M2):** Rung 18 (team runtime), Rungs 20 to 27 (native code explorer and desktop shell), and Rung 28 (packaging and release).
-6. **Workflow tip:** Work on the next PR in a parallel worktree while 3-OS CI (~25 to 35 min on Windows) runs instead of waiting idle. Never delete `box-c40b62`.
+5. **Agentic Engineering Patterns audit (`#121` to `#128`):** Tracked in `docs/research/agentic-engineering-patterns-audit.md` across Milestones 4 (`#126`, `#127`), 5 (`#123`, `#124`, `#125`), and 7 (`#121`, `#122`, `#128`).
+6. **Milestones 3 and 6:** Rung 18 (team runtime) and Rung 28 (packaging and release).
+7. **Workflow tip:** Work on the next PR in a parallel worktree while 3-OS CI (~25 to 35 min on Windows) runs instead of waiting idle. Never delete `box-c40b62`.
 
 ### Provider setup (owner)
 
@@ -137,6 +138,22 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
 - macOS is only available through GitHub Actions. Push the branch and open a draft PR.
 
 ## Sessions
+
+### 2026-12-08 (Milestone 4 Native Code Explorer completed: Rungs 20, 21, 23, 24, 25, 26, 27 + MCP explorer tools)
+
+- **Rung 20 (`apps/ab_index`):** Built parallel compiler-based Elixir (`Code.string_to_quoted/2`) and Erlang (`:epp` + `:erl_scan`/`:erl_parse`) code index, BEAM chunk introspection, BM25 full-text search, call and module dependency graphs with `:digraph_utils` SCC collapse, transitive impact analysis, incremental refresh (explicit changes and `git diff`), schema-versioned `AB.Data.BlobStore` persistence, supervised `AB.Index.Store`, and `AB.Index.BenchAdapter`. Passed `AB.Bench` with precision 1.0, recall 1.0, `incremental_matches_rebuild: true`, and 2,000-file scale target.
+- **Rung 21 (`apps/ab_source`):** Built pure-Elixir lossless syntax lexers for Elixir, Erlang, EEx/HEEx, HTML, JSON, diff, SQL, C, JS, and plain-text fallback, folding ranges, snapshot/line tags compatible with `AB.Tools.Native.Lines`, XSS-safe HTML rendering, and `AB.Source.open_file/2`. Passed the 10,000-line Rung 19 file-open benchmark (under 250 ms) and StreamData lossless property tests.
+- **Rung 25 (`apps/ab_summary`):** Built bottom-up dataflow summarizer over SCC waves (`AB.Summary.Dataflow`), OpenAI-compatible `/v1/embeddings` client and cosine similarity (`AB.Summary.Embeddings`), and BM25 vs embeddings MRR evaluator (`AB.Summary.Evaluator`).
+- **Rung 26 (`apps/ab_lsp`):** Built supervised JSON-RPC stdio LSP client with streaming `Content-Length` framing (`AB.LSP.Framing`, `AB.LSP.Client`) and index bridge (`AB.LSP.IndexBridge`) tagging symbols and call-hierarchy edges with `{:lsp, server_name}` provenance and confidence.
+- **Rungs 23 & 24 (`apps/ab_web`):** Built supervised multi-repo `AB.Web.Explorer.Workspace`, `ExplorerLive` (`/explorer`) with file tree, fuzzy finder, BM25 search with filters, highlighted source viewer with folding and outline, and components viewer (signature, docs, specs, callers/callees, behaviours, referencing tests, git history), plus `VisualizationsLive` (`/explorer/visualizations`) with all 7 deterministic SVG views via `AB.Graph.Runner`, `PanZoom` JS hook, SVG export, and WAI-ARIA accessibility checks.
+- **Explorer MCP integration (`AB.Index.MCP` + `ab_mcp`):** Exposed `explorer_search`, `explorer_component`, `explorer_callees`, `explorer_callers`, `explorer_impact`, and `explorer_files` over `AB.MCP.Server.Handler`.
+- **Rung 27 (`apps/ab_desktop`):** Built supervised `:wx` + `:wxWebView` native desktop window isolated from `AB.Web` (W1 crash isolation), with cross-OS system browser fallback (`AB.Desktop.Backend.Browser`).
+- **Agentic Engineering Patterns audit (`docs/research/agentic-engineering-patterns-audit.md`):** Audited all 16 chapters of Simon Willison's guide against `agent_builder` and filed GitHub issues `#121` to `#128` across Milestones 4, 5, and 7.
+- **Completed remaining Milestone 4 issues (`#42`, `#126`, `#127`):**
+  - `#42` (`apps/ab_bench`): Retained exhausted adapter handles for retry before workspace removal, guarded retained workspace deletion against active handles/live workers on the same lease, deduplicated `Watcher.lease_waiters` by caller PID, and added startup-sweep non-deletion regression test.
+  - `#126` (`apps/ab_index`, `apps/ab_mcp`): Added supervised `AB.Index.Hoard` for searchable working-example repositories and exposed `explorer_examples` via `AB.Index.MCP`.
+  - `#127` (`apps/ab_web`): Added `AB.Web.Explorer.Walkthrough` linear walkthrough generator (mechanically sliced via `AB.Source`) and interactive step-through call trace + Markdown export in `AB.Web.ExplorerLive`.
+  - Full M4 verification passed: `mix format --check-formatted`, `mix ab.audit_native`, `mix compile --warnings-as-errors`, and 430 tests across all 9 M4 apps (`ab_graph` 298, `ab_bench` 91, `ab_index` 9, `ab_lsp` 3, `ab_source` 6, `ab_summary` 3, `ab_mcp` 8, `ab_web` 8, `ab_desktop` 4).
 
 ### 2026-12-05 (Modal B200 + Instabox Terminal-Bench 2.0 3-way evaluation: Inkling-2-Mini fixed and completed; cleanly paused)
 

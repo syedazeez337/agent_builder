@@ -675,15 +675,24 @@ defmodule AB.Bench.Admission do
   end
 
   defp run_retained_workspace_cleanup(lease, path) do
-    if State.workspace_retained?(lease) do
+    # Never delete a retained workspace while any active handle or live worker of
+    # this lease is still closing (#42). Retry any retained exhausted handle's
+    # close/1 before removing the directory.
+    if State.workspace_retained?(lease) and
+         not State.has_lease_handles?(lease) and
+         not State.has_live_lease_workers?(lease) do
+      _ = State.retry_retained_handles(lease)
+
       case File.lstat(path) do
         {:error, :enoent} ->
+          State.clear_retained_handles(lease)
           State.delete_workspace(lease)
 
         _ ->
           _ = Workspace.remove(path)
 
           if match?({:error, :enoent}, File.lstat(path)) do
+            State.clear_retained_handles(lease)
             State.delete_workspace(lease)
           end
       end

@@ -332,3 +332,24 @@
   height: 100%;
   background: var(--ab-accent);
 }
+
+
+/* Rung 21 & 23-24: Syntax highlighting and Code Explorer */
+.tok-keyword { color: #7c3aed; font-weight: 600; }
+.tok-string { color: #059669; }
+.tok-comment { color: #6b7280; font-style: italic; }
+.tok-number { color: #d97706; }
+.tok-atom { color: #0284c7; }
+.tok-module { color: #2563eb; font-weight: 600; }
+.tok-attr { color: #9333ea; }
+.tok-tag { color: #dc2626; }
+.tok-diff_add { background: rgba(5, 150, 105, 0.14); color: #047857; }
+.tok-diff_del { background: rgba(220, 38, 38, 0.14); color: #b91c1c; }
+.tok-diff_hunk { color: #2563eb; font-weight: 600; }
+
+.explorer-main { display: grid; grid-template-columns: 300px 1fr; gap: 1rem; padding: 1rem; }
+.source-layout { display: grid; grid-template-columns: 1fr 240px; gap: 1rem; }
+.code-frame { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.875rem; overflow: auto; }
+.code-line { display: flex; gap: 0.5rem; white-space: pre; }
+.line-no { min-width: 3rem; text-align: right; opacity: 0.6; user-select: none; }
+.viz-canvas { overflow: hidden; border: 1px solid var(--border-color, #d1d5db); min-height: 360px; cursor: grab; }

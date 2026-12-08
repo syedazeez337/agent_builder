@@ -30,8 +30,13 @@ defmodule AB.Web.MixProject do
     [
       {:ab_agent, in_umbrella: true},
       {:ab_factory, in_umbrella: true},
+      {:ab_graph, in_umbrella: true},
       {:ab_http, in_umbrella: true},
+      {:ab_index, in_umbrella: true},
       {:ab_observe, in_umbrella: true},
+      {:ab_platform, in_umbrella: true},
+      {:ab_process, in_umbrella: true},
+      {:ab_source, in_umbrella: true},
       {:bandit, "~> 1.15"},
       {:plug, "~> 1.20"},
       {:phoenix, "~> 1.8"},

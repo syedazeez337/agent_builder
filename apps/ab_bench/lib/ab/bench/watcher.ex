@@ -234,7 +234,18 @@ defmodule AB.Bench.Watcher do
 
     cond do
       lease_has_pending_cleanups?(next, lease) ->
-        waiters = Map.update(next.lease_waiters, lease, [from], &[from | &1])
+        {caller_pid, _tag} = from
+
+        waiters =
+          Map.update(next.lease_waiters, lease, [from], fn existing ->
+            deduped =
+              existing
+              |> Enum.filter(fn {pid, _t} -> pid != caller_pid and Process.alive?(pid) end)
+              |> Enum.take(63)
+
+            [from | deduped]
+          end)
+
         {:noreply, %{next | lease_waiters: waiters}}
 
       State.lease_close_failed?(lease) ->
@@ -592,11 +603,17 @@ defmodule AB.Bench.Watcher do
     attempts = State.bump_handle_attempts(worker) || @max_cleanup_attempts
 
     if attempts >= @max_cleanup_attempts do
-      # Persist failed-lease tombstone and :handle_close_failed BEFORE deleting
-      # the handle so Admission/Watcher restarts never lose the refusal marker.
+      # Persist failed-lease tombstone, :handle_close_failed, and the retained
+      # handle BEFORE deleting from @handles_table so Admission keeps retrying
+      # close/1 on bounded backoff before unlinking the workspace (#42).
       if is_reference(lease) do
         State.record_failed_lease(lease)
         State.mark_workspace_close_failed(lease)
+
+        case State.get_handle_payload(worker) do
+          {adapter, handle} -> State.retain_handle(lease, adapter, handle)
+          nil -> :ok
+        end
       end
 
       State.delete_handle(worker)
