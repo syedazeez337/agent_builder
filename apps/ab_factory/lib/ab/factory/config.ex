@@ -80,20 +80,57 @@ defmodule AB.Factory.Config do
         {:error, :invalid_agent_profiles}
 
       :error ->
-        model = opts[:review_model]
-        models = Enum.map(~w(NUMES_MODEL CROWLLM_MODEL), &System.get_env/1)
-        worker_families = Enum.map(Enum.reject(models, &(&1 in [nil, ""])), &family/1)
+        review_model = opts[:review_model]
+        worker_model = opts[:worker_model] || System.get_env("AB_FACTORY_WORKER_MODEL")
+        endpoint = opts[:endpoint] || System.get_env("AB_FACTORY_ENDPOINT")
 
-        if text?(model, 256) and worker_families != [] and family(model) not in worker_families and
-             text?(System.get_env("NUMES_API_KEY"), 1024) do
-          endpoints = Enum.map(~w(NUMES_ENDPOINT CROWLLM_ENDPOINT), &System.get_env/1)
+        cond do
+          # OpenRouter / OpenAI-compatible explicit worker + distinct-family reviewer
+          text?(worker_model, 256) and text?(review_model, 256) and
+            family(worker_model) != family(review_model) and
+              any_api_key?(
+                ~w(OPENROUTER_API_KEY OPENAI_API_KEY AB_PROVIDER_API_KEY NUMES_API_KEY)
+              ) ->
+            base_endpoint =
+              if text?(endpoint, 512),
+                do: endpoint,
+                else: "https://openrouter.ai/api/v1/chat/completions"
 
-          {:ok, [provider: :failover], [provider: :openai_compatible, model: model],
-           models ++ [model] ++ endpoints}
-        else
-          {:error, :review_requires_a_distinct_family}
+            worker_profile = [
+              provider: :openai_compatible,
+              model: worker_model,
+              endpoint: base_endpoint
+            ]
+
+            reviewer_profile = [
+              provider: :openai_compatible,
+              model: review_model,
+              endpoint: base_endpoint
+            ]
+
+            {:ok, worker_profile, reviewer_profile, [worker_model, review_model, base_endpoint]}
+
+          # Legacy Numes/CrowLLM failover worker + distinct-family reviewer
+          true ->
+            models = Enum.map(~w(NUMES_MODEL CROWLLM_MODEL), &System.get_env/1)
+            worker_families = Enum.map(Enum.reject(models, &(&1 in [nil, ""])), &family/1)
+
+            if text?(review_model, 256) and worker_families != [] and
+                 family(review_model) not in worker_families and
+                 text?(System.get_env("NUMES_API_KEY"), 1024) do
+              endpoints = Enum.map(~w(NUMES_ENDPOINT CROWLLM_ENDPOINT), &System.get_env/1)
+
+              {:ok, [provider: :failover], [provider: :openai_compatible, model: review_model],
+               models ++ [review_model] ++ endpoints}
+            else
+              {:error, :review_requires_a_distinct_family}
+            end
         end
     end
+  end
+
+  defp any_api_key?(vars) do
+    Enum.any?(vars, &text?(System.get_env(&1), 1024))
   end
 
   # Gateway prefixes and free-tier suffixes do not change the model family.

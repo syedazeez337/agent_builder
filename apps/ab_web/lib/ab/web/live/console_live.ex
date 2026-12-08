@@ -7,7 +7,7 @@ defmodule AB.Web.ConsoleLive do
   cancel, queue-issue, and owner-decision controls matching the CLI.
   """
 
-  use Phoenix.LiveView, layout: {AB.Web.Layouts, :root}
+  use Phoenix.LiveView
 
   import AB.Web.Components
 

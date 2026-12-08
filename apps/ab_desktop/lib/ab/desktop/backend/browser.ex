@@ -41,7 +41,9 @@ defmodule AB.Desktop.Backend.Browser do
 
   @doc "Returns the OS-specific command and argument list for opening `url`."
   @spec browser_command(Platform.os_family(), String.t()) :: {String.t(), [String.t()]}
-  def browser_command(:windows, url), do: {"rundll32", ["url.dll,FileProtocolHandler", url]}
+  def browser_command(:windows, url),
+    do: {"pwsh", ["-NoProfile", "-Command", "Start-Process", url]}
+
   def browser_command(:macos, url), do: {"open", [url]}
   def browser_command(:linux, url), do: {"xdg-open", [url]}
 

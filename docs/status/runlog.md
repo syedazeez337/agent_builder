@@ -2,15 +2,15 @@
 
 The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-12-08; Milestones 1, 2, and 4 complete)
+## Current state (2026-12-08; Milestones 1, 2, 3, and 4 CLOSED on `main`)
 
-Main head `c379ad9` plus Milestone 4 implementation in the working tree. **Milestone 1 (`M1 One issue end to end`) is CLOSED (`20/20`)**, **Milestone 2 (`Watch and connect`, PR #119)** is merged (`ab_http`, `ab_web`, `ab_mcp`), and **Milestone 4 (`Native code explorer`, Rungs 19 to 27 plus MCP explorer tools)** is implemented across `ab_bench`, `ab_graph`, `ab_index`, `ab_source`, `ab_summary`, `ab_lsp`, `ab_web` (`/explorer` and `/explorer/visualizations`), `ab_mcp`, and `ab_desktop`. **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)** is live with `lean-verify` passing in CI. Perf story `#53` (ADR 0003 warm Windows launcher) is in Milestone 7.
+**Milestone 1 (`M1 One issue end to end`, 20/20)**, **Milestone 2 (`Watch and connect`, PR #119)**, **Milestone 3 (`Teams`, Rung 18 `ab_team`)**, and **Milestone 4 (`Native code explorer`, PR #129, 13/13)** are all complete. Also implemented in this pass: `#121` (`AB.Agent.Subagent` read-only `Explore`/`TestRunner` subagent primitive), `#122` (`AB.Provider.Usage.cache_hit_ratio/1` and `AB.Agent.PrefixCache`), `#128` (TDD/test-first worker briefs and self-teaching `--help`), `mix ab.mcp.stdio --repo`, `AB.Web.Router` `put_root_layout` fix, and `AB.Desktop.Backend.Browser` Windows `Start-Process` fix. **Milestone 7 (`Hardening, speed and simplification`, including `#130` Explorer & Visualizations UI revamp)**, **Milestone 5 (`#123` to `#125`)**, and **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)** remain active.
 
 **Real-project trial (`Entelligence-AI/agentplay` Issue #76) completed on `box-c40b62`:**
 - `mix ab.agent run` with OpenRouter `deepseek/deepseek-v4.1-flash-1017` autonomously fixed `python/src/agentplay/builder.py` (+119/-23 lines) on `box-c40b62:/data/home/ab/agentplay` (`fix/issue-76`); all 3 Issue #76 repro cases and full `pytest` passed (`1715 passed, 3 skipped`).
 - All 9 real-world issues discovered during the trial (`#92` to `#100`) were fixed, Claude-reviewed, verified on 3-OS CI, and squash-merged to `main` in PR #101 (`703f60e`).
 
-Milestone 7 (`Hardening, speed and simplification`) and Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`, guide in `docs/guide/lean-verification.md`) are active, and Milestone 2 (Rungs 14 to 17, starting from parked `origin/rung/14-http`) is unblocked. The repository is public since 2026-11-29; a full-history scan found no real secrets.
+The repository is public since 2026-11-29; a full-history scan found no real secrets.
 
 ### Merged on `main`
 
@@ -23,22 +23,34 @@ Milestone 7 (`Hardening, speed and simplification`) and Milestone 8 (`Formal ver
 | 4 Journal | #5 | #48, #51 | `ab_journal` |
 | 5 Observability and test harness | #6 | #36 | `ab_observe` |
 | 6 HTTP client | #7 | #55 | `ab_httpc` |
-| 7 Model provider (numes.ai, crowllm, failover) | #8 (open: owner live smoke) | #59 | `ab_provider` |
+| 7 Model provider (numes.ai, crowllm, failover) | #8 | #59 | `ab_provider` |
 | 8 Tools and security (contract + native tools) | #9 | #61, #89 | `ab_tools` |
 | 9 Workspace | #10 | #54 | `ab_workspace` |
 | 10 Native agent engine | #11 | #62 | `ab_agent` |
 | 11 Harness plugins | #12 | #86 | `ab_harness` |
 | 12 Forge adapter | #13 | #64 | `ab_forge` |
 | 13 Minimal factory | #14, #82 | #81, #90 | `ab_factory` |
-| 19 Explorer benchmark | #20 | #43 | `ab_bench` |
+| 14 HTTP server | #15 | #119 | `ab_http` |
+| 15 UI shell and component kit | #16 | #119 | `ab_web` |
+| 16 Factory console | #17 | #119 | `ab_web` |
+| 17 MCP | #18 | #119 | `ab_mcp` |
+| 18 Team runtime | #19 | M3 PR | `ab_team` |
+| 19 Explorer benchmark | #20, #42 | #43, #129 | `ab_bench` |
+| 20 Code index + Hoard + MCP tools | #21, #126 | #129 | `ab_index` |
+| 21 Syntax highlighting and source model | #22 | #129 | `ab_source` |
 | 22 Graph layout engine | #23 | #37 | `ab_graph` |
+| 23 Explorer browser, components, walkthroughs | #24, #127 | #129 | `ab_web` |
+| 24 Explorer visualizations | #25 | #129 | `ab_web` |
+| 25 Summaries and embeddings | #26 | #129 | `ab_summary` |
+| 26 Language-server plugins | #27 | #129 | `ab_lsp` |
+| 27 Desktop shell | #28 | #129 | `ab_desktop` |
 
-Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (ADR 0003, proposed), #87 (Milestone 7 Phases 1 to 4: invariant fixes, 6 StreamData suites, fast paths, explicit state machines, Tier 1 deduplication). Open follow-ups: #42 (M4), #50, #53 (Windows launch cost, ADR 0003), #56 (ab_process Windows flake), #57 (ab_bench CI timing), #63 (release smoke readiness), #66 (PR #88 open), #68 to #80 and #83 to #85 (Milestone 7).
+Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (ADR 0003, proposed), #87 (Milestone 7 Phases 1 to 4), #101 (real-repo fixes), #102 (platform consolidation), #103 (Lynx Lean 4 formal verification), #111 (P0/P1 hardening).
 
 ### Next
 
-1. **Land local docs updates on `main` (small PR):** `docs/guide/lean-verification.md` and `docs/status/runlog.md` are ready on `main` working tree.
-2. **Milestone 2 (`Watch and connect`, unblocked):** Rungs 14 to 17 (`#15` to `#18`: Bandit/Plug loopback HTTP server, UI shell & component kit, factory console, MCP), starting from parked `origin/rung/14-http` (`.worktrees/14-http`).
+1. **Explorer & Visualizations UI revamp (`#130`, Milestone 7, high priority):** Redesign `/explorer` and `/explorer/visualizations` to IDE-grade quality under `<.app_shell>` and `tokens.css` (including the working-tree `put_root_layout` fix, Windows `/_auth` browser launch fix, `mix ab.explorer [path]`, `mix ab.mcp.stdio --repo [path]`, and mandatory real-browser screenshot verification).
+2. **Agentic Engineering Patterns audit (`#121` to `#125`, `#128`):** Tracked in `docs/research/agentic-engineering-patterns-audit.md` across Milestone 7 (`#121` read-only subagents, `#122` prefix-cache stability, `#128` TDD/git-bisect/self-teaching `--help`) and Milestone 5 (`#123` Showboat proof-of-work, `#124` vision + live manual testing, `#125` compound retrospective loop).
 3. **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`):**
    - `#110`: complete `AB.Factory.Gate` law coverage (`apps/ab_factory/laws/gate_laws_test.exs`).
    - `#104`: prove `AB.Tools.Policy` fail-closed authorization (`apps/ab_tools/laws/`).
@@ -49,9 +61,8 @@ Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (
    - **Hard-kill chaos + remaining P1 audit items:** `AB.Journal.Disk.Writer` 32 MB repair inside 16 MB heap + zero-filled tail recovery, `ab_agent` 2 KB crash-replay truncation, Windows `KILL_ON_JOB_CLOSE` grandchild reaping, and `ab_httpc` SSE sub-binary `:binary.copy/1`.
    - **ADR 0003 warm Windows launcher (`#53`, `feat/warm-helper`):** finish and verify natively on Windows.
    - **Remaining B4 state machines (`#83`), Tier 2 simplification (`#84`), perf stories (`#68`, `#71` to `#80`), and property tests (`#85`).**
-5. **Agentic Engineering Patterns audit (`#121` to `#128`):** Tracked in `docs/research/agentic-engineering-patterns-audit.md` across Milestones 4 (`#126`, `#127`), 5 (`#123`, `#124`, `#125`), and 7 (`#121`, `#122`, `#128`).
-6. **Milestones 3 and 6:** Rung 18 (team runtime) and Rung 28 (packaging and release).
-7. **Workflow tip:** Work on the next PR in a parallel worktree while 3-OS CI (~25 to 35 min on Windows) runs instead of waiting idle. Never delete `box-c40b62`.
+5. **Milestones 3 and 6:** Rung 18 (team runtime) and Rung 28 (packaging and release).
+6. **Workflow tip:** Work on the next PR in a parallel worktree while 3-OS CI (~25 to 35 min on Windows) runs instead of waiting idle. Never delete `box-c40b62`.
 
 ### Provider setup (owner)
 
@@ -78,7 +89,7 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
 
 ## How to resume
 
-1. Read this file and `docs/plan/parallel.md` (working model and review rules). Milestone 1 is closed (20/20). Next major tracks: Milestone 2 (starting from parked `.worktrees/14-http` / `origin/rung/14-http`), Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`, guide in `docs/guide/lean-verification.md`), and Milestone 7 (`Hardening, speed and simplification`).
+1. Read this file and `docs/plan/parallel.md` (working model and review rules). Milestones 1, 2, and 4 are closed on `main` (`88ca58f`). Next major tracks: `#130` (Explorer and Visualizations UI revamp), Agentic Engineering Patterns follow-ups (`#121` to `#125`, `#128`), Milestone 8 (`#104` to `#110`), Milestone 7 (`Hardening, speed and simplification`), and Milestone 3 (Rung 18).
 2. Per change: builder round (`build-rung.ps1 -Engine neon|codex`, `-Continue` when the conversation is on the current account, else `-Task`), then integrator checks (Windows `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, app tests x3, and Linux x3 on `box-c40b62` with orphan checks), then a review by the other engine (`review-rung.ps1 -Engine <other>`; Codex gets the prompt on stdin, Neon gets it as an `agy -p` argument, so keep Neon's `-Context` short). Round 1 is a full review; after fixes, round 2 is `-Round 2 -PriorReview <round-1 file>`. If Blockers remain after round 2, stop and ask the owner.
 3. Merge: commit on the rung branch with `git commit -F <file>` (no `Co-Authored-By`), push with the token header, open or update the PR (`Closes #<rung+1>` only on the PR that completes the rung; an interface-only PR uses `Refs #<rung+1>`), wait for CI with a background `gh run watch <id> --interval 30 --exit-status`, then `gh pr merge N --squash --match-head-commit <sha>`. Pull `main`, delete the remote and local branch, remove the worktree.
 4. Update this runlog at the end of every session. After every merge, and whenever a rung starts, update the Timeline section in `README.md` (owner request, 2026-11-28): it tracks features and functionality in delivery order with a status for each step, not dates. Never run two `instabox` test runs at once. Never delete `box-c40b62`.
@@ -139,6 +150,11 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
 
 ## Sessions
 
+- **Milestone 3 (Rung 18, `apps/ab_team`, `#19`) and supporting M7 improvements (`#121`, `#122`, `#128`):**
+  - Built headless `:gen_statem` team runtime (`AB.Team.Run`) covering all 8 phases (`plan -> coordinate -> freeze -> acknowledge -> work -> verify -> review -> verdict`), disjoint write ownership (`AB.Team.Ownership`), acyclic task DAG scheduling (`AB.Team.DAG`), bounded objection loops (`AB.Team.Objection`), durable schema-versioned checkpointing (`AB.Team.Store`), typed verdicts feeding directly into `AB.Factory.Gate.evaluate/5` (`AB.Team.Verdict`), and `mix ab.team --help`.
+  - Implemented `#121` (`AB.Agent.Subagent` read-only `:explore` and `:test_runner` subagents), `#122` (`AB.Provider.Usage.cache_hit_ratio/1` and `AB.Agent.PrefixCache`), `#128` (TDD/test-first worker briefs and self-teaching `--help` in `mix ab.team` and `mix ab.mcp.stdio`), `mix ab.mcp.stdio --repo` auto-exposing Explorer MCP tools, `AB.Web.Router` `put_root_layout` fix, and `AB.Desktop.Backend.Browser` Windows `Start-Process` fix.
+  - Verified: `mix format --check-formatted`, `mix ab.audit_native`, `mix compile --warnings-as-errors`, and 148 tests across `ab_provider` (72), `ab_agent` (2 new), `ab_mcp` (8), `ab_factory` (49), `ab_web` (8), `ab_desktop` (4), `ab_team` (5).
+
 ### 2026-12-08 (Milestone 4 Native Code Explorer completed: Rungs 20, 21, 23, 24, 25, 26, 27 + MCP explorer tools)
 
 - **Rung 20 (`apps/ab_index`):** Built parallel compiler-based Elixir (`Code.string_to_quoted/2`) and Erlang (`:epp` + `:erl_scan`/`:erl_parse`) code index, BEAM chunk introspection, BM25 full-text search, call and module dependency graphs with `:digraph_utils` SCC collapse, transitive impact analysis, incremental refresh (explicit changes and `git diff`), schema-versioned `AB.Data.BlobStore` persistence, supervised `AB.Index.Store`, and `AB.Index.BenchAdapter`. Passed `AB.Bench` with precision 1.0, recall 1.0, `incremental_matches_rebuild: true`, and 2,000-file scale target.
@@ -154,6 +170,11 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
   - `#126` (`apps/ab_index`, `apps/ab_mcp`): Added supervised `AB.Index.Hoard` for searchable working-example repositories and exposed `explorer_examples` via `AB.Index.MCP`.
   - `#127` (`apps/ab_web`): Added `AB.Web.Explorer.Walkthrough` linear walkthrough generator (mechanically sliced via `AB.Source`) and interactive step-through call trace + Markdown export in `AB.Web.ExplorerLive`.
   - Full M4 verification passed: `mix format --check-formatted`, `mix ab.audit_native`, `mix compile --warnings-as-errors`, and 430 tests across all 9 M4 apps (`ab_graph` 298, `ab_bench` 91, `ab_index` 9, `ab_lsp` 3, `ab_source` 6, `ab_summary` 3, `ab_mcp` 8, `ab_web` 8, `ab_desktop` 4).
+- **Merged PR #129 (`88ca58f`) and closed Milestone 4 on GitHub (`13/13` issues closed).**
+- **Live manual testing & UI quality feedback:**
+  - Verified live indexing of `agent_builder` (534 files, 5,821 components, 13,254 call edges in ~7.6s) and live `curl` 200 OK across all routes and static assets.
+  - Caught two real bugs during live testing: missing `plug(:put_root_layout, html: {AB.Web.Layouts, :root})` in `AB.Web.Router` (fixed in local working tree) and Windows `rundll32`/`cmd` stripping `&next=/explorer` on `/_auth` browser launch.
+  - Owner reviewed the live `/explorer` UI and rejected its bare-bones visual quality. Filed `#130` (`Revamp Code Explorer and Visualizations UI to production IDE-grade quality`) with mandatory real-browser screenshot verification in light and dark themes.
 
 ### 2026-12-05 (Modal B200 + Instabox Terminal-Bench 2.0 3-way evaluation: Inkling-2-Mini fixed and completed; cleanly paused)
 

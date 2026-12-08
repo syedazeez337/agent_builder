@@ -40,6 +40,36 @@ defmodule AgentBuilder.MixProject do
       agent_builder: [
         applications: [ab_policy: :permanent],
         include_executables_for: [:unix, :windows]
+      ],
+      agent_builder_full: [
+        applications: [
+          ab_policy: :permanent,
+          ab_platform: :permanent,
+          ab_process: :permanent,
+          ab_data: :permanent,
+          ab_journal: :permanent,
+          ab_observe: :permanent,
+          ab_httpc: :permanent,
+          ab_provider: :permanent,
+          ab_tools: :permanent,
+          ab_workspace: :permanent,
+          ab_agent: :permanent,
+          ab_harness: :permanent,
+          ab_forge: :permanent,
+          ab_factory: :permanent,
+          ab_team: :permanent,
+          ab_http: :permanent,
+          ab_index: :permanent,
+          ab_source: :permanent,
+          ab_summary: :permanent,
+          ab_lsp: :permanent,
+          ab_graph: :permanent,
+          ab_mcp: :permanent,
+          ab_web: :permanent,
+          ab_desktop: :permanent,
+          ab_release: :permanent
+        ],
+        include_executables_for: [:unix, :windows]
       ]
     ]
   end

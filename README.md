@@ -12,7 +12,7 @@ The upstream projects are reference material only. Nothing of theirs is installe
 
 ## Status
 
-Building. Milestone 1 (`One issue end to end`, rungs 0 to 13), Milestone 2 (`Watch and connect`, rungs 11 and 14 to 17), and Milestone 4 (`Native code explorer`, rungs 19 to 27 plus MCP explorer tools) are implemented. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
+Building. Milestone 1 (`One issue end to end`, rungs 0 to 13), Milestone 2 (`Watch and connect`, rungs 11 and 14 to 17), Milestone 3 (`Teams`, rung 18), and Milestone 4 (`Native code explorer`, rungs 19 to 27 plus MCP explorer tools) are implemented. Progress is tracked in the [milestones](https://github.com/syedazeez337/agent_builder/milestones); every agent follows [AGENTS.md](AGENTS.md).
 
 ## Timeline
 
@@ -33,11 +33,11 @@ The application becomes usable at step 7 (one agent from the command line) and d
 | 9 | **GitHub.** Pull requests, checks and comments; merge only at the reviewed head commit. | 12 | Done |
 | 10 | **Milestone 1: one issue, end to end.** An issue in the ledger becomes a reviewed, merged pull request; the gate decides, and policy approval is needed only for tier C changes. An effect whose outcome cannot be established after a crash (for example an interrupted merge) is held for the owner. Command line only. | 13 | Done (PR #81 merged) |
 | 11 | **Milestone 2: watch and connect.** A local browser console to watch and control runs; agents connect over MCP. | 14 to 17 | Done (PR #119 merged) |
-| 12 | **Milestone 3: teams.** Agent teams with a frozen plan, write ownership, a task graph and a verdict used as gate evidence. | 18 | Planned |
-| 13 | **Milestone 4: code explorer.** Code index (`ab_index`), syntax highlighting (`ab_source`), browser and components viewer (`/explorer`), visualizations (`/explorer/visualizations`), dataflow summaries and embeddings (`ab_summary`), language-server plugins (`ab_lsp`), desktop window (`ab_desktop`), and MCP explorer tools (`AB.Index.MCP`). | 19 to 27 | Done |
+| 12 | **Milestone 3: teams.** Agent teams (`ab_team`) with a frozen plan, disjoint write ownership, a task DAG, bounded objection handling, and a typed verdict used as gate evidence. | 18 | Done |
+| 13 | **Milestone 4: code explorer.** Code index (`ab_index`), syntax highlighting (`ab_source`), browser and components viewer (`/explorer`), visualizations (`/explorer/visualizations`), dataflow summaries and embeddings (`ab_summary`), language-server plugins (`ab_lsp`), desktop window (`ab_desktop`), and MCP explorer tools (`AB.Index.MCP`). | 19 to 27 | Done (PR #129 merged; UI revamp tracked in #130) |
 | 14 | **Milestone 6: packaging.** Installable releases that run in the background. | 28 | Planned |
 | 15 | **Milestone 5: grow the factory.** Measurement, retrospectives, triage, routines and similar features, each when a real need appears. | | On demand |
-| 16 | **[Hardening, speed and simplification](https://github.com/syedazeez337/agent_builder/milestone/7).** Performance hot paths (`#68` to `#80`), formal invariants and property tests (`#85`), explicit state machines (`#83`), and zero-breakage codebase simplification (`#84`). Runs alongside milestones 1 to 6. | | In progress (PR #87 merged) |
+| 16 | **[Hardening, speed and simplification](https://github.com/syedazeez337/agent_builder/milestone/7).** Performance hot paths (`#68` to `#80`), formal invariants and property tests (`#85`), explicit state machines (`#83`), codebase simplification (`#84`), Explorer UI revamp (`#130`), and agentic engineering upgrades (`#121`, `#122`, `#128`). Runs alongside milestones 1 to 6. | | In progress (PR #87, #111 merged) |
 ## Rules
 
 - Pure Erlang/Elixir: the official OTP distribution and pure Erlang/Elixir Hex packages. No Rust, no C NIFs, no Go or Rust tool binaries.

@@ -74,7 +74,7 @@ defmodule AB.DesktopTest do
 
   test "Browser backend rejects non-loopback URLs and builds OS-specific commands" do
     assert {:error, :invalid_url} = Browser.open("https://evil.example.com/phish")
-    assert {"rundll32", _} = Browser.browser_command(:windows, "http://127.0.0.1:4000/explorer")
+    assert {"pwsh", _} = Browser.browser_command(:windows, "http://127.0.0.1:4000/explorer")
     assert {"open", _} = Browser.browser_command(:macos, "http://127.0.0.1:4000/explorer")
     assert {"xdg-open", _} = Browser.browser_command(:linux, "http://127.0.0.1:4000/explorer")
   end

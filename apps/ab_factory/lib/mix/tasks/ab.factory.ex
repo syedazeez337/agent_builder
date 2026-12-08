@@ -3,12 +3,28 @@ defmodule Mix.Tasks.Ab.Factory do
   @moduledoc """
   Run from the umbrella root. See docs/guide/quickstart.md for setup.
 
+  ## Usage
+
+      mix ab.factory --help
+      mix ab.factory doctor
+      mix ab.factory check-ssh
       mix ab.factory issue add --title TITLE --body BODY --repo OWNER/REPO --base BRANCH --tier A
       mix ab.factory run
       mix ab.factory status [ID]
       mix ab.factory approve ID
       mix ab.factory reject ID
-      mix ab.factory check-ssh
+
+  ## Required environment variables for `run` and `doctor`
+
+    * `AB_FACTORY_REPO`         Target GitHub repository (`owner/repo`)
+    * `AB_FACTORY_CHECKOUT`     Local path to git clone
+    * `AB_FACTORY_REMOTE`       Git push URL matching `owner/repo`
+    * `AB_FACTORY_CHECK`        JSON argv for verification (default: `["mix","test"]`)
+    * `AB_FACTORY_WORKER_MODEL` Worker model ID (or `NUMES_MODEL` / `CROWLLM_MODEL`)
+    * `AB_FACTORY_REVIEW_MODEL` Reviewer model ID from a distinct model family
+    * `AB_FORGE_READ_TOKEN`     GitHub read token
+    * `AB_FORGE_WRITE_TOKEN`    GitHub write token (held only by dispatcher)
+    * `OPENROUTER_API_KEY`      (or `OPENAI_API_KEY` / `NUMES_API_KEY`)
   """
 
   use Mix.Task
@@ -19,11 +35,21 @@ defmodule Mix.Tasks.Ab.Factory do
   @impl Mix.Task
   @spec run([String.t()]) :: :ok
   def run(args) do
+    if args == [] or "--help" in args or "-h" in args do
+      Mix.shell().info(@moduledoc)
+      :ok
+    else
+      do_run(args)
+    end
+  end
+
+  defp do_run(args) do
     root = Config.root()
 
     result =
       case args do
         ["run"] -> dispatch(root)
+        ["doctor"] -> start(fn -> {:ok, AB.Factory.Doctor.run()} end)
         ["check-ssh"] -> start(&check_ssh/0)
         ["issue", "add" | flags] -> start(fn -> add(root, flags) end)
         ["status"] -> start(fn -> Factory.status(root) end)
@@ -87,7 +113,9 @@ defmodule Mix.Tasks.Ab.Factory do
           checkout: System.get_env("AB_FACTORY_CHECKOUT"),
           remote: System.get_env("AB_FACTORY_REMOTE"),
           check: check,
+          worker_model: System.get_env("AB_FACTORY_WORKER_MODEL"),
           review_model: System.get_env("AB_FACTORY_REVIEW_MODEL"),
+          endpoint: System.get_env("AB_FACTORY_ENDPOINT"),
           token_source: {:app_env, :ab_factory, :write_token}
         )
       end)
