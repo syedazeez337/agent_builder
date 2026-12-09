@@ -86,10 +86,13 @@ defmodule AB.Platform.Executable do
 
   Pass an `:adapter` to substitute host operations.
   """
+  @exec_cache :ab_platform_exec_cache
+  @exec_cache_max 256
+
   @spec resolve(String.t(), resolve_options()) :: {:ok, t()} | {:error, reason()}
   def resolve(program, opts \\ []) do
     started = System.monotonic_time()
-    result = resolve_program(program, opts)
+    result = resolve_cached_or_live(program, opts)
 
     kind =
       case result do
@@ -98,6 +101,93 @@ defmodule AB.Platform.Executable do
       end
 
     report_completion(:resolve, started, result, kind)
+  end
+
+  defp resolve_cached_or_live(program, opts) when is_binary(program) and is_list(opts) do
+    if Keyword.has_key?(opts, :adapter) do
+      resolve_program(program, opts)
+    else
+      path_env = Keyword.get_lazy(opts, :path, fn -> System.get_env("PATH") || "" end)
+      pathext_env = Keyword.get_lazy(opts, :pathext, fn -> System.get_env("PATHEXT") || "" end)
+      key = {program, path_env, pathext_env}
+
+      case lookup_exec_cache(key) do
+        {:ok, %__MODULE__{path: resolved_path} = cached} ->
+          if File.regular?(resolved_path) do
+            {:ok, cached}
+          else
+            delete_exec_cache(key)
+            resolve_and_cache(key, program, opts)
+          end
+
+        :miss ->
+          resolve_and_cache(key, program, opts)
+      end
+    end
+  end
+
+  defp resolve_cached_or_live(program, opts), do: resolve_program(program, opts)
+
+  defp resolve_and_cache(key, program, opts) do
+    case resolve_program(program, opts) do
+      {:ok, %__MODULE__{} = exe} ->
+        put_exec_cache(key, exe)
+        {:ok, exe}
+
+      other ->
+        other
+    end
+  end
+
+  defp ensure_exec_cache do
+    case :ets.whereis(@exec_cache) do
+      :undefined ->
+        try do
+          :ets.new(@exec_cache, [:named_table, :public, :set, {:read_concurrency, true}])
+        rescue
+          ArgumentError -> @exec_cache
+        end
+
+      tid ->
+        tid
+    end
+  end
+
+  defp lookup_exec_cache(key) do
+    case :ets.whereis(@exec_cache) do
+      :undefined ->
+        :miss
+
+      tid ->
+        case :ets.lookup(tid, key) do
+          [{^key, val}] -> {:ok, val}
+          _ -> :miss
+        end
+    end
+  rescue
+    ArgumentError -> :miss
+  end
+
+  defp put_exec_cache(key, val) do
+    tid = ensure_exec_cache()
+
+    if :ets.info(tid, :size) >= @exec_cache_max do
+      :ets.delete_all_objects(tid)
+    end
+
+    :ets.insert(tid, {key, val})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp delete_exec_cache(key) do
+    case :ets.whereis(@exec_cache) do
+      :undefined -> :ok
+      tid -> :ets.delete(tid, key)
+    end
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc """

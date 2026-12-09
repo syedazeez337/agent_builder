@@ -10,9 +10,10 @@ defmodule AB.Factory.Application do
         Supervisor.child_spec({Registry, keys: :unique, name: AB.Factory.Registry},
           start: {__MODULE__, :start_registry, []}
         ),
-        {Task.Supervisor, name: AB.Factory.Tasks, max_children: 2},
+        {Task.Supervisor, name: AB.Factory.Tasks, max_children: 32},
         {Task.Supervisor, name: AB.Factory.PortfolioTasks, max_children: 8},
-        {DynamicSupervisor, name: AB.Factory.Issues, max_children: 1}
+        {Task.Supervisor, name: AB.Factory.DispatchTasks, max_children: 16},
+        {DynamicSupervisor, name: AB.Factory.Issues, max_children: 16}
       ],
       strategy: :rest_for_one,
       name: AB.Factory.Supervisor

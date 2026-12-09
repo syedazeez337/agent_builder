@@ -27,12 +27,12 @@ defmodule AB.Workspace do
   alias AB.Workspace.Git.Parser
 
   @enforce_keys [:git, :root]
-  defstruct [:git, :root]
+  defstruct [:git, :root, lock_wait_ms: 0]
 
-  @opaque t :: %__MODULE__{git: Git.t(), root: String.t()}
+  @opaque t :: %__MODULE__{git: Git.t(), root: String.t(), lock_wait_ms: non_neg_integer()}
   @type worktree :: Worktrees.tree()
   @type target :: {:local, String.t()} | {:remote, String.t(), String.t()}
-  @type options :: [clock: Clock.t(), timeout: 1..60_000]
+  @type options :: [clock: Clock.t(), timeout: 1..60_000, lock_wait_ms: 0..60_000]
 
   @doc """
   Opens a workspace for a repository or one of its linked worktrees.
@@ -44,8 +44,11 @@ defmodule AB.Workspace do
   @spec open(String.t(), String.t(), options()) :: {:ok, t()} | {:error, term()}
   def open(repo, root, opts \\ []) do
     with true <- Keyword.keyword?(opts) || {:error, :invalid_options},
-         {:ok, opts} <- Keyword.validate(opts, timeout: 30_000, clock: Clock.system()),
+         {:ok, opts} <-
+           Keyword.validate(opts, timeout: 30_000, clock: Clock.system(), lock_wait_ms: 0),
          timeout when timeout in 1..60_000 <- opts[:timeout],
+         lock_wait_ms when is_integer(lock_wait_ms) and lock_wait_ms in 0..60_000 <-
+           opts[:lock_wait_ms],
          {clock_module, _state} = clock when is_atom(clock_module) <- opts[:clock],
          {:ok, repo} <- PlatformPath.normalize(repo),
          {:ok, root} <- PlatformPath.normalize(root),
@@ -60,9 +63,9 @@ defmodule AB.Workspace do
          {:ok, common} <- PlatformPath.normalize(Parser.chomp(output)) do
       git = %{git | repo: common}
 
-      locked(git, :open, fn ->
+      locked(git, :open, lock_wait_ms, fn ->
         with {:ok, git} <- Worktrees.configure(git, common, root) do
-          {:ok, %__MODULE__{git: git, root: root}}
+          {:ok, %__MODULE__{git: git, root: root, lock_wait_ms: lock_wait_ms}}
         end
       end)
     else
@@ -74,13 +77,13 @@ defmodule AB.Workspace do
 
   @doc "Creates or safely finishes the issue's private worktree at its pinned base."
   @spec create(t(), String.t(), String.t()) :: {:ok, worktree()} | {:error, term()}
-  def create(%__MODULE__{git: git, root: root}, issue, base),
-    do: locked(git, :create, fn -> Worktrees.create(git, root, issue, base) end)
+  def create(%__MODULE__{git: git, root: root, lock_wait_ms: wait}, issue, base),
+    do: locked(git, :create, wait, fn -> Worktrees.create(git, root, issue, base) end)
 
   @doc "Looks up a completed worktree and confirms that its detached head remains at its base."
   @spec lookup(t(), String.t()) :: {:ok, worktree()} | {:error, term()}
-  def lookup(%__MODULE__{git: git, root: root}, issue),
-    do: locked(git, :lookup, fn -> Worktrees.lookup(git, root, issue) end)
+  def lookup(%__MODULE__{git: git, root: root, lock_wait_ms: wait}, issue),
+    do: locked(git, :lookup, wait, fn -> Worktrees.lookup(git, root, issue) end)
 
   @doc "Returns the deterministic filesystem path for an issue worktree without validating HEAD."
   @spec worktree_path(t(), String.t()) :: {:ok, String.t()} | {:error, term()}
@@ -95,14 +98,14 @@ defmodule AB.Workspace do
   wait. A retry checks the worktree and Git registration again.
   """
   @spec remove(t(), String.t()) :: {:ok, :removed} | {:error, term()}
-  def remove(%__MODULE__{git: git, root: root}, issue),
-    do: locked(git, :remove, fn -> Worktrees.remove(git, root, issue) end)
+  def remove(%__MODULE__{git: git, root: root, lock_wait_ms: wait}, issue),
+    do: locked(git, :remove, wait, fn -> Worktrees.remove(git, root, issue) end)
 
   @doc "Records a durable intent and creates an immutable candidate from the staged index."
   @spec make_candidate(t(), String.t(), Journal.t(), ID.t()) ::
           {:ok, String.t()} | {:error, term()}
-  def make_candidate(%__MODULE__{git: git, root: root}, issue, journal, id) do
-    locked(git, :candidate, fn ->
+  def make_candidate(%__MODULE__{git: git, root: root, lock_wait_ms: wait}, issue, journal, id) do
+    locked(git, :candidate, wait, fn ->
       with {:ok, tree} <- Worktrees.lookup(git, root, issue),
            do: Effects.candidate(git, tree, journal, id)
     end)
@@ -121,8 +124,16 @@ defmodule AB.Workspace do
   """
   @spec publish(t(), target(), String.t(), String.t(), Receipt.t(), Journal.t(), ID.t()) ::
           {:ok, String.t()} | {:error, term()}
-  def publish(%__MODULE__{git: git}, target, expected, commit, receipt, journal, id) do
-    locked(git, :publish, fn ->
+  def publish(
+        %__MODULE__{git: git, lock_wait_ms: wait},
+        target,
+        expected,
+        commit,
+        receipt,
+        journal,
+        id
+      ) do
+    locked(git, :publish, wait, fn ->
       Effects.publish(git, target, expected, commit, receipt, journal, id)
     end)
   end
@@ -139,9 +150,10 @@ defmodule AB.Workspace do
   def check_effect(%__MODULE__{git: git}, intent, remotes \\ []),
     do: Effects.check(git, intent, remotes)
 
-  defp locked(git, operation, fun) do
+  defp locked(git, operation, lock_wait_ms, fun) do
     started = Clock.monotonic_time(git.clock)
-    result = with_lock(git.repo, fun)
+    deadline = started + lock_wait_ms
+    result = with_lock(git.repo, git.clock, deadline, fun)
     metadata = %{rung: 9, operation: operation, outcome: elem(result, 0)}
 
     :telemetry.execute(
@@ -154,7 +166,7 @@ defmodule AB.Workspace do
     result
   end
 
-  defp with_lock(common, fun) do
+  defp with_lock(common, clock, deadline, fun) do
     key = Git.repository_key(common)
 
     case Registry.register(AB.Workspace.Registry, key, nil) do
@@ -165,8 +177,23 @@ defmodule AB.Workspace do
           Registry.unregister(AB.Workspace.Registry, key)
         end
 
-      {:error, {:already_registered, _pid}} ->
-        {:error, :workspace_busy}
+      {:error, {:already_registered, holder_pid}} ->
+        remaining = Clock.remaining(clock, deadline)
+
+        if remaining > 0 and is_pid(holder_pid) and holder_pid != self() do
+          ref = Process.monitor(holder_pid)
+          wait_ms = min(remaining, 25)
+
+          receive do
+            {:DOWN, ^ref, :process, ^holder_pid, _reason} -> :ok
+          after
+            wait_ms -> Process.demonitor(ref, [:flush])
+          end
+
+          with_lock(common, clock, deadline, fun)
+        else
+          {:error, :workspace_busy}
+        end
     end
   end
 end

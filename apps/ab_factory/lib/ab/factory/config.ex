@@ -22,6 +22,8 @@ defmodule AB.Factory.Config do
          true <- Remote.valid?(remote, owner, name),
          true <- valid_check?(opts[:check]),
          true <- is_tuple(opts[:token_source]),
+         concurrency when is_integer(concurrency) and concurrency in 1..16 <-
+           Keyword.get(opts, :concurrency, 1),
          {:ok, worker, reviewer, models} <- profiles(opts) do
       slug = "#{owner}/#{name}"
 
@@ -42,6 +44,7 @@ defmodule AB.Factory.Config do
          client: Map.delete(client, :read_token),
          token_source: opts[:token_source],
          seal: seal,
+         concurrency: concurrency,
          worker: worker,
          reviewer: reviewer
        }}
