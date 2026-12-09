@@ -33,6 +33,11 @@ defmodule AB.Agent.CascadeAndCompactionTest do
 
     assert is_binary(Cascade.loop_nudge(l2, "edit_file", %{"path" => "a.py"}))
     assert Cascade.loop_nudge(l2, "edit_file", %{"path" => "b.py"}) == nil
+
+    # Freehand mode defaults to constant :low across all normal turns
+    freehand = Map.put(base, "mode", "freehand")
+    assert {:low, :exec_turn} = Cascade.route(freehand, :turn)
+    assert {:low, :exec_turn} = Cascade.route(%{freehand | "turns" => 3}, :turn)
   end
 
   test "mock provider keeps reasoning_effort nil by default" do

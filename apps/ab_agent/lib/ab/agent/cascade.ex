@@ -42,15 +42,26 @@ defmodule AB.Agent.Cascade do
 
       true ->
         turns = snapshot["turns"] || 0
+        mode = snapshot["mode"] || "native"
         recent = snapshot["recent_tools"] || []
         recent_failures = Enum.count(Enum.take(recent, 3), &(&1["ok"] == false))
         loop_hit? = loop_detected?(recent)
 
+        # Native mode has structured tools and runs fastest/cheapest with :none.
+        # Freehand mode (single bash tool) needs constant :low to avoid wandering
+        # while keeping Turn 0 == Turn 1+ for 98-99% KV-cache hits (#142).
+        base_effort = if mode == "freehand", do: :low, else: :none
+
         {effort, trigger} =
           cond do
-            loop_hit? -> {:medium, :doom_loop_recovery}
-            recent_failures >= 2 -> {:low, :error_recovery}
-            true -> {:none, :exec_turn}
+            loop_hit? ->
+              {:medium, :doom_loop_recovery}
+
+            recent_failures >= 2 ->
+              {if(mode == "freehand", do: :medium, else: :low), :error_recovery}
+
+            true ->
+              {base_effort, :exec_turn}
           end
 
         Telemetry.execute(
