@@ -556,8 +556,8 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  @prune_protect_tokens 20_000
-  @prune_minimum_tokens 8_000
+  @prune_protect_tokens 40_000
+  @prune_minimum_tokens 20_000
   @pruned_placeholder "[Old tool result content cleared]"
 
   defp compact?(snapshot) do
@@ -1289,6 +1289,11 @@ defmodule AB.Agent.Engine do
   defp format_error_value({:stale_anchor, line_no, expected, actual}) do
     "stale_anchor: line #{line_no} hash changed (expected #{expected}, actual #{actual}). " <>
       "Re-read the file with read_file to get current anchors."
+  end
+
+  defp format_error_value({:unsupported_shell_syntax, tag}) do
+    "unsupported_shell_syntax (#{tag}): shell supports safe commands, inline KEY=VAL, cd, " <>
+      "&&, ||, ;, 2>&1, and | head/tail/grep/wc/sort/uniq/cat. Avoid $(...), backticks, or > redirects."
   end
 
   defp format_error_value(:command_must_be_executable_name) do

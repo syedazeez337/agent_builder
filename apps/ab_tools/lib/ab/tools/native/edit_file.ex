@@ -44,7 +44,6 @@ defmodule AB.Tools.Native.EditFile do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["path"],
       "additionalProperties" => false,
       "properties" => %{
         "path" => %{"type" => "string", "minLength" => 1},
@@ -65,6 +64,7 @@ defmodule AB.Tools.Native.EditFile do
             "required" => ["old_string", "new_string"],
             "additionalProperties" => false,
             "properties" => %{
+              "path" => %{"type" => "string", "minLength" => 1},
               "old_string" => %{"type" => "string", "minLength" => 1},
               "new_string" => %{"type" => "string"},
               "replace_all" => %{"type" => "boolean"}
@@ -98,17 +98,151 @@ defmodule AB.Tools.Native.EditFile do
   @spec call(map(), Context.t(), Tool.deadline_ms()) :: Tool.call_result()
   @impl AB.Tools.Tool
   def call(input, %Context{} = context, deadline) do
-    path = Map.fetch!(input, "path")
+    path = Map.get(input, "path")
     snapshot = Map.get(input, "snapshot")
     max_bytes = max_file_bytes(context)
 
     with :ok <- check_deadline(context.clock, deadline),
-         {:ok, mode} <- parse_edit_mode(input),
-         {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
-         :ok <- check_size(stat.size, max_bytes) do
-      PathLock.with_lock(canonical, deadline, context.clock, fn ->
-        perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline)
+         {:ok, mode} <- parse_edit_mode(input) do
+      case mode do
+        {:multi, edits} ->
+          if multi_file_edits?(edits, path) do
+            perform_multi_file_edit(edits, path, max_bytes, context, deadline)
+          else
+            if is_binary(path) and path != "" do
+              with {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
+                   :ok <- check_size(stat.size, max_bytes) do
+                PathLock.with_lock(canonical, deadline, context.clock, fn ->
+                  perform_locked_edit(
+                    path,
+                    canonical,
+                    snapshot,
+                    mode,
+                    max_bytes,
+                    context,
+                    deadline
+                  )
+                end)
+              end
+            else
+              {:error, :invalid_edit_mode}
+            end
+          end
+
+        _other ->
+          if is_binary(path) and path != "" do
+            with {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
+                 :ok <- check_size(stat.size, max_bytes) do
+              PathLock.with_lock(canonical, deadline, context.clock, fn ->
+                perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline)
+              end)
+            end
+          else
+            {:error, :invalid_edit_mode}
+          end
+      end
+    end
+  end
+
+  defp multi_file_edits?(edits, default_path) do
+    paths =
+      edits
+      |> Enum.map(fn e -> Map.get(e, "path") || default_path end)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    length(paths) > 1 or (is_nil(default_path) and paths != [])
+  end
+
+  defp perform_multi_file_edit(edits, default_path, max_bytes, context, deadline) do
+    grouped =
+      Enum.reduce_while(edits, {:ok, %{}}, fn edit, {:ok, acc} ->
+        case Map.get(edit, "path") || default_path do
+          p when is_binary(p) and p != "" ->
+            {:cont, {:ok, Map.update(acc, p, [edit], &(&1 ++ [edit]))}}
+
+          _ ->
+            {:halt, {:error, :invalid_edit_mode}}
+        end
       end)
+
+    with {:ok, by_path} <- grouped,
+         {:ok, verified} <- verify_all_targets(by_path, max_bytes, context) do
+      # Acquire locks in lexicographical canonical-path order (deadlock-free, #147).
+      sorted = Enum.sort_by(verified, fn {canonical, _p, _edits} -> canonical end)
+
+      with_sorted_locks(sorted, deadline, context.clock, fn ->
+        stage_and_commit_multi(sorted, max_bytes, context, deadline)
+      end)
+    end
+  end
+
+  defp verify_all_targets(by_path, max_bytes, context) do
+    Enum.reduce_while(by_path, {:ok, []}, fn {raw_path, file_edits}, {:ok, acc} ->
+      with {:ok, canonical, stat} <- PathGuard.verify_existing_file(raw_path, context),
+           :ok <- check_size(stat.size, max_bytes) do
+        {:cont, {:ok, [{canonical, raw_path, file_edits} | acc]}}
+      else
+        err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp with_sorted_locks([], _deadline, _clock, fun), do: fun.()
+
+  defp with_sorted_locks([{canonical, _, _} | rest], deadline, clock, fun) do
+    PathLock.with_lock(canonical, deadline, clock, fn ->
+      with_sorted_locks(rest, deadline, clock, fun)
+    end)
+  end
+
+  defp stage_and_commit_multi(sorted, max_bytes, context, deadline) do
+    staged =
+      Enum.reduce_while(sorted, {:ok, []}, fn {canonical, raw_path, file_edits}, {:ok, acc} ->
+        with :ok <- check_deadline(context.clock, deadline),
+             :ok <- reverify_canonical(raw_path, canonical, context),
+             {:ok, current_bytes} <- FileCache.read_bounded(canonical, max_bytes),
+             :ok <- ensure_text(current_bytes),
+             {:ok, updated_bytes, count} <-
+               apply_edit(current_bytes, {:multi, file_edits}, max_bytes),
+             :ok <- check_size(byte_size(updated_bytes), max_bytes),
+             :ok <- check_syntax_gate(canonical, current_bytes, updated_bytes, context.worktree) do
+          {:cont, {:ok, [{canonical, updated_bytes, count} | acc]}}
+        else
+          err -> {:halt, err}
+        end
+      end)
+
+    with {:ok, ready_rev} <- staged do
+      ready = Enum.reverse(ready_rev)
+
+      Enum.reduce_while(ready, {:ok, []}, fn {canonical, updated_bytes, count}, {:ok, acc} ->
+        case Files.write(canonical, updated_bytes) do
+          {:ok, _} ->
+            FileCache.invalidate(canonical)
+
+            entry = %{
+              "path" => PathGuard.display_path(canonical, context.worktree),
+              "snapshot" => Lines.snapshot_tag(updated_bytes),
+              "bytes_written" => byte_size(updated_bytes),
+              "replacements" => count
+            }
+
+            {:cont, {:ok, [maybe_attach_diagnostics(entry, canonical) | acc]}}
+
+          err ->
+            {:halt, err}
+        end
+      end)
+      |> case do
+        {:ok, results} ->
+          files = Enum.reverse(results)
+          total_rep = Enum.reduce(files, 0, &(&1["replacements"] + &2))
+          {:ok, %{"files" => files, "replacements" => total_rep}}
+
+        err ->
+          err
+      end
     end
   end
 

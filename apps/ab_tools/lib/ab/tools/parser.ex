@@ -75,14 +75,17 @@ defmodule AB.Tools.Parser do
   """
   @spec normalize(Entry.t(), term()) :: term()
   def normalize(%Entry{} = entry, input) when is_map(input) do
-    props = schema_properties(entry.raw_input_schema)
+    schema = entry.raw_input_schema || %{}
+    props = schema_properties(schema)
+    required = MapSet.new(Map.get(schema, "required", []))
 
     {normalized, changes} =
       input
       |> apply_aliases(entry.name, props)
       |> apply_tool_specific(entry.name)
       |> strip_commentary_keys(props)
-      |> coerce_scalar_types(props)
+      |> strip_optional_nulls(required)
+      |> coerce_types(props, entry.name)
 
     if changes > 0 do
       Telemetry.execute(
@@ -201,11 +204,24 @@ defmodule AB.Tools.Parser do
     end)
   end
 
-  defp coerce_scalar_types({input, count}, props) when map_size(props) == 0, do: {input, count}
+  defp strip_optional_nulls({input, count}, required) do
+    Enum.reduce(input, {input, count}, fn
+      {key, nil}, {acc, c} ->
+        if MapSet.member?(required, key), do: {acc, c}, else: {Map.delete(acc, key), c + 1}
 
-  defp coerce_scalar_types({input, count}, props) do
+      _pair, acc ->
+        acc
+    end)
+  end
+
+  defp coerce_types({input, count}, props, _tool_name) when map_size(props) == 0,
+    do: {input, count}
+
+  defp coerce_types({input, count}, props, tool_name) do
     Enum.reduce(input, {input, count}, fn {key, val}, {acc, c} ->
-      case get_in(props, [key, "type"]) do
+      prop_schema = Map.get(props, key, %{})
+
+      case Map.get(prop_schema, "type") do
         "integer" ->
           case coerce_integer(val) do
             {:ok, coerced} -> {Map.put(acc, key, coerced), c + 1}
@@ -218,11 +234,88 @@ defmodule AB.Tools.Parser do
             :noop -> {acc, c}
           end
 
+        "object" ->
+          case coerce_json_object(val) do
+            {:ok, coerced} -> {Map.put(acc, key, coerced), c + 1}
+            :noop -> {acc, c}
+          end
+
+        "array" ->
+          {list_val, c2} = coerce_json_array(val, prop_schema, c)
+          {norm_list, c3} = normalize_array_items(list_val, prop_schema, tool_name, c2)
+
+          if c3 != c do
+            {Map.put(acc, key, norm_list), c3}
+          else
+            {acc, c}
+          end
+
         _ ->
           {acc, c}
       end
     end)
   end
+
+  defp coerce_json_object(val) when is_binary(val) do
+    case JSON.decode(String.trim(val)) do
+      {:ok, map} when is_map(map) -> {:ok, map}
+      _ -> :noop
+    end
+  end
+
+  defp coerce_json_object(_), do: :noop
+
+  defp coerce_json_array(val, prop_schema, count) when is_binary(val) do
+    trimmed = String.trim(val)
+
+    case JSON.decode(trimmed) do
+      {:ok, list} when is_list(list) ->
+        {list, count + 1}
+
+      _ ->
+        if get_in(prop_schema, ["items", "type"]) == "string" and trimmed != "" do
+          case split_safe_argv(trimmed) do
+            {:ok, tokens} when tokens != [] -> {tokens, count + 1}
+            _ -> {[val], count + 1}
+          end
+        else
+          {val, count}
+        end
+    end
+  end
+
+  defp coerce_json_array(val, _prop_schema, count), do: {val, count}
+
+  defp normalize_array_items(
+         items,
+         %{"items" => %{"type" => "object"} = item_schema},
+         tool_name,
+         count
+       )
+       when is_list(items) do
+    item_props = schema_properties(item_schema)
+    item_req = MapSet.new(Map.get(item_schema, "required", []))
+
+    {rev, final_c} =
+      Enum.reduce(items, {[], count}, fn
+        item, {acc, c} when is_map(item) ->
+          {norm, c1} =
+            item
+            |> apply_aliases(tool_name, item_props)
+            |> strip_commentary_keys(item_props)
+            |> strip_optional_nulls(item_req)
+            |> coerce_types(item_props, tool_name)
+
+          {[norm | acc], c + c1}
+
+        other, {acc, c} ->
+          {[other | acc], c}
+      end)
+
+    {Enum.reverse(rev), final_c}
+  end
+
+  defp normalize_array_items(items, _prop_schema, _tool_name, count), do: {items, count}
 
   defp coerce_integer(val) when is_binary(val) do
     case Integer.parse(String.trim(val)) do

@@ -133,13 +133,134 @@ defmodule AB.Tools.Native.ZeroErrorTest do
     end
   end
 
-  describe "Shell actionable rejection for spaces/operators (#141)" do
-    test "returns command_must_be_executable_name when command contains spaces or &&" do
+  describe "ShellAST pure-Elixir POSIX-subset parser and filters (#146)" do
+    test "parses inline env, cd, &&, ||, 2>&1, and pipes, and rejects unsafe constructs" do
+      alias AB.Tools.ShellAST
+
+      assert {:ok, steps} =
+               ShellAST.parse("cd pkg && PYTHONPATH=src pytest -q tests/a.py 2>&1 | tail -n 20")
+
+      assert [
+               %{on: :always, pipeline: [%{program: "cd", args: ["pkg"], env: []}]},
+               %{
+                 on: :on_success,
+                 pipeline: [
+                   %{
+                     program: "pytest",
+                     args: ["-q", "tests/a.py"],
+                     env: [{"PYTHONPATH", "src"}]
+                   },
+                   %{program: "tail", args: ["-n", "20"], env: []}
+                 ]
+               }
+             ] = steps
+
+      assert {:error, {:unsupported_shell_syntax, :command_substitution}} =
+               ShellAST.parse("echo $(whoami)")
+
+      assert {:error, {:unsupported_shell_syntax, :redirection}} =
+               ShellAST.parse("echo hi > out.txt")
+    end
+
+    test "in-BEAM pipeline filters (head, tail, grep, wc, sort, uniq) work cross-platform" do
+      alias AB.Tools.ShellAST
+
+      text = "beta\nalpha\nalpha\ngamma\n"
+      assert {0, "beta\nalpha\n"} = ShellAST.apply_beam_filter("head", ["-n", "2"], text)
+      assert {0, "alpha\ngamma\n"} = ShellAST.apply_beam_filter("tail", ["-2"], text)
+      assert {0, "4\n"} = ShellAST.apply_beam_filter("wc", ["-l"], text)
+      assert {0, "alpha\nbeta\ngamma\n"} = ShellAST.apply_beam_filter("sort", ["-u"], text)
+      assert {0, "2:alpha\n3:alpha\n"} = ShellAST.apply_beam_filter("grep", ["-n", "alp"], text)
+      assert {1, ""} = ShellAST.apply_beam_filter("grep", ["missing"], text)
+    end
+
+    test "Shell rejects unsafe command substitution fail-closed" do
       wt = tmp_worktree()
       {ctx, deadline} = make_context(wt)
 
-      assert {:error, :command_must_be_executable_name} =
-               Shell.call(%{"command" => "pytest tests/ && ruff check"}, ctx, deadline)
+      assert {:error, {:unsupported_shell_syntax, :command_substitution}} =
+               Shell.call(%{"command" => "echo $(whoami) && echo ok"}, ctx, deadline)
+    end
+  end
+
+  describe "Multi-file atomic EditFile and recursive Parser (#147)" do
+    test "applies edits across multiple files atomically and rolls back all if one fails" do
+      wt = tmp_worktree()
+      p1 = Path.join(wt, "a.py")
+      p2 = Path.join(wt, "b.py")
+      File.write!(p1, "x = 1\n")
+      File.write!(p2, "y = 2\n")
+      {ctx, deadline} = make_context(wt)
+
+      assert {:ok, %{"files" => files, "replacements" => 2}} =
+               EditFile.call(
+                 %{
+                   "edits" => [
+                     %{"path" => p1, "old_string" => "x = 1", "new_string" => "x = 10"},
+                     %{"path" => p2, "old_string" => "y = 2", "new_string" => "y = 20"}
+                   ]
+                 },
+                 ctx,
+                 deadline
+               )
+
+      assert length(files) == 2
+      assert File.read!(p1) == "x = 10\n"
+      assert File.read!(p2) == "y = 20\n"
+
+      # Atomic rollback when second file misses
+      assert {:error, :not_found} =
+               EditFile.call(
+                 %{
+                   "edits" => [
+                     %{"path" => p1, "old_string" => "x = 10", "new_string" => "x = 99"},
+                     %{"path" => p2, "old_string" => "does_not_exist", "new_string" => "fail"}
+                   ]
+                 },
+                 ctx,
+                 deadline
+               )
+
+      assert File.read!(p1) == "x = 10\n"
+    end
+
+    test "Parser strips optional nulls, decodes stringified arrays, and normalizes nested edits" do
+      alias AB.Tools.Parser
+
+      edit_entry = %Entry{
+        name: "edit_file",
+        module: EditFile,
+        description: "edit_file",
+        raw_input_schema: EditFile.input_schema(),
+        input_schema: nil,
+        effect_class: :write,
+        path_fields: ["path"],
+        untrusted_output?: false
+      }
+
+      parsed =
+        Parser.normalize(edit_entry, %{
+          "path" => nil,
+          "edits" => [
+            %{
+              "file_path" => "a.py",
+              "old_text" => "x = 1",
+              "new_text" => "x = 2",
+              "replace_all" => "false"
+            }
+          ]
+        })
+
+      refute Map.has_key?(parsed, "path")
+
+      assert [
+               %{
+                 "path" => "a.py",
+                 "old_string" => "x = 1",
+                 "new_string" => "x = 2",
+                 "replace_all" => false
+               }
+             ] = parsed["edits"]
     end
   end
 

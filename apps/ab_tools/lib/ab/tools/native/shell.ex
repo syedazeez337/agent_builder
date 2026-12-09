@@ -22,7 +22,7 @@ defmodule AB.Tools.Native.Shell do
 
   alias AB.Observe.Clock
   alias AB.Platform.Executable
-  alias AB.Tools.{Context, Redact}
+  alias AB.Tools.{Context, Redact, ShellAST}
   alias AB.Tools.Native.PathGuard
 
   @default_max_output_bytes 64 * 1024
@@ -202,37 +202,437 @@ defmodule AB.Tools.Native.Shell do
     primary_step = %{"command" => command, "args" => args, "stdin" => stdin}
     steps = [primary_step | follow_ups]
 
+    if args == [] and follow_ups == [] and ShellAST.compound?(command) do
+      run_shell_ast(
+        command,
+        raw_cwd,
+        raw_env,
+        stdin,
+        requested_timeout,
+        max_output_bytes,
+        output_mode,
+        filter,
+        context,
+        deadline
+      )
+    else
+      with {:ok, canonical_cwd} <- PathGuard.verify_directory(raw_cwd, context),
+           {:ok, env_list} <- validate_env(raw_env, context),
+           {:ok, prepared_steps} <- prepare_steps(steps, env_list, filter, context),
+           {:ok, effective_timeout, per_command_timeout?} <-
+             compute_timeout(context.clock, deadline, requested_timeout) do
+        case prepared_steps do
+          [{_cmd, launch}] ->
+            run_process(
+              launch,
+              canonical_cwd,
+              effective_timeout,
+              per_command_timeout?,
+              max_output_bytes,
+              output_mode,
+              filter,
+              context,
+              deadline
+            )
+
+          many ->
+            run_chain(
+              many,
+              canonical_cwd,
+              effective_timeout,
+              per_command_timeout?,
+              max_output_bytes,
+              output_mode,
+              filter,
+              context,
+              deadline
+            )
+        end
+      end
+    end
+  end
+
+  defp run_shell_ast(
+         command,
+         raw_cwd,
+         raw_env,
+         stdin,
+         requested_timeout,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         deadline
+       ) do
     with {:ok, canonical_cwd} <- PathGuard.verify_directory(raw_cwd, context),
-         {:ok, env_list} <- validate_env(raw_env, context),
-         {:ok, prepared_steps} <- prepare_steps(steps, env_list, filter, context),
+         {:ok, base_env} <- validate_env(raw_env, context),
+         {:ok, ast_steps} <- ShellAST.parse(command),
+         :ok <- validate_ast_steps(ast_steps, filter, context),
          {:ok, effective_timeout, per_command_timeout?} <-
            compute_timeout(context.clock, deadline, requested_timeout) do
-      case prepared_steps do
-        [{_cmd, launch}] ->
-          run_process(
-            launch,
-            canonical_cwd,
-            effective_timeout,
-            per_command_timeout?,
+      chain_deadline =
+        min(deadline, Clock.monotonic_time(context.clock, :millisecond) + effective_timeout)
+
+      local_bins = existing_local_bin_dirs(context.worktree)
+      path_env = build_local_path_env(local_bins)
+      shared_env = @harness_default_env ++ path_env ++ base_env
+
+      execute_ast_steps(
+        ast_steps,
+        canonical_cwd,
+        shared_env,
+        local_bins,
+        stdin,
+        effective_timeout,
+        per_command_timeout?,
+        max_output_bytes,
+        output_mode,
+        filter,
+        context,
+        chain_deadline,
+        deadline,
+        0,
+        [],
+        0
+      )
+    end
+  end
+
+  defp validate_ast_steps(ast_steps, filter, context) do
+    Enum.reduce_while(ast_steps, :ok, fn %{pipeline: pipeline}, :ok ->
+      case validate_pipeline_cmds(pipeline, filter, context) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp validate_pipeline_cmds(pipeline, filter, context) do
+    Enum.reduce_while(pipeline, :ok, fn %{env: env, program: prog, args: args}, :ok ->
+      with :ok <- validate_no_nul(prog, args),
+           :ok <- validate_no_credentials(prog, args, "", filter, context),
+           {:ok, _} <- validate_env(Map.new(env), context) do
+        {:cont, :ok}
+      else
+        error -> {:halt, error}
+      end
+    end)
+  end
+
+  defp execute_ast_steps(
+         [],
+         cwd,
+         _shared_env,
+         _local_bins,
+         _stdin,
+         _timeout_ms,
+         _per_cmd?,
+         max_output_bytes,
+         output_mode,
+         _filter,
+         _context,
+         _chain_deadline,
+         _run_deadline,
+         last_code,
+         outputs,
+         bytes_read
+       ) do
+    {combined, truncated?} = finalize_chain_output(outputs, max_output_bytes, output_mode, false)
+
+    {:ok,
+     %{
+       "exit_code" => last_code,
+       "output" => combined,
+       "truncated" => truncated?,
+       "bytes_read" => bytes_read,
+       "bytes_returned" => byte_size(combined),
+       "cwd" => cwd
+     }}
+  end
+
+  defp execute_ast_steps(
+         [%{on: on, pipeline: pipeline} | rest],
+         cwd,
+         shared_env,
+         local_bins,
+         stdin,
+         timeout_ms,
+         per_cmd?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         chain_deadline,
+         run_deadline,
+         last_code,
+         outputs,
+         bytes_read
+       ) do
+    should_run? =
+      case on do
+        :always -> true
+        :on_success -> last_code == 0
+        :on_failure -> last_code != 0
+      end
+
+    if not should_run? do
+      execute_ast_steps(
+        rest,
+        cwd,
+        shared_env,
+        local_bins,
+        stdin,
+        timeout_ms,
+        per_cmd?,
+        max_output_bytes,
+        output_mode,
+        filter,
+        context,
+        chain_deadline,
+        run_deadline,
+        last_code,
+        outputs,
+        bytes_read
+      )
+    else
+      case run_ast_pipeline(
+             pipeline,
+             cwd,
+             shared_env,
+             local_bins,
+             stdin,
+             timeout_ms,
+             per_cmd?,
+             max_output_bytes,
+             output_mode,
+             filter,
+             context,
+             chain_deadline,
+             run_deadline
+           ) do
+        {:ok, next_cwd, code, out, read_bytes} ->
+          next_outputs = if out == "", do: outputs, else: [out | outputs]
+
+          execute_ast_steps(
+            rest,
+            next_cwd,
+            shared_env,
+            local_bins,
+            "",
+            timeout_ms,
+            per_cmd?,
             max_output_bytes,
             output_mode,
             filter,
             context,
-            deadline
+            chain_deadline,
+            run_deadline,
+            code,
+            next_outputs,
+            bytes_read + read_bytes
           )
 
-        many ->
-          run_chain(
-            many,
-            canonical_cwd,
-            effective_timeout,
-            per_command_timeout?,
-            max_output_bytes,
-            output_mode,
-            filter,
-            context,
-            deadline
-          )
+        {:error, _} = err ->
+          err
+      end
+    end
+  end
+
+  defp run_ast_pipeline(
+         [%{program: "cd", args: args}],
+         cwd,
+         _shared_env,
+         _local_bins,
+         _stdin,
+         _timeout_ms,
+         _per_cmd?,
+         _max_output_bytes,
+         _output_mode,
+         _filter,
+         context,
+         _chain_deadline,
+         _run_deadline
+       ) do
+    target =
+      case args do
+        [] -> context.worktree
+        [dir | _] -> Path.expand(dir, cwd)
+      end
+
+    case PathGuard.verify_directory(target, context) do
+      {:ok, next_cwd} -> {:ok, next_cwd, 0, "", 0}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp run_ast_pipeline(
+         [first | downstream],
+         cwd,
+         shared_env,
+         local_bins,
+         stdin,
+         _timeout_ms,
+         per_cmd?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         chain_deadline,
+         run_deadline
+       ) do
+    remaining = chain_deadline - Clock.monotonic_time(context.clock, :millisecond)
+
+    if remaining <= 0 do
+      {:error,
+       %{
+         "error" => "command_timeout",
+         "timeout_ms" => 0,
+         "cleanup_confirmed" => true,
+         "output" => "",
+         "truncated" => false,
+         "bytes_read" => 0,
+         "bytes_returned" => 0,
+         "cwd" => cwd
+       }}
+    else
+      with {:ok, exe} <- resolve_command(first.program, local_bins),
+           {:ok, launch} <- Executable.prepare(exe, first.args, stdin) do
+        cmd_launch = %{launch | env: launch.env ++ shared_env ++ first.env}
+        stage_limit = if downstream == [], do: max_output_bytes, else: @max_output_bytes_limit
+        stage_mode = if downstream == [], do: output_mode, else: "head"
+
+        case run_process(
+               cmd_launch,
+               cwd,
+               remaining,
+               per_cmd?,
+               stage_limit,
+               stage_mode,
+               if(downstream == [], do: filter, else: nil),
+               context,
+               run_deadline
+             ) do
+          {:ok, res} ->
+            pipe_downstream(
+              downstream,
+              cwd,
+              shared_env,
+              local_bins,
+              res["exit_code"],
+              res["output"],
+              res["bytes_read"],
+              per_cmd?,
+              max_output_bytes,
+              output_mode,
+              filter,
+              context,
+              chain_deadline,
+              run_deadline
+            )
+
+          {:error, _} = err ->
+            err
+        end
+      end
+    end
+  end
+
+  defp pipe_downstream(
+         [],
+         cwd,
+         _shared_env,
+         _local_bins,
+         code,
+         out,
+         bytes_read,
+         _per_cmd?,
+         _max_output_bytes,
+         _output_mode,
+         _filter,
+         _context,
+         _chain_deadline,
+         _run_deadline
+       ) do
+    {:ok, cwd, code, out, bytes_read}
+  end
+
+  defp pipe_downstream(
+         [stage | rest],
+         cwd,
+         shared_env,
+         local_bins,
+         _prev_code,
+         prev_out,
+         bytes_read,
+         per_cmd?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         chain_deadline,
+         run_deadline
+       ) do
+    if ShellAST.beam_filter?(stage.program) do
+      {next_code, next_out} = ShellAST.apply_beam_filter(stage.program, stage.args, prev_out)
+
+      pipe_downstream(
+        rest,
+        cwd,
+        shared_env,
+        local_bins,
+        next_code,
+        next_out,
+        bytes_read,
+        per_cmd?,
+        max_output_bytes,
+        output_mode,
+        filter,
+        context,
+        chain_deadline,
+        run_deadline
+      )
+    else
+      remaining = chain_deadline - Clock.monotonic_time(context.clock, :millisecond)
+
+      bounded_in =
+        if byte_size(prev_out) > 65_536, do: binary_part(prev_out, 0, 65_536), else: prev_out
+
+      with {:ok, exe} <- resolve_command(stage.program, local_bins),
+           {:ok, launch} <- Executable.prepare(exe, stage.args, bounded_in) do
+        cmd_launch = %{launch | env: launch.env ++ shared_env ++ stage.env}
+
+        case run_process(
+               cmd_launch,
+               cwd,
+               max(remaining, 100),
+               per_cmd?,
+               max_output_bytes,
+               output_mode,
+               if(rest == [], do: filter, else: nil),
+               context,
+               run_deadline
+             ) do
+          {:ok, res} ->
+            pipe_downstream(
+              rest,
+              cwd,
+              shared_env,
+              local_bins,
+              res["exit_code"],
+              res["output"],
+              bytes_read + res["bytes_read"],
+              per_cmd?,
+              max_output_bytes,
+              output_mode,
+              filter,
+              context,
+              chain_deadline,
+              run_deadline
+            )
+
+          {:error, _} = err ->
+            err
+        end
       end
     end
   end
