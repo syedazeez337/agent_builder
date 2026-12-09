@@ -31,7 +31,8 @@ defmodule AB.Agent.Options do
     max_retries: {0, 2, 5}
   ]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model mode editable_context instruction_files skill_files
+          ~w(root worktree task provider model mode editable_context adaptive_reasoning
+             reasoning_effort repo_map_context instruction_files skill_files
              system_prompt max_cost_nano_usd clock notify on_event adapter provider_options)a
 
   def prepare(opts) do
@@ -129,14 +130,38 @@ defmodule AB.Agent.Options do
           do: [["system", Redact.redact_string(system_prompt, secrets)]],
           else: []
 
+      repo_map_msgs =
+        case Keyword.get(opts, :repo_map_context) do
+          text when is_binary(text) and byte_size(text) > 0 ->
+            [["system", Redact.redact_string(text, secrets)]]
+
+          _ ->
+            []
+        end
+
+      reasoning_effort =
+        case Keyword.get(opts, :reasoning_effort) do
+          e when e in [:none, :minimal, :low, :medium, :high] -> Atom.to_string(e)
+          e when is_binary(e) and e in ["none", "minimal", "low", "medium", "high"] -> e
+          _ -> nil
+        end
+
+      adaptive_reasoning =
+        Keyword.get(opts, :adaptive_reasoning, provider == :failover) == true
+
       {:ok,
        %{
          "version" => 1,
-         "base" => system_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
+         "base" =>
+           system_msgs ++
+             repo_map_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
          "mode" => Atom.to_string(mode),
          "editable_context" => editable_context,
+         "adaptive_reasoning" => adaptive_reasoning,
+         "reasoning_effort" => reasoning_effort,
+         "recent_tools" => [],
          "model" => model,
          "failover_models" => failover_models,
          "limits" => Map.put(limits, "max_cost_nano_usd", cost),

@@ -87,7 +87,7 @@ defmodule AB.Tools.Native.Shell do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["command", "cwd"],
+      "required" => ["command"],
       "additionalProperties" => false,
       "properties" => %{
         "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 512},
@@ -169,12 +169,12 @@ defmodule AB.Tools.Native.Shell do
       when is_map(input) and is_integer(deadline) do
     command = Map.fetch!(input, "command")
     args = Map.get(input, "args", [])
-    raw_cwd = Map.fetch!(input, "cwd")
+    raw_cwd = Map.get(input, "cwd") || context.worktree
     stdin = Map.get(input, "stdin", "")
     raw_env = Map.get(input, "env", %{})
     requested_timeout = Map.get(input, "timeout_ms")
     max_output_bytes = Map.get(input, "max_output_bytes", @default_max_output_bytes)
-    output_mode = Map.get(input, "output_mode", "head")
+    output_mode = Map.get(input, "output_mode", "head_tail")
     filter = Map.get(input, "filter")
     follow_ups = Map.get(input, "then", [])
 

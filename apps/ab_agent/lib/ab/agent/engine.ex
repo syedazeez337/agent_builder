@@ -1,7 +1,7 @@
 defmodule AB.Agent.Engine do
   @moduledoc false
 
-  alias AB.Agent.{Options, Result, Store}
+  alias AB.Agent.{Cascade, Options, Result, Store}
   alias AB.Observe.Clock
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
@@ -199,13 +199,15 @@ defmodule AB.Agent.Engine do
       if timeout == 0 do
         record_model(store, intent, :failed, finish(snapshot, :deadline))
       else
-        max_output = snapshot["limits"]["max_output_tokens"] || 32_768
+        {reasoning_effort, _trigger} = Cascade.route(snapshot, kind)
+        max_output = Cascade.max_output_tokens(snapshot, reasoning_effort)
 
         request = %Request{
           model: snapshot["model"],
           messages: messages(snapshot, kind),
           tools: tools,
-          max_tokens: min(max_output, snapshot["limits"]["max_tokens"] - snapshot["tokens"])
+          max_tokens: min(max_output, snapshot["limits"]["max_tokens"] - snapshot["tokens"]),
+          reasoning_effort: reasoning_effort
         }
 
         emit(runtime, {:model_started, %{turn: (snapshot["turns"] || 0) + 1, kind: kind}})
@@ -458,8 +460,10 @@ defmodule AB.Agent.Engine do
   defp approx_json_bytes(_other), do: 8
 
   defp messages(snapshot, :turn) do
+    # Place compaction summary AFTER the static base prefix so provider KV-cache
+    # stays hot across compaction boundaries (#135).
     summary = if snapshot["summary"], do: [["system", snapshot["summary"]]], else: []
-    decode(summary ++ snapshot["base"] ++ Enum.concat(snapshot["groups"]))
+    decode(snapshot["base"] ++ summary ++ Enum.concat(snapshot["groups"]))
   end
 
   defp messages(snapshot, :compact) do
@@ -664,8 +668,21 @@ defmodule AB.Agent.Engine do
           )
       end
 
+      ok? = match?({:ok, _}, result)
+
+      recent =
+        Cascade.record_tool_call(
+          snapshot["recent_tools"] || [],
+          call["tool"],
+          call["arguments"],
+          ok?
+        )
+
+      snapshot = Map.put(snapshot, "recent_tools", recent)
+      nudge = if ok?, do: nil, else: Cascade.loop_nudge(recent, call["tool"], call["arguments"])
+
       with {:ok, projection} <- Store.projection(store, seq + 1) do
-        recover_tool(store, snapshot, projection, result, call, runtime.clock)
+        recover_tool(store, snapshot, projection, result, call, runtime.clock, nudge)
       end
     else
       false -> save(store, finish(snapshot, :deadline))
@@ -673,21 +690,21 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp recover_tool(store, snapshot, %{intent: nil}, result, _call, clock) do
+  defp recover_tool(store, snapshot, %{intent: nil}, result, _call, clock, nudge) do
     case result do
       {:error, {:journal_error, _}} ->
         {:error, :journal_unavailable}
 
       {:error, reason} ->
         snapshot
-        |> add_tool_result(format_rejection(reason), clock)
-        |> maybe_write_transcript(store)
+        |> add_tool_result(format_rejection(reason) <> (nudge || ""), clock)
+        |> maybe_write_transcript_end_of_batch(store)
         |> then(&save(store, &1))
 
       _ ->
         snapshot
-        |> add_tool_result("Tool rejected.", clock)
-        |> maybe_write_transcript(store)
+        |> add_tool_result("Tool rejected." <> (nudge || ""), clock)
+        |> maybe_write_transcript_end_of_batch(store)
         |> then(&save(store, &1))
     end
   end
@@ -698,13 +715,14 @@ defmodule AB.Agent.Engine do
          %{outcome: %{status: :succeeded}},
          {:ok, %AB.Tools.Result{output: output}},
          call,
-         clock
+         clock,
+         _nudge
        ) do
     text = format_live_output(output, spillover_opts(store, call["id"]))
 
     snapshot
     |> add_tool_result(text, clock)
-    |> maybe_write_transcript(store)
+    |> maybe_write_transcript_end_of_batch(store)
     |> then(&save(store, &1))
   end
 
@@ -714,21 +732,22 @@ defmodule AB.Agent.Engine do
          %{outcome: %{status: :failed}},
          {:error, {:tool_failed, err, _}},
          _call,
-         clock
+         clock,
+         nudge
        ) do
     snapshot
-    |> add_tool_result(format_live_error(err), clock)
-    |> maybe_write_transcript(store)
+    |> add_tool_result(format_live_error(err) <> (nudge || ""), clock)
+    |> maybe_write_transcript_end_of_batch(store)
     |> then(&save(store, &1))
   end
 
-  defp recover_tool(store, snapshot, projection, result, call, clock) do
+  defp recover_tool(store, snapshot, projection, result, call, clock, nudge) do
     if MapSet.member?(@read_only_tool_names, call["tool"]) and recoverable_read_error?(result) do
       _ = Store.hold_pending(store)
 
       snapshot
-      |> add_tool_result(format_read_interruption(call["tool"], result), clock)
-      |> maybe_write_transcript(store)
+      |> add_tool_result(format_read_interruption(call["tool"], result) <> (nudge || ""), clock)
+      |> maybe_write_transcript_end_of_batch(store)
       |> then(&save(store, &1))
     else
       snapshot =
@@ -740,6 +759,11 @@ defmodule AB.Agent.Engine do
       restore(store, snapshot, projection, false)
     end
   end
+
+  defp maybe_write_transcript_end_of_batch(%{"pending" => []} = snapshot, store),
+    do: maybe_write_transcript(snapshot, store)
+
+  defp maybe_write_transcript_end_of_batch(snapshot, _store), do: snapshot
 
   defp recoverable_read_error?({:error, {:unknown_effect, _}}), do: true
   defp recoverable_read_error?({:error, {:interrupted, _, _}}), do: true

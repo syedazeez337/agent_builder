@@ -21,7 +21,7 @@ defmodule AB.Tools.Native.EditFile do
   alias AB.Observe.Clock
   alias AB.Platform.Files
   alias AB.Tools.{Context, Tool}
-  alias AB.Tools.Native.{Lines, PathGuard, PathLock}
+  alias AB.Tools.Native.{Hashline, Lines, PathGuard, PathLock}
 
   @default_max_file_bytes 2 * 1024 * 1024
 
@@ -34,8 +34,8 @@ defmodule AB.Tools.Native.EditFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Edit an existing UTF-8 file by exact string match, 1-based line range, or an atomic list of " <>
-      "string edits (`edits`). Requires the current snapshot tag from read_file and preserves line endings."
+    "Edit an existing UTF-8 file by exact string match, 1-based line range, hashline anchors " <>
+      "(start_anchor/end_anchor), or an atomic list of string edits (edits). Preserves line endings."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `edit_file`."
@@ -44,7 +44,7 @@ defmodule AB.Tools.Native.EditFile do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["path", "snapshot"],
+      "required" => ["path"],
       "additionalProperties" => false,
       "properties" => %{
         "path" => %{"type" => "string", "minLength" => 1},
@@ -53,6 +53,8 @@ defmodule AB.Tools.Native.EditFile do
         "new_string" => %{"type" => "string"},
         "start_line" => %{"type" => "integer", "minimum" => 1},
         "end_line" => %{"type" => "integer", "minimum" => 1},
+        "start_anchor" => %{"type" => "string", "minLength" => 4},
+        "end_anchor" => %{"type" => "string", "minLength" => 4},
         "replace_all" => %{"type" => "boolean"},
         "edits" => %{
           "type" => "array",
@@ -97,7 +99,7 @@ defmodule AB.Tools.Native.EditFile do
   @impl AB.Tools.Tool
   def call(input, %Context{} = context, deadline) do
     path = Map.fetch!(input, "path")
-    snapshot = Map.fetch!(input, "snapshot")
+    snapshot = Map.get(input, "snapshot")
     max_bytes = max_file_bytes(context)
 
     with :ok <- check_deadline(context.clock, deadline),
@@ -114,12 +116,12 @@ defmodule AB.Tools.Native.EditFile do
     with :ok <- check_deadline(context.clock, deadline),
          :ok <- reverify_canonical(path, canonical, context),
          {:ok, current_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
-         :ok <- Lines.verify_snapshot(current_bytes, snapshot),
+         {:ok, effective_snapshot} <- verify_optional_snapshot(current_bytes, snapshot),
          :ok <- ensure_text(current_bytes),
          {:ok, updated_bytes, replacements} <- apply_edit(current_bytes, mode, max_bytes),
          :ok <- check_size(byte_size(updated_bytes), max_bytes),
          {:ok, recheck_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
-         :ok <- Lines.verify_snapshot(recheck_bytes, snapshot),
+         :ok <- Lines.verify_snapshot(recheck_bytes, effective_snapshot),
          {:ok, _written_path} <- Files.write(canonical, updated_bytes) do
       {:ok,
        %{
@@ -169,28 +171,62 @@ defmodule AB.Tools.Native.EditFile do
     has_new? = Map.has_key?(input, "new_string")
     has_start? = Map.has_key?(input, "start_line")
     has_end? = Map.has_key?(input, "end_line")
+    has_sa? = Map.has_key?(input, "start_anchor")
+    has_ea? = Map.has_key?(input, "end_anchor")
     has_edits? = Map.has_key?(input, "edits")
 
     cond do
-      has_edits? and not has_old? and not has_new? and not has_start? and not has_end? ->
+      has_sa? and has_ea? and has_new? and not has_old? and not has_start? and not has_end? and
+          not has_edits? ->
+        {:ok,
+         {:anchors, Map.fetch!(input, "start_anchor"), Map.fetch!(input, "end_anchor"),
+          Map.fetch!(input, "new_string")}}
+
+      has_edits? and not has_old? and not has_new? and not has_start? and not has_end? and
+        not has_sa? and not has_ea? ->
         case Map.fetch!(input, "edits") do
           edits when is_list(edits) and edits != [] -> {:ok, {:multi, edits}}
           _ -> {:error, :invalid_edit_mode}
         end
 
-      has_old? and has_new? and not has_start? and not has_end? and not has_edits? ->
+      has_old? and has_new? and not has_start? and not has_end? and not has_edits? and
+        not has_sa? and not has_ea? ->
         replace_all? = Map.get(input, "replace_all", false)
 
         {:ok,
          {:string, Map.fetch!(input, "old_string"), Map.fetch!(input, "new_string"), replace_all?}}
 
-      not has_old? and has_new? and has_start? and has_end? and not has_edits? ->
+      not has_old? and has_new? and has_start? and has_end? and not has_edits? and not has_sa? and
+          not has_ea? ->
         {:ok,
          {:lines, Map.fetch!(input, "start_line"), Map.fetch!(input, "end_line"),
           Map.fetch!(input, "new_string")}}
 
       true ->
         {:error, :invalid_edit_mode}
+    end
+  end
+
+  defp apply_edit(bytes, {:anchors, start_anchor, end_anchor, new_string}, max_bytes) do
+    ending = if Lines.detect_line_ending(bytes) == :crlf, do: "\r\n", else: "\n"
+    trailing_nl? = String.ends_with?(bytes, "\n")
+    normalized = String.replace(bytes, "\r\n", "\n")
+    trimmed = if trailing_nl?, do: String.replace_suffix(normalized, "\n", ""), else: normalized
+    lines = if trimmed == "", do: [], else: String.split(trimmed, "\n")
+
+    rep_lines =
+      case String.replace(new_string, "\r\n", "\n") do
+        "" -> []
+        s -> String.split(s, "\n")
+      end
+
+    with {:ok, updated_lines} <- Hashline.apply_edit(lines, start_anchor, end_anchor, rep_lines) do
+      joined = Enum.join(updated_lines, ending)
+      out = if trailing_nl? and joined != "", do: joined <> ending, else: joined
+
+      if byte_size(out) <= max_bytes,
+        do: {:ok, out, 1},
+        else: {:error, :file_too_large}
     end
   end
 
@@ -220,5 +256,11 @@ defmodule AB.Tools.Native.EditFile do
 
   defp ensure_text(bytes) do
     if Lines.text_file?(bytes), do: :ok, else: {:error, :binary_file}
+  end
+
+  defp verify_optional_snapshot(bytes, nil), do: {:ok, Lines.snapshot_tag(bytes)}
+
+  defp verify_optional_snapshot(bytes, snapshot) do
+    with :ok <- Lines.verify_snapshot(bytes, snapshot), do: {:ok, snapshot}
   end
 end

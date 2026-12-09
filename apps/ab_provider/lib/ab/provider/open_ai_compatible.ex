@@ -55,7 +55,7 @@ defmodule AB.Provider.OpenAICompatible do
 
     if is_nil(key) or HTTP.valid_key?(key) do
       with {:ok, endpoint} <- endpoint(opts),
-           {:ok, effort} <- effort(request, opts),
+           {:ok, effort} <- effort(request, endpoint, opts),
            {:ok, session_headers} <- session_headers(endpoint, opts),
            include_usage when is_boolean(include_usage) <- Keyword.get(opts, :include_usage, true),
            max_tokens_field when max_tokens_field in ["max_tokens", "max_completion_tokens"] <-
@@ -147,14 +147,20 @@ defmodule AB.Provider.OpenAICompatible do
 
   defp openrouter_endpoint?(_), do: false
 
-  defp effort(%{reasoning_effort: nil}, _opts), do: {:ok, %{}}
+  defp effort(%{reasoning_effort: nil}, _endpoint, _opts), do: {:ok, %{}}
 
-  defp effort(request, opts) do
-    if request.model in Keyword.get(opts, :reasoning_models, []) and
-         request.reasoning_effort != :max do
-      {:ok, %{"reasoning_effort" => Atom.to_string(request.reasoning_effort)}}
-    else
-      HTTP.invalid(:unsupported_reasoning_effort)
+  defp effort(request, endpoint, opts) do
+    cond do
+      openrouter_endpoint?(endpoint) and
+          request.reasoning_effort in [:none, :minimal, :low, :medium, :high] ->
+        {:ok, %{"reasoning" => %{"effort" => Atom.to_string(request.reasoning_effort)}}}
+
+      request.model in Keyword.get(opts, :reasoning_models, []) and
+          request.reasoning_effort != :max ->
+        {:ok, %{"reasoning_effort" => Atom.to_string(request.reasoning_effort)}}
+
+      true ->
+        HTTP.invalid(:unsupported_reasoning_effort)
     end
   end
 

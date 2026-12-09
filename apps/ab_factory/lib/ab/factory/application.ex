@@ -11,6 +11,7 @@ defmodule AB.Factory.Application do
           start: {__MODULE__, :start_registry, []}
         ),
         {Task.Supervisor, name: AB.Factory.Tasks, max_children: 2},
+        {Task.Supervisor, name: AB.Factory.PortfolioTasks, max_children: 8},
         {DynamicSupervisor, name: AB.Factory.Issues, max_children: 1}
       ],
       strategy: :rest_for_one,
