@@ -14,14 +14,14 @@ defmodule AB.Agent.CascadeAndCompactionTest do
 
     assert {:none, :exec_turn} = Cascade.route(base, :turn)
     assert {:none, :exec_turn} = Cascade.route(%{base | "turns" => 3}, :turn)
-    assert Cascade.max_output_tokens(base, :none) == 8_192
+    assert Cascade.max_output_tokens(base, :none) == 32_768
     assert Cascade.max_output_tokens(base, :medium) == 32_768
 
-    # Two distinct failures escalate to :low
-    r1 = Cascade.record_tool_call([], "shell", %{"command" => "pytest", "args" => ["a"]}, false)
-    r2 = Cascade.record_tool_call(r1, "shell", %{"command" => "pytest", "args" => ["b"]}, false)
+    # Two distinct failures escalate to :medium
+    r1 = Cascade.record_tool_call([], "bash", %{"command" => "pytest a"}, false)
+    r2 = Cascade.record_tool_call(r1, "bash", %{"command" => "pytest b"}, false)
 
-    assert {:low, :error_recovery} =
+    assert {:medium, :error_recovery} =
              Cascade.route(%{base | "turns" => 4, "recent_tools" => r2}, :turn)
 
     # Identical failing call twice triggers :medium + loop_nudge

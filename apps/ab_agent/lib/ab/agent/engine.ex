@@ -11,7 +11,7 @@ defmodule AB.Agent.Engine do
     AB.Tools.Native.Search,
     AB.Tools.Native.EditFile,
     AB.Tools.Native.CreateFile,
-    AB.Tools.Native.Shell,
+    AB.Agent.Tools.FreehandExec,
     AB.Agent.Tools.Write,
     AB.Agent.Tools.List
   ]
@@ -560,6 +560,8 @@ defmodule AB.Agent.Engine do
   @prune_minimum_tokens 20_000
   @pruned_placeholder "[Old tool result content cleared]"
 
+  defp compact?(%{"editable_context" => true}), do: false
+
   defp compact?(snapshot) do
     length(snapshot["groups"]) >= 2 and
       estimate([snapshot["base"], snapshot["summary"], snapshot["groups"]]) >=
@@ -840,7 +842,22 @@ defmodule AB.Agent.Engine do
           )
       end
 
-      ok? = match?({:ok, _}, result)
+      ok? =
+        case result do
+          {:ok, %AB.Tools.Result{output: %Untrusted{content: %{"exit_code" => code}}}}
+          when is_integer(code) and code != 0 ->
+            false
+
+          {:ok, %AB.Tools.Result{output: %{"exit_code" => code}}}
+          when is_integer(code) and code != 0 ->
+            false
+
+          {:ok, _} ->
+            true
+
+          _ ->
+            false
+        end
 
       recent =
         Cascade.record_tool_call(
@@ -903,12 +920,14 @@ defmodule AB.Agent.Engine do
          snapshot,
          %{outcome: %{status: :failed}},
          {:error, {:tool_failed, err, _}},
-         _call,
+         call,
          clock,
          nudge
        ) do
+    extra_hint = maybe_nearest_edit_snippet(err, call, snapshot["worktree"])
+
     snapshot
-    |> add_tool_result(format_live_error(err) <> (nudge || ""), clock)
+    |> add_tool_result(format_live_error(err) <> extra_hint <> (nudge || ""), clock)
     |> maybe_write_transcript_end_of_batch(store)
     |> then(&save(store, &1))
   end
@@ -1329,9 +1348,30 @@ defmodule AB.Agent.Engine do
 
   defp format_hashline_content(content, _start_line), do: content
 
+  defp maybe_nearest_edit_snippet(
+         :not_found,
+         %{"tool" => "edit_file", "arguments" => %{"path" => raw_path, "old_string" => old_str}},
+         worktree
+       )
+       when is_binary(raw_path) and is_binary(old_str) and is_binary(worktree) do
+    with {:ok, resolved} <- AB.Platform.Path.resolve_within(worktree, raw_path),
+         {:ok, bytes} <- AB.Tools.FileCache.read_bounded(resolved, 2 * 1024 * 1024),
+         snippet when is_binary(snippet) <- AB.Tools.Native.Lines.nearest_region(bytes, old_str) do
+      "\nClosest matching lines in #{raw_path} (use these exact lines or start_anchor/end_anchor):\n" <>
+        snippet
+    else
+      _ -> ""
+    end
+  end
+
+  defp maybe_nearest_edit_snippet(_, _, _), do: ""
+
   defp format_rejection(reason, call \\ nil)
 
-  defp format_rejection({:invalid_input, :schema_validation_failed}, [_, tool_name, args])
+  defp format_rejection(
+         {:invalid_input, :schema_validation_failed},
+         %{"tool" => tool_name, "arguments" => args}
+       )
        when is_binary(tool_name) and is_map(args) do
     details = describe_schema_errors(tool_name, args)
     "Tool rejected: schema validation failed for #{tool_name}: #{details}"

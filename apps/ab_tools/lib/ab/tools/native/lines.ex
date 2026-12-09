@@ -800,4 +800,52 @@ defmodule AB.Tools.Native.Lines do
     |> String.replace(["\u2013", "\u2014", "\u2212"], "-")
     |> String.replace("\u00A0", " ")
   end
+
+  @doc """
+  Finds the closest matching 7-line region in `text` for `query` and formats it
+  with `Hashline` anchors (`line:hh| content`) so edit misses self-heal in 1 turn.
+  """
+  @spec nearest_region(String.t(), String.t()) :: String.t() | nil
+  def nearest_region(text, query) when is_binary(text) and is_binary(query) do
+    file_bodies = text |> split_lines() |> Enum.map(&elem(&1, 0))
+    total = length(file_bodies)
+
+    needle =
+      query
+      |> String.replace("\r\n", "\n")
+      |> String.split("\n")
+      |> Enum.map(&String.trim/1)
+      |> Enum.find("", &(&1 != ""))
+
+    if total == 0 or needle == "" do
+      nil
+    else
+      {best_idx, best_score} =
+        file_bodies
+        |> Enum.with_index()
+        |> Enum.reduce({0, 0.0}, fn {line, idx}, {b_idx, b_score} ->
+          trimmed = String.trim(line)
+
+          score =
+            cond do
+              trimmed == "" -> 0.0
+              String.contains?(trimmed, needle) or String.contains?(needle, trimmed) -> 0.95
+              true -> String.jaro_distance(trimmed, needle)
+            end
+
+          if score > b_score, do: {idx, score}, else: {b_idx, b_score}
+        end)
+
+      if best_score >= 0.55 do
+        s_idx = max(0, best_idx - 2)
+        e_idx = min(total - 1, best_idx + 4)
+        window = Enum.slice(file_bodies, s_idx..e_idx)
+        AB.Tools.Native.Hashline.format_lines(window, s_idx + 1)
+      else
+        nil
+      end
+    end
+  end
+
+  def nearest_region(_, _), do: nil
 end

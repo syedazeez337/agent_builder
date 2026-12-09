@@ -54,14 +54,9 @@ defmodule AB.Agent.Cascade do
 
         {effort, trigger} =
           cond do
-            loop_hit? ->
-              {:medium, :doom_loop_recovery}
-
-            recent_failures >= 2 ->
-              {if(mode == "freehand", do: :medium, else: :low), :error_recovery}
-
-            true ->
-              {base_effort, :exec_turn}
+            loop_hit? -> {:medium, :doom_loop_recovery}
+            recent_failures >= 2 -> {:medium, :error_recovery}
+            true -> {base_effort, :exec_turn}
           end
 
         Telemetry.execute(
@@ -75,16 +70,12 @@ defmodule AB.Agent.Cascade do
   end
 
   @doc """
-  Returns the bounded per-turn `max_output_tokens` cap adjusted by effort.
+  Returns the configured `max_output_tokens` cap without artificially clamping
+  frontier models (Bitter Lesson unhobbling).
   """
   @spec max_output_tokens(map(), effort()) :: pos_integer()
-  def max_output_tokens(snapshot, effort) do
-    base = snapshot["limits"]["max_output_tokens"] || 16_384
-
-    case effort do
-      e when e in [:none, :minimal, :low] -> min(base, 8_192)
-      _ -> base
-    end
+  def max_output_tokens(snapshot, _effort) do
+    snapshot["limits"]["max_output_tokens"] || 32_768
   end
 
   @doc """

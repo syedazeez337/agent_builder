@@ -23,7 +23,7 @@ defmodule AB.Agent.Options do
   @limits [
     max_turns: {1, 48, 1_000},
     max_tokens: {1, 2_000_000, 100_000_000},
-    context_tokens: {1, 64_000, 128_000},
+    context_tokens: {1, 200_000, 1_000_000},
     wall_ms: {1, 900_000, 86_400_000},
     turn_timeout_ms: {1, 180_000, 600_000},
     max_output_tokens: {1, 32_768, 65_536},

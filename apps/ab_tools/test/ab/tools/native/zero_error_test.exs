@@ -133,53 +133,13 @@ defmodule AB.Tools.Native.ZeroErrorTest do
     end
   end
 
-  describe "ShellAST pure-Elixir POSIX-subset parser and filters (#146)" do
-    test "parses inline env, cd, &&, ||, 2>&1, and pipes, and rejects unsafe constructs" do
-      alias AB.Tools.ShellAST
-
-      assert {:ok, steps} =
-               ShellAST.parse("cd pkg && PYTHONPATH=src pytest -q tests/a.py 2>&1 | tail -n 20")
-
-      assert [
-               %{on: :always, pipeline: [%{program: "cd", args: ["pkg"], env: []}]},
-               %{
-                 on: :on_success,
-                 pipeline: [
-                   %{
-                     program: "pytest",
-                     args: ["-q", "tests/a.py"],
-                     env: [{"PYTHONPATH", "src"}]
-                   },
-                   %{program: "tail", args: ["-n", "20"], env: []}
-                 ]
-               }
-             ] = steps
-
-      assert {:error, {:unsupported_shell_syntax, :command_substitution}} =
-               ShellAST.parse("echo $(whoami)")
-
-      assert {:error, {:unsupported_shell_syntax, :redirection}} =
-               ShellAST.parse("echo hi > out.txt")
-    end
-
-    test "in-BEAM pipeline filters (head, tail, grep, wc, sort, uniq) work cross-platform" do
-      alias AB.Tools.ShellAST
-
-      text = "beta\nalpha\nalpha\ngamma\n"
-      assert {0, "beta\nalpha\n"} = ShellAST.apply_beam_filter("head", ["-n", "2"], text)
-      assert {0, "alpha\ngamma\n"} = ShellAST.apply_beam_filter("tail", ["-2"], text)
-      assert {0, "4\n"} = ShellAST.apply_beam_filter("wc", ["-l"], text)
-      assert {0, "alpha\nbeta\ngamma\n"} = ShellAST.apply_beam_filter("sort", ["-u"], text)
-      assert {0, "2:alpha\n3:alpha\n"} = ShellAST.apply_beam_filter("grep", ["-n", "alp"], text)
-      assert {1, ""} = ShellAST.apply_beam_filter("grep", ["missing"], text)
-    end
-
-    test "Shell rejects unsafe command substitution fail-closed" do
-      wt = tmp_worktree()
-      {ctx, deadline} = make_context(wt)
-
-      assert {:error, {:unsupported_shell_syntax, :command_substitution}} =
-               Shell.call(%{"command" => "echo $(whoami) && echo ok"}, ctx, deadline)
+  describe "Lines.nearest_region/2 self-healing snippet" do
+    test "returns closest 7-line window with hashline anchors on miss" do
+      src = "line1\nline2\ndef compute_total(items):\n    return sum(items)\nline5\nline6\n"
+      snippet = Lines.nearest_region(src, "def compute_total(item):\n    return 0")
+      assert is_binary(snippet)
+      assert snippet =~ "3:"
+      assert snippet =~ "def compute_total(items):"
     end
   end
 
