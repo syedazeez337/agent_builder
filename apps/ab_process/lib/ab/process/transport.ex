@@ -290,7 +290,7 @@ defmodule AB.Process.Transport do
   end
 
   def outcome(path, :recorded) do
-    with {:ok, receipt} <- Files.read(path <> ".done") do
+    with {:ok, receipt} <- Files.read(path <> ".done", retries: 0) do
       if byte_size(receipt) <= 32 and
            Regex.match?(~r/\A(?:clean|spawn_failed|not_launched|exit [0-9]+)\n\z/, receipt) do
         remove_receipt(path)

@@ -80,14 +80,36 @@ defmodule AB.Factory do
                 issue.phase not in [:merged, :failed, :held_for_owner]
             end)
 
-          each(eligible, fn issue ->
-            case Issue.run(ctx, issue.id) do
-              {:ok, next} -> {:ok, summarize(next)}
-              {:error, reason} -> {:ok, Map.put(issue, :error, dispatch_error(reason))}
-            end
-          end)
+          if ctx.concurrency == 1 do
+            each(eligible, fn issue ->
+              {:ok, run_one_issue(ctx, issue)}
+            end)
+          else
+            results =
+              Task.Supervisor.async_stream_nolink(
+                AB.Factory.DispatchTasks,
+                eligible,
+                fn issue -> run_one_issue(ctx, issue) end,
+                max_concurrency: ctx.concurrency,
+                ordered: true,
+                timeout: :infinity
+              )
+              |> Enum.map(fn
+                {:ok, item} -> item
+                {:exit, reason} -> %{error: dispatch_error(reason)}
+              end)
+
+            {:ok, results}
+          end
         end
       end)
+    end
+  end
+
+  defp run_one_issue(ctx, issue) do
+    case Issue.run(ctx, issue.id) do
+      {:ok, next} -> summarize(next)
+      {:error, reason} -> Map.put(issue, :error, dispatch_error(reason))
     end
   end
 

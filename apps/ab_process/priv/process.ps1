@@ -160,6 +160,7 @@ function Get-JobApi {
     $defs = @(
         @('CreateJobObjectW', [IntPtr], [Type[]]@([IntPtr], [IntPtr])),
         @('SetInformationJobObject', [bool], [Type[]]@([IntPtr], [int], [IntPtr], [uint32])),
+        @('QueryInformationJobObject', [bool], [Type[]]@([IntPtr], [int], [IntPtr], [uint32], [IntPtr])),
         @('AssignProcessToJobObject', [bool], [Type[]]@([IntPtr], [IntPtr])),
         @('CloseHandle', [bool], [Type[]]@([IntPtr]))
     )
@@ -243,6 +244,24 @@ function Release-LaunchJob([IntPtr]$jobHandle) {
     $api = Get-JobApi
     if (!(Set-JobLimits $jobHandle 0)) { throw 'SetInformationJobObject clear failed' }
     [void]$api::CloseHandle($jobHandle)
+}
+
+function Get-JobActiveProcesses([IntPtr]$jobHandle) {
+    if ($jobHandle -eq [IntPtr]::Zero) { return -1 }
+    $api = Get-JobApi
+    # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) is 48 bytes; ActiveProcesses sits at offset 40.
+    $size = 48
+    $buf = [Runtime.InteropServices.Marshal]::AllocHGlobal($size)
+    try {
+        $zeros = [byte[]]::new($size)
+        [Runtime.InteropServices.Marshal]::Copy($zeros, 0, $buf, $size)
+        if ($api::QueryInformationJobObject($jobHandle, 1, $buf, [uint32]$size, [IntPtr]::Zero)) {
+            return [Runtime.InteropServices.Marshal]::ReadInt32($buf, 40)
+        }
+        return -1
+    } finally {
+        [Runtime.InteropServices.Marshal]::FreeHGlobal($buf)
+    }
 }
 
 function Test-HelperDead($record) {
@@ -1161,7 +1180,12 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
             }
         }
         if (!$swept -and $child.HasExited) {
-            if (!(Stop-RemainingChildren $child)) { exit 125 }
+            # Fast path (#69): if the launch Job Object reports exactly 1 active
+            # process (this worker itself), zero descendants remain and we skip WMI.
+            $activeProcs = Get-JobActiveProcesses $script:activeLaunchJob
+            if ($activeProcs -ne 1) {
+                if (!(Stop-RemainingChildren $child)) { exit 125 }
+            }
             $swept = $true
         }
         if ($write -and $write.IsCompleted) {
@@ -1209,7 +1233,7 @@ function Wait-Pump($controlRead, $inputCopy, $write, $reads) {
         foreach ($read in $reads) { if ($read) { $active += $read } }
     }
     # The timeout also checks for a process exit if descendants hold the pipes.
-    return [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$active, 100)
+    return [Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]$active, 15)
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }

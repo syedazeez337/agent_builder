@@ -50,7 +50,8 @@ defmodule AB.Factory.Workflow do
 
     with {:ok, output} <- Exec.git(ctx.checkout, args, max_output: 32_768),
          {:ok, root} <- workspace_parent(output) do
-      Workspace.open(ctx.checkout, Path.join(root, "workspace"))
+      ws_opts = if Map.get(ctx, :concurrency, 1) > 1, do: [lock_wait_ms: 15_000], else: []
+      Workspace.open(ctx.checkout, Path.join(root, "workspace"), ws_opts)
     end
   end
 
