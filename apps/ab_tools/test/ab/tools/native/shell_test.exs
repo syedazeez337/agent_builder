@@ -325,24 +325,27 @@ defmodule AB.Tools.Native.ShellTest do
     assert data["output"] == "after-silence"
   end
 
-  test "interrupted child proves it started and leaves effect unknown in the journal", %{
-    root: root,
-    reg: reg,
-    task_sup: task_sup,
-    journal: journal,
-    bound: bound,
-    context: context
-  } do
+  test "per-command timeout with confirmed cleanup returns recoverable error with redacted partial output",
+       %{
+         root: root,
+         reg: reg,
+         task_sup: task_sup,
+         journal: journal,
+         bound: bound,
+         context: context
+       } do
     sentinel = Path.join(root, "child_started.txt")
 
     eval = ~S"""
     ok = file:write_file("child_started.txt", <<"started">>),
+    Tok = lists:concat(["ghp_", "0123456789abcdef0123456789abcdef"]),
+    io:format("partial-before-timeout ~s~n", [Tok]),
     timer:sleep(60000).
     """
 
     started_ms = System.monotonic_time(:millisecond)
 
-    assert {:error, {:unknown_effect, _intent_id}} =
+    assert {:error, {:tool_failed, %Untrusted{content: err}, _intent_id}} =
              Tools.dispatch(
                bound,
                "shell",
@@ -361,7 +364,120 @@ defmodule AB.Tools.Native.ShellTest do
     elapsed_ms = System.monotonic_time(:millisecond) - started_ms
     assert elapsed_ms >= 2_000
     assert File.read!(sentinel) == "started"
+    assert err["error"] == "command_timeout"
+    assert err["timeout_ms"] == 2_500
+    assert err["cleanup_confirmed"] == true
+    assert err["output"] =~ "partial-before-timeout"
+    assert err["output"] =~ "[REDACTED]"
+    refute err["output"] =~ "ghp_0123456789abcdef"
+    assert {:ok, []} = Journal.list_unresolved(journal, 0, 10, 5_000)
+  end
+
+  test "run deadline timeout interrupts dispatch and leaves effect unknown in the journal", %{
+    root: root,
+    reg: reg,
+    task_sup: task_sup,
+    journal: journal,
+    bound: bound,
+    context: context
+  } do
+    sentinel = Path.join(root, "deadline_started.txt")
+
+    eval = ~S"""
+    ok = file:write_file("deadline_started.txt", <<"started">>),
+    timer:sleep(60000).
+    """
+
+    assert {:error, {:interrupted, :timeout, _intent_id}} =
+             Tools.dispatch(
+               bound,
+               "shell",
+               %{
+                 "command" => "erl",
+                 "args" => ["-noshell", "-eval", eval],
+                 "cwd" => ".",
+                 "timeout_ms" => 30_000
+               },
+               context,
+               registry: reg,
+               task_supervisor: task_sup,
+               timeout_ms: 2_500
+             )
+
+    assert File.read!(sentinel) == "started"
     assert {:ok, [_unresolved_intent]} = Journal.list_unresolved(journal, 0, 10, 5_000)
+  end
+
+  test "then chain executes sequential argv steps, stops on non-zero exit, and blocks secrets upfront",
+       %{
+         root: root,
+         reg: reg,
+         task_sup: task_sup,
+         bound: bound,
+         context: context
+       } do
+    opts = [registry: reg, task_supervisor: task_sup, timeout_ms: 25_000]
+
+    assert {:ok, %Result{output: %Untrusted{content: data}}} =
+             Tools.dispatch(
+               bound,
+               "shell",
+               %{
+                 "command" => "erl",
+                 "args" => ["-noshell", "-eval", ~S|io:put_chars("step1"), init:stop().|],
+                 "cwd" => ".",
+                 "timeout_ms" => 20_000,
+                 "then" => [
+                   %{
+                     "command" => "erl",
+                     "args" => ["-noshell", "-eval", ~S|io:put_chars("step2"), halt(3).|]
+                   },
+                   %{
+                     "command" => "erl",
+                     "args" => [
+                       "-noshell",
+                       "-eval",
+                       ~S|file:write_file("should_not_run.txt", <<"x">>), init:stop().|
+                     ]
+                   }
+                 ]
+               },
+               context,
+               opts
+             )
+
+    assert data["exit_code"] == 3
+    assert data["steps_completed"] == 2
+    assert data["steps_total"] == 3
+    assert data["output"] =~ "step1"
+    assert data["output"] =~ "step2"
+    refute File.exists?(Path.join(root, "should_not_run.txt"))
+
+    # Credential in a follow-up step is rejected before step 1 runs.
+    assert {:error, {:tool_failed, %Untrusted{content: :credential_in_input}, _}} =
+             Tools.dispatch(
+               bound,
+               "shell",
+               %{
+                 "command" => "erl",
+                 "args" => [
+                   "-noshell",
+                   "-eval",
+                   ~S|file:write_file("step1_ran.txt", <<"x">>), init:stop().|
+                 ],
+                 "cwd" => ".",
+                 "then" => [
+                   %{
+                     "command" => "erl",
+                     "args" => ["-noshell", "-eval", "super-secret-model-key-987654321"]
+                   }
+                 ]
+               },
+               context,
+               opts
+             )
+
+    refute File.exists?(Path.join(root, "step1_ran.txt"))
   end
 
   test "policy refuses shell tool for roles without :shell effect and rejects out-of-scope cwd",

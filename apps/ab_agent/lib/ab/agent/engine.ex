@@ -6,7 +6,7 @@ defmodule AB.Agent.Engine do
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
 
-  @tools [
+  @native_tools [
     AB.Tools.Native.ReadFile,
     AB.Tools.Native.Search,
     AB.Tools.Native.EditFile,
@@ -15,7 +15,23 @@ defmodule AB.Agent.Engine do
     AB.Agent.Tools.Write,
     AB.Agent.Tools.List
   ]
-  @tool_names Enum.map(@tools, & &1.name())
+  @docker_native_tools [
+    AB.Agent.Tools.DockerNative.ReadFile,
+    AB.Agent.Tools.DockerNative.Search,
+    AB.Agent.Tools.DockerNative.EditFile,
+    AB.Agent.Tools.DockerNative.CreateFile,
+    AB.Agent.Tools.DockerNative.Shell,
+    AB.Agent.Tools.DockerNative.Write,
+    AB.Agent.Tools.DockerNative.List
+  ]
+  @freehand_tools [
+    AB.Agent.Tools.FreehandExec
+  ]
+  @read_only_tool_names MapSet.new(["read_file", "search", "list_files"])
+  @max_parallel_reads 8
+  @max_incomplete_retries 2
+  @dispatch_max_output_bytes 512 * 1024
+  @max_transcript_bytes 2 * 1024 * 1024
   @reasons %{
     completed: {:completed, "The model finished."},
     cancelled: {:cancelled, "The operator cancelled the run."},
@@ -140,7 +156,16 @@ defmodule AB.Agent.Engine do
   end
 
   def result(snapshot, reason) do
-    {status, report} = Map.fetch!(@reasons, reason)
+    {status, base_report} = Map.fetch!(@reasons, reason)
+
+    report =
+      case snapshot["hold_detail"] do
+        detail when is_binary(detail) and detail != "" and reason == :tool_outcome_unknown ->
+          base_report <> " (" <> detail <> ")"
+
+        _ ->
+          base_report
+      end
 
     %Result{
       status: status,
@@ -148,6 +173,8 @@ defmodule AB.Agent.Engine do
       report: report,
       turns: snapshot["turns"] || 0,
       tokens: snapshot["tokens"] || 0,
+      input_tokens: snapshot["input_tokens"] || 0,
+      cache_read_tokens: snapshot["cache_read_tokens"] || 0,
       cost_nano_usd: snapshot["cost"],
       target: snapshot["target"]
     }
@@ -160,6 +187,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp model(store, snapshot, runtime, deadline, kind) do
+    snapshot = maybe_reload_transcript(store, snapshot)
     operation = if kind == :compact, do: "model_compaction", else: "model_turn"
 
     with {:ok, context} <- context(store, snapshot, runtime),
@@ -171,7 +199,7 @@ defmodule AB.Agent.Engine do
       if timeout == 0 do
         record_model(store, intent, :failed, finish(snapshot, :deadline))
       else
-        max_output = snapshot["limits"]["max_output_tokens"] || 16_384
+        max_output = snapshot["limits"]["max_output_tokens"] || 32_768
 
         request = %Request{
           model: snapshot["model"],
@@ -182,7 +210,13 @@ defmodule AB.Agent.Engine do
 
         outcome =
           with {:ok, adapter, options} <-
-                 Options.provider(snapshot, runtime, timeout, event_callback(runtime)) do
+                 Options.provider(
+                   snapshot,
+                   runtime,
+                   timeout,
+                   event_callback(runtime),
+                   store.run.id
+                 ) do
             adapter.turn(request, options)
           end
 
@@ -210,6 +244,7 @@ defmodule AB.Agent.Engine do
       |> account(response, request)
       |> Map.put("target", target)
       |> apply_response(response, secrets, kind)
+      |> maybe_write_transcript(store)
 
     with {:ok, _, _, _} = checkpoint <- record_model(store, intent, :succeeded, updated, target) do
       emit(runtime, {:model_finished, target})
@@ -248,19 +283,25 @@ defmodule AB.Agent.Engine do
   end
 
   defp account(snapshot, response, request) do
-    {tokens, cost} =
+    {tokens, cost, in_tok, cache_tok} =
       case response.usage do
         %Usage{} = usage ->
-          {usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
-             usage.cache_write_tokens, usage.cost_nano_usd}
+          total =
+            usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
+              usage.cache_write_tokens
+
+          {total, usage_cost_nano_usd(usage), usage.input_tokens + usage.cache_read_tokens,
+           usage.cache_read_tokens}
 
         nil ->
-          {estimate([wire(request.messages), response.content]), nil}
+          {estimate([wire(request.messages), response.content]), nil, 0, 0}
       end
 
     snapshot
     |> Map.update!("turns", &(&1 + 1))
     |> Map.update!("tokens", &(&1 + tokens))
+    |> Map.update("input_tokens", in_tok, &(&1 + in_tok))
+    |> Map.update("cache_read_tokens", cache_tok, &(&1 + cache_tok))
     |> Map.update!("cost", fn total ->
       if is_integer(total) and is_integer(cost), do: total + cost
     end)
@@ -269,7 +310,7 @@ defmodule AB.Agent.Engine do
   defp apply_response(snapshot, response, secrets, kind) do
     content = Redact.redact(response.content, secrets)
     stop = response.stop_reason
-    calls = Enum.filter(content, &is_map/1)
+    calls = Enum.filter(content, &(is_map(&1) and Map.has_key?(&1, "tool")))
 
     cond do
       snapshot["limits"]["max_cost_nano_usd"] && is_nil(snapshot["cost"]) ->
@@ -282,24 +323,79 @@ defmodule AB.Agent.Engine do
           snapshot["cost"] > snapshot["limits"]["max_cost_nano_usd"] ->
         finish(snapshot, :cost_budget)
 
-      estimate(content) > 32_768 ->
+      estimate(content) > response_token_limit(snapshot) ->
         finish(snapshot, :context_too_large)
 
       kind == :compact ->
         apply_summary(snapshot, stop, content)
 
-      stop == :tool_use and calls != [] and length(calls) <= 16 ->
+      stop in [:tool_use, :end_turn, :stop_sequence] and calls != [] and length(calls) <= 16 ->
         snapshot
+        |> Map.put("incomplete_retries", 0)
         |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
         |> Map.put("pending", calls)
 
-      stop in [:end_turn, :stop_sequence] and calls == [] ->
+      stop in [:end_turn, :stop_sequence] and calls == [] and non_empty_content?(content) ->
         snapshot
+        |> Map.put("incomplete_retries", 0)
         |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
         |> finish(:completed)
 
       true ->
-        finish(snapshot, :incomplete_turn)
+        recover_incomplete_turn(snapshot, stop, content, calls)
+    end
+  end
+
+  defp response_token_limit(snapshot) do
+    max_output = get_in(snapshot, ["limits", "max_output_tokens"]) || 32_768
+    max(32_768, min(max_output * 2, 131_072))
+  end
+
+  defp non_empty_content?(content) when is_list(content) do
+    Enum.any?(content, fn
+      text when is_binary(text) -> String.trim(text) != ""
+      %{"reasoning" => r} when is_binary(r) -> String.trim(r) != ""
+      _ -> false
+    end)
+  end
+
+  defp non_empty_content?(_), do: false
+
+  defp recover_incomplete_turn(snapshot, stop, content, calls) do
+    retries = snapshot["incomplete_retries"] || 0
+
+    if retries < @max_incomplete_retries and length(calls) <= 16 do
+      # Never retain unexecuted tool_calls in history without matching tool_results.
+      kept =
+        Enum.reject(content, fn item -> is_map(item) and Map.has_key?(item, "tool") end)
+
+      nudge =
+        if stop == :max_tokens do
+          "Your previous response hit the output token limit before finishing. " <>
+            "Be concise, keep reasoning brief, and immediately issue your next tool call or final answer."
+        else
+          "Your previous response was incomplete. " <>
+            "Continue concisely and issue your next tool call or final answer."
+        end
+
+      group =
+        if non_empty_content?(kept) do
+          [["assistant", kept], ["user", nudge]]
+        else
+          [["user", nudge]]
+        end
+
+      :telemetry.execute(
+        [:ab, :agent, :incomplete_turn_retry],
+        %{count: 1, attempt: retries + 1},
+        %{stop_reason: stop}
+      )
+
+      snapshot
+      |> Map.put("incomplete_retries", retries + 1)
+      |> Map.update!("groups", &(&1 ++ [group]))
+    else
+      finish(snapshot, :incomplete_turn)
     end
   end
 
@@ -409,8 +505,12 @@ defmodule AB.Agent.Engine do
     end
   end
 
+  defp active_native_tools do
+    if AB.Agent.Tools.DockerNative.enabled?(), do: @docker_native_tools, else: @native_tools
+  end
+
   defp register_tools do
-    Enum.reduce_while(@tools, :ok, fn module, :ok ->
+    Enum.reduce_while(active_native_tools() ++ @freehand_tools, :ok, fn module, :ok ->
       case Registry.fetch(module.name()) do
         {:ok, %{module: ^module}} ->
           {:cont, :ok}
@@ -440,6 +540,94 @@ defmodule AB.Agent.Engine do
   end
 
   defp run_tool(store, snapshot, seq, runtime, deadline) do
+    pending = snapshot["pending"]
+
+    {read_batch, _rest} =
+      Enum.split_while(pending, &MapSet.member?(@read_only_tool_names, &1["tool"]))
+
+    if length(read_batch) >= 2 do
+      run_parallel_reads(store, snapshot, read_batch, runtime, deadline)
+    else
+      run_single_tool(store, snapshot, seq, runtime, deadline)
+    end
+  end
+
+  defp run_parallel_reads(store, snapshot, read_batch, runtime, deadline) do
+    with {:ok, context} <- context(store, snapshot, runtime),
+         :ok <- register_tools(),
+         remaining when remaining > 0 <- Clock.remaining(runtime.clock, deadline) do
+      results =
+        AB.Agent.Tasks
+        |> Task.Supervisor.async_stream_nolink(
+          read_batch,
+          fn call ->
+            {call, execute_read_only(call["tool"], call["arguments"], context, deadline)}
+          end,
+          max_concurrency: @max_parallel_reads,
+          ordered: true,
+          timeout: remaining + 5_000,
+          on_timeout: :kill_task
+        )
+        |> Enum.zip(read_batch)
+        |> Enum.map(fn
+          {{:ok, {call, {:ok, output}}}, _} ->
+            emit(runtime, {:tool_finished, call["tool"]})
+            format_live_output(output, spillover_opts(store, call["id"]))
+
+          {{:ok, {call, {:error, {:tool_failed, err}}}}, _} ->
+            emit(runtime, {:tool_finished, call["tool"]})
+            format_live_error(err)
+
+          {{:ok, {_call, {:error, reason}}}, _} ->
+            format_rejection(reason)
+
+          {{:exit, reason}, _call} ->
+            format_rejection({:tool_crashed, reason})
+        end)
+
+      updated =
+        Enum.reduce(results, snapshot, fn text, acc ->
+          add_tool_result(acc, text, runtime.clock)
+        end)
+        |> maybe_write_transcript(store)
+
+      save(store, updated)
+    else
+      remaining when is_integer(remaining) -> save(store, finish(snapshot, :deadline))
+      error -> error
+    end
+  end
+
+  defp execute_read_only(tool_name, raw_args, %Context{} = context, deadline) do
+    with {:ok, %AB.Tools.Tool.Entry{} = entry} <- Registry.fetch(tool_name),
+         :ok <- AB.Data.Schema.validate(entry.input_schema, raw_args),
+         {:ok, authorized} <-
+           Policy.authorize_input(context.actor, entry, raw_args, context.worktree) do
+      case entry.module.call(authorized, context, deadline) do
+        {:ok, output} ->
+          redacted = Redact.redact(output, Options.secrets())
+
+          wrapped =
+            if entry.untrusted_output?,
+              do: Untrusted.wrap(redacted, entry.name),
+              else: redacted
+
+          {:ok, wrapped}
+
+        {:error, reason} ->
+          redacted = Redact.redact(reason, Options.secrets())
+
+          wrapped =
+            if entry.untrusted_output?,
+              do: Untrusted.wrap(redacted, entry.name),
+              else: redacted
+
+          {:error, {:tool_failed, wrapped}}
+      end
+    end
+  end
+
+  defp run_single_tool(store, snapshot, seq, runtime, deadline) do
     [call | _] = snapshot["pending"]
 
     with {:ok, context} <- context(store, snapshot, runtime),
@@ -447,7 +635,8 @@ defmodule AB.Agent.Engine do
          true <- Clock.remaining(runtime.clock, deadline) > 0 do
       result =
         AB.Tools.dispatch({store.journal, store.run}, call["tool"], call["arguments"], context,
-          deadline: deadline
+          deadline: deadline,
+          max_output_bytes: @dispatch_max_output_bytes
         )
 
       case result do
@@ -456,7 +645,7 @@ defmodule AB.Agent.Engine do
       end
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
-        recover_tool(store, snapshot, projection, result)
+        recover_tool(store, snapshot, projection, result, call, runtime.clock)
       end
     else
       false -> save(store, finish(snapshot, :deadline))
@@ -464,11 +653,22 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp recover_tool(store, snapshot, %{intent: nil}, result) do
+  defp recover_tool(store, snapshot, %{intent: nil}, result, _call, clock) do
     case result do
-      {:error, {:journal_error, _}} -> {:error, :journal_unavailable}
-      {:error, reason} -> save(store, add_tool_result(snapshot, format_rejection(reason)))
-      _ -> save(store, add_tool_result(snapshot, "Tool rejected."))
+      {:error, {:journal_error, _}} ->
+        {:error, :journal_unavailable}
+
+      {:error, reason} ->
+        snapshot
+        |> add_tool_result(format_rejection(reason), clock)
+        |> maybe_write_transcript(store)
+        |> then(&save(store, &1))
+
+      _ ->
+        snapshot
+        |> add_tool_result("Tool rejected.", clock)
+        |> maybe_write_transcript(store)
+        |> then(&save(store, &1))
     end
   end
 
@@ -476,43 +676,327 @@ defmodule AB.Agent.Engine do
          store,
          snapshot,
          %{outcome: %{status: :succeeded}},
-         {:ok, %AB.Tools.Result{output: output}}
+         {:ok, %AB.Tools.Result{output: output}},
+         call,
+         clock
        ) do
-    save(store, add_tool_result(snapshot, format_live_output(output)))
+    text = format_live_output(output, spillover_opts(store, call["id"]))
+
+    snapshot
+    |> add_tool_result(text, clock)
+    |> maybe_write_transcript(store)
+    |> then(&save(store, &1))
   end
 
   defp recover_tool(
          store,
          snapshot,
          %{outcome: %{status: :failed}},
-         {:error, {:tool_failed, err, _}}
+         {:error, {:tool_failed, err, _}},
+         _call,
+         clock
        ) do
-    save(store, add_tool_result(snapshot, format_live_error(err)))
+    snapshot
+    |> add_tool_result(format_live_error(err), clock)
+    |> maybe_write_transcript(store)
+    |> then(&save(store, &1))
   end
 
-  defp recover_tool(store, snapshot, projection, _),
-    do: restore(store, snapshot, projection, false)
+  defp recover_tool(store, snapshot, projection, result, call, clock) do
+    if MapSet.member?(@read_only_tool_names, call["tool"]) and recoverable_read_error?(result) do
+      _ = Store.hold_pending(store)
 
-  defp add_tool_result(snapshot, text) do
+      snapshot
+      |> add_tool_result(format_read_interruption(call["tool"], result), clock)
+      |> maybe_write_transcript(store)
+      |> then(&save(store, &1))
+    else
+      snapshot =
+        case hold_detail(call, result) do
+          nil -> snapshot
+          detail -> Map.put(snapshot, "hold_detail", detail)
+        end
+
+      restore(store, snapshot, projection, false)
+    end
+  end
+
+  defp recoverable_read_error?({:error, {:unknown_effect, _}}), do: true
+  defp recoverable_read_error?({:error, {:interrupted, _, _}}), do: true
+  defp recoverable_read_error?(_), do: false
+
+  defp format_read_interruption(tool, {:error, {:unknown_effect, _}}),
+    do:
+      "Tool error: #{tool} did not complete (output limit or timeout). Narrow the path, range, or query."
+
+  defp format_read_interruption(tool, {:error, {:interrupted, class, _}}),
+    do: "Tool error: #{tool} was interrupted (#{class}). Narrow the path, range, or query."
+
+  defp hold_detail(%{"tool" => tool}, {:error, {:unknown_effect, _intent_id}}),
+    do: "#{tool}: unknown_effect"
+
+  defp hold_detail(%{"tool" => tool}, {:error, {:interrupted, class, _intent_id}}),
+    do: "#{tool}: interrupted (#{class})"
+
+  defp hold_detail(_, _), do: nil
+
+  defp add_tool_result(snapshot, text, clock \\ nil) do
     [call | pending] = snapshot["pending"]
-    message = ["tool_result", call["id"], text]
+
+    final_text =
+      if pending == [],
+        do: text <> "\n" <> turn_meter(snapshot, clock),
+        else: text
+
+    message = ["tool_result", call["id"], final_text]
 
     snapshot
     |> Map.put("pending", pending)
     |> Map.update!("groups", &List.update_at(&1, -1, fn group -> group ++ [message] end))
   end
 
-  defp format_live_output(%Untrusted{} = envelope) do
-    text =
-      if is_binary(envelope.content),
-        do: envelope.content,
-        else: JSON.encode!(envelope.content)
+  defp usage_cost_nano_usd(%Usage{cost_nano_usd: cost}) when is_integer(cost), do: cost
 
+  defp usage_cost_nano_usd(%Usage{provider_reported_cost: cost})
+       when is_number(cost) and cost >= 0 do
+    round(cost * 1_000_000_000)
+  end
+
+  defp usage_cost_nano_usd(_), do: nil
+
+  defp turn_meter(snapshot, clock) do
+    turns = snapshot["turns"] || 0
+    max_turns = get_in(snapshot, ["limits", "max_turns"]) || 0
+    ctx_limit = get_in(snapshot, ["limits", "context_tokens"]) || 0
+    ctx_est = estimate([snapshot["base"], snapshot["summary"], snapshot["groups"]])
+    tokens = snapshot["tokens"] || 0
+
+    cache_part =
+      case {snapshot["input_tokens"], snapshot["cache_read_tokens"]} do
+        {inp, cached} when is_integer(inp) and inp > 0 and is_integer(cached) and cached > 0 ->
+          " | cache #{div(cached * 100, inp)}%"
+
+        _ ->
+          ""
+      end
+
+    cost_part =
+      case snapshot["cost"] do
+        c when is_integer(c) and c > 0 ->
+          " | cost $" <> :erlang.float_to_binary(c / 1_000_000_000, decimals: 4)
+
+        _ ->
+          ""
+      end
+
+    elapsed_part =
+      case {clock, snapshot["started_at_ms"]} do
+        {clk, start} when not is_nil(clk) and is_integer(start) ->
+          secs = max(div(Clock.system_time(clk) - start, 1_000), 0)
+          " | #{secs}s"
+
+        _ ->
+          ""
+      end
+
+    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}]"
+  end
+
+  defp format_k(n) when is_integer(n) and n >= 1_000,
+    do: "#{Float.round(n / 1_000, 1)}k"
+
+  defp format_k(n) when is_integer(n), do: Integer.to_string(n)
+  defp format_k(_), do: "0"
+
+  defp spillover_opts(store, call_id) do
+    dir = Path.join([Path.dirname(Path.dirname(store.log_path)), "outputs", store.run.id])
+    safe_id = String.replace(to_string(call_id || "call"), ~r/[^A-Za-z0-9._-]/, "_")
+    %{spillover_path: Path.join(dir, safe_id <> ".txt")}
+  end
+
+  defp format_live_output(%Untrusted{} = envelope, opts) do
+    text = format_tool_payload(envelope.content, opts)
     Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
   end
 
-  defp format_live_output(output) when is_binary(output), do: output
-  defp format_live_output(output), do: JSON.encode!(output)
+  defp format_live_output(output, opts), do: format_tool_payload(output, opts)
+
+  defp format_tool_payload(output, opts \\ %{})
+
+  defp format_tool_payload(output, opts) when is_binary(output),
+    do: middle_truncate(output, 16_000, 8_000, 6_000, nil, opts)
+
+  defp format_tool_payload(
+         %{
+           "path" => path,
+           "snapshot" => snapshot,
+           "content" => content,
+           "start_line" => start_line,
+           "end_line" => end_line,
+           "total_lines" => total_lines
+         },
+         opts
+       )
+       when is_binary(path) and is_binary(snapshot) and is_binary(content) do
+    body =
+      middle_truncate(
+        content,
+        10_000,
+        5_000,
+        4_000,
+        "use start_line/end_line to read specific lines",
+        opts
+      )
+
+    "path: #{path} (lines #{start_line}-#{end_line}/#{total_lines}, snapshot: #{snapshot})\n" <>
+      body
+  end
+
+  defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
+       when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
+    body = middle_truncate(output, 8_192, 3_500, 4_000, nil, opts)
+    "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
+  end
+
+  defp format_tool_payload(%{"matches" => matches} = map, opts) when is_list(matches) do
+    lines =
+      Enum.map(matches, fn
+        %{"path" => p, "line" => l, "text" => t} -> "#{p}:#{l}: #{t}"
+        other -> JSON.encode!(other)
+      end)
+
+    truncated_note = if Map.get(map, "truncated"), do: "\n[search truncated]", else: ""
+    text = Enum.join(lines, "\n") <> truncated_note
+    middle_truncate(text, 12_000, 6_000, 4_000, nil, opts)
+  end
+
+  defp format_tool_payload(output, opts),
+    do: output |> JSON.encode!() |> middle_truncate(16_000, 8_000, 6_000, nil, opts)
+
+  defp middle_truncate(text, max_bytes, head_bytes, tail_bytes, hint, opts)
+
+  defp middle_truncate(text, max_bytes, _head_bytes, _tail_bytes, _hint, _opts)
+       when byte_size(text) <= max_bytes do
+    text
+  end
+
+  defp middle_truncate(text, _max_bytes, head_bytes, tail_bytes, hint, opts) do
+    omitted = byte_size(text) - head_bytes - tail_bytes
+    head = utf8_prefix(text, head_bytes)
+    tail = utf8_suffix(text, tail_bytes)
+    spill = maybe_write_spillover(text, opts)
+
+    extras =
+      [hint, spill]
+      |> Enum.reject(&is_nil/1)
+      |> case do
+        [] -> ""
+        parts -> "; " <> Enum.join(parts, "; ")
+      end
+
+    head <> "\n...[truncated #{omitted} bytes#{extras}]...\n" <> tail
+  end
+
+  defp maybe_write_spillover(text, %{spillover_path: path}) when is_binary(path) do
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(path, text) do
+      "full output saved to #{path}"
+    else
+      _ -> nil
+    end
+  end
+
+  defp maybe_write_spillover(_, _), do: nil
+
+  defp transcript_path(store) do
+    Path.join([
+      Path.dirname(Path.dirname(store.log_path)),
+      "transcripts",
+      store.run.id <> ".json"
+    ])
+  end
+
+  defp maybe_write_transcript(%{"editable_context" => true} = snapshot, store) do
+    path = transcript_path(store)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         {:ok, encoded} <- AB.Data.JSON.encode_to_iodata(snapshot["groups"]),
+         bin = IO.iodata_to_binary(encoded),
+         :ok <- File.write(path, bin) do
+      sha = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower)
+      snapshot |> Map.put("transcript_path", path) |> Map.put("transcript_sha", sha)
+    else
+      _ -> snapshot
+    end
+  end
+
+  defp maybe_write_transcript(snapshot, _store), do: snapshot
+
+  defp maybe_reload_transcript(store, %{"editable_context" => true} = snapshot) do
+    path = snapshot["transcript_path"] || transcript_path(store)
+
+    with {:ok, stat} <- File.stat(path),
+         true <- stat.size > 0 and stat.size <= @max_transcript_bytes,
+         {:ok, bin} <- File.read(path),
+         sha = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower),
+         true <- sha != snapshot["transcript_sha"],
+         {:ok, groups} <- JSON.decode(bin),
+         true <- valid_groups?(groups) do
+      redacted = Redact.redact(groups, Options.secrets())
+      snapshot |> Map.put("groups", redacted) |> Map.put("transcript_sha", sha)
+    else
+      _ -> snapshot
+    end
+  end
+
+  defp maybe_reload_transcript(_store, snapshot), do: snapshot
+
+  defp valid_groups?(groups) when is_list(groups) do
+    Enum.all?(groups, fn group ->
+      is_list(group) and
+        Enum.all?(group, fn
+          ["user", text] when is_binary(text) -> true
+          ["user", parts] when is_list(parts) and parts != [] -> true
+          ["system", text] -> is_binary(text)
+          ["assistant", content] -> is_list(content) and content != []
+          ["tool_result", id, text] -> is_binary(id) and id != "" and is_binary(text)
+          _ -> false
+        end)
+    end)
+  end
+
+  defp valid_groups?(_), do: false
+
+  defp utf8_prefix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+
+  defp utf8_prefix(bin, max_bytes) do
+    slice = binary_part(bin, 0, max_bytes)
+    trim_incomplete_utf8_tail(slice)
+  end
+
+  defp trim_incomplete_utf8_tail(bin) do
+    if String.valid?(bin) or byte_size(bin) == 0 do
+      bin
+    else
+      trim_incomplete_utf8_tail(binary_part(bin, 0, byte_size(bin) - 1))
+    end
+  end
+
+  defp utf8_suffix(bin, max_bytes) when byte_size(bin) <= max_bytes, do: bin
+
+  defp utf8_suffix(bin, max_bytes) do
+    start = byte_size(bin) - max_bytes
+    slice = binary_part(bin, start, max_bytes)
+    trim_incomplete_utf8_head(slice)
+  end
+
+  defp trim_incomplete_utf8_head(bin) do
+    if String.valid?(bin) or byte_size(bin) == 0 do
+      bin
+    else
+      trim_incomplete_utf8_head(binary_part(bin, 1, byte_size(bin) - 1))
+    end
+  end
 
   defp format_live_error(%Untrusted{} = envelope) do
     text = format_error_value(Redact.redact(envelope.content, Options.secrets()))
@@ -521,6 +1005,21 @@ defmodule AB.Agent.Engine do
 
   defp format_live_error(other) do
     "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()))
+  end
+
+  defp format_error_value(%{
+         "error" => "command_timeout",
+         "timeout_ms" => ms,
+         "output" => output
+       })
+       when is_integer(ms) and is_binary(output) do
+    body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
+
+    header =
+      "Command timed out after #{ms}ms (process terminated cleanly). " <>
+        "Adjust the command or pass a higher timeout_ms/timeout_s."
+
+    if body == "", do: header, else: header <> "\n" <> body
   end
 
   defp format_error_value(value) when is_binary(value), do: value
@@ -540,7 +1039,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp tool_text(%{status: :succeeded, details: %{"output" => output} = details}) do
-    text = if is_binary(output), do: output, else: JSON.encode!(output)
+    text = format_tool_payload(output)
 
     case details do
       %{"trust" => "untrusted", "source" => source, "nonce" => nonce} ->
@@ -566,14 +1065,27 @@ defmodule AB.Agent.Engine do
     "Tool error: " <> body
   end
 
+  defp tool_text(%{
+         status: :succeeded,
+         details: %{"output_truncated" => true} = details
+       }) do
+    tool = Map.get(details, "tool", "tool")
+    bytes = Map.get(details, "output_bytes", "unknown")
+
+    "Tool #{tool} succeeded, but its output (#{bytes} bytes) exceeded the transport limit. " <>
+      "Narrow the command, line range, or use output_mode/filter to inspect the relevant lines."
+  end
+
   defp tool_text(_), do: "Tool did not return a usable result."
 
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
+    tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: active_native_tools()
+    tool_names = Enum.map(tools, & &1.name())
 
     with {:ok, role} <-
            Policy.role(:worker,
-             allowed_tools: @tool_names,
+             allowed_tools: tool_names,
              allowed_effects: [:read, :write, :shell],
              path_scopes: [path]
            ),
@@ -593,6 +1105,7 @@ defmodule AB.Agent.Engine do
   defp event_callback(runtime) do
     fn
       {:text_delta, _} -> emit(runtime, {:provider, :text_delta})
+      {:reasoning_delta, _} -> emit(runtime, {:provider, :reasoning_delta})
       {:tool_input_delta, _, _} -> emit(runtime, {:provider, :tool_input_delta})
       {:gateway_rejected, _, _, _} = event -> emit(runtime, event)
       {kind, _} -> emit(runtime, {:provider, kind})

@@ -84,7 +84,7 @@ defmodule AB.Factory.Proof do
                format: :lines,
                cwd: cwd
              ) do
-        collect_output(job, timeout_ms, [])
+        collect_output(job, System.monotonic_time(:millisecond) + timeout_ms, [])
       else
         {:error, reason} -> {:error, "launch failed: #{inspect(reason)}"}
       end
@@ -155,21 +155,31 @@ defmodule AB.Factory.Proof do
     end
   end
 
-  defp collect_output(job, timeout_ms, acc) do
-    case AB.Process.next(job, timeout_ms) do
-      {:ok, {:line, line}} ->
-        collect_output(job, timeout_ms, [line | acc])
+  defp collect_output(job, deadline_ms, acc) do
+    remaining = max(deadline_ms - System.monotonic_time(:millisecond), 0)
 
-      {:ok, {:exit, code}} ->
-        {code, acc |> Enum.reverse() |> Enum.join("\n")}
+    if remaining == 0 do
+      _ = AB.Process.cancel(job)
+      {:timeout, acc |> Enum.reverse() |> Enum.join("\n")}
+    else
+      case AB.Process.next(job, min(remaining, 60_000)) do
+        {:ok, {:line, line}} ->
+          collect_output(job, deadline_ms, [line | acc])
 
-      {:error, :timeout} ->
-        _ = AB.Process.cancel(job)
-        {:timeout, acc |> Enum.reverse() |> Enum.join("\n")}
+        {:ok, {:exit, code}} ->
+          {code, acc |> Enum.reverse() |> Enum.join("\n")}
 
-      {:error, reason} ->
-        {:error,
-         (acc |> Enum.reverse() |> Enum.join("\n")) <> "\n[stream error: #{inspect(reason)}]"}
+        {:error, :receive_timeout} ->
+          collect_output(job, deadline_ms, acc)
+
+        {:error, :timeout} ->
+          _ = AB.Process.cancel(job)
+          {:timeout, acc |> Enum.reverse() |> Enum.join("\n")}
+
+        {:error, reason} ->
+          {:error,
+           (acc |> Enum.reverse() |> Enum.join("\n")) <> "\n[stream error: #{inspect(reason)}]"}
+      end
     end
   end
 end

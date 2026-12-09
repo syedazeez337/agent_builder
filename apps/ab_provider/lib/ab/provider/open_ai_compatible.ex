@@ -31,7 +31,8 @@ defmodule AB.Provider.OpenAICompatible do
        base_url: "https://openrouter.ai/api/v1",
        api_key_env: "OPENROUTER_API_KEY",
        model: model,
-       include_usage: true
+       include_usage: true,
+       send_session_id: true
      ]}
   end
 
@@ -55,6 +56,7 @@ defmodule AB.Provider.OpenAICompatible do
     if is_nil(key) or HTTP.valid_key?(key) do
       with {:ok, endpoint} <- endpoint(opts),
            {:ok, effort} <- effort(request, opts),
+           {:ok, session_headers} <- session_headers(endpoint, opts),
            include_usage when is_boolean(include_usage) <- Keyword.get(opts, :include_usage, true),
            max_tokens_field when max_tokens_field in ["max_tokens", "max_completion_tokens"] <-
              Keyword.get(opts, :max_tokens_field, "max_completion_tokens") do
@@ -76,6 +78,7 @@ defmodule AB.Provider.OpenAICompatible do
             else: Map.put(payload, "tools", Enum.map(request.tools, &tool/1))
 
         headers = [{"content-type", "application/json"}, {"accept", "text/event-stream"}]
+        headers = session_headers ++ headers
         headers = if key, do: [{"authorization", "Bearer " <> key} | headers], else: headers
 
         {:ok, [url: endpoint, headers: headers], Map.merge(payload, effort)}
@@ -108,6 +111,42 @@ defmodule AB.Provider.OpenAICompatible do
 
   defp chat_url(_), do: HTTP.invalid(:invalid_endpoint)
 
+  defp session_headers(endpoint, opts) do
+    case Keyword.get(opts, :session_id) do
+      nil ->
+        {:ok, []}
+
+      session_id when is_binary(session_id) ->
+        if valid_session_id?(session_id) do
+          if Keyword.get(opts, :send_session_id, false) or openrouter_endpoint?(endpoint),
+            do: {:ok, [{"x-session-id", session_id}]},
+            else: {:ok, []}
+        else
+          HTTP.invalid(:invalid_chat_options)
+        end
+
+      _ ->
+        HTTP.invalid(:invalid_chat_options)
+    end
+  end
+
+  defp valid_session_id?(id) do
+    byte_size(id) in 1..128 and not String.match?(id, ~r/[\x00-\x1F\x7F]/)
+  end
+
+  defp openrouter_endpoint?(endpoint) when is_binary(endpoint) do
+    case URI.new(endpoint) do
+      {:ok, %URI{host: host}} when is_binary(host) ->
+        down = String.downcase(host)
+        down == "openrouter.ai" or String.ends_with?(down, ".openrouter.ai")
+
+      _ ->
+        false
+    end
+  end
+
+  defp openrouter_endpoint?(_), do: false
+
   defp effort(%{reasoning_effort: nil}, _opts), do: {:ok, %{}}
 
   defp effort(request, opts) do
@@ -120,12 +159,21 @@ defmodule AB.Provider.OpenAICompatible do
   end
 
   defp message({:assistant, content}) do
-    {text, calls} = Enum.split_with(content, &is_binary/1)
+    {text, rest} = Enum.split_with(content, &is_binary/1)
+
+    {reasoning, calls} =
+      Enum.split_with(rest, fn item -> is_map(item) and Map.has_key?(item, "reasoning") end)
 
     message = %{
       "role" => "assistant",
       "content" => if(text == [], do: nil, else: Enum.join(text))
     }
+
+    message =
+      case reasoning do
+        [] -> message
+        blocks -> Map.put(message, "reasoning_content", Enum.map_join(blocks, & &1["reasoning"]))
+      end
 
     if calls == [] do
       message
@@ -136,6 +184,16 @@ defmodule AB.Provider.OpenAICompatible do
 
   defp message({:tool_result, id, text}),
     do: %{"role" => "tool", "tool_call_id" => id, "content" => text}
+
+  defp message({:user, parts}) when is_list(parts) do
+    encoded =
+      Enum.map(parts, fn
+        %{"image_url" => url} -> %{"type" => "image_url", "image_url" => %{"url" => url}}
+        text when is_binary(text) -> %{"type" => "text", "text" => text}
+      end)
+
+    %{"role" => "user", "content" => encoded}
+  end
 
   defp message({role, text}), do: %{"role" => Atom.to_string(role), "content" => text}
 
@@ -263,15 +321,21 @@ defmodule AB.Provider.OpenAICompatible do
   defp error_frame_has_output?(_), do: false
 
   defp text_events(delta) do
+    reasoning_ev =
+      case Map.get(delta, "reasoning_content") || Map.get(delta, "reasoning") do
+        r when is_binary(r) and r != "" -> [{:reasoning_delta, r}]
+        _ -> []
+      end
+
     case {Map.get(delta, "content"), Map.get(delta, "refusal")} do
       {text, refusal} when text in [nil, ""] and refusal in [nil, ""] ->
-        {:ok, [], false}
+        {:ok, reasoning_ev, false}
 
       {text, refusal} when is_binary(text) and refusal in [nil, ""] ->
-        {:ok, [{:text_delta, text}], false}
+        {:ok, reasoning_ev ++ [{:text_delta, text}], false}
 
       {text, refusal} when text in [nil, ""] and is_binary(refusal) ->
-        {:ok, [{:text_delta, refusal}], true}
+        {:ok, reasoning_ev ++ [{:text_delta, refusal}], true}
 
       _ ->
         Turn.malformed()

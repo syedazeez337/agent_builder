@@ -23,6 +23,7 @@ defmodule AB.Provider.Turn do
   @type t :: %__MODULE__{}
   @type command ::
           {:text_delta, String.t()}
+          | {:reasoning_delta, String.t()}
           | {:tool_use_start, AB.Provider.index(), String.t(), String.t()}
           | {:tool_use_start, AB.Provider.index(), String.t(), String.t(), map() | nil}
           | {:tool_input_delta, AB.Provider.index(), String.t()}
@@ -120,6 +121,9 @@ defmodule AB.Provider.Turn do
         {:text, parts} ->
           parts |> Enum.reverse() |> IO.iodata_to_binary()
 
+        {:reasoning, parts} ->
+          %{"reasoning" => parts |> Enum.reverse() |> IO.iodata_to_binary()}
+
         {:tool, index} ->
           {:closed, call} = Map.fetch!(state.tools, index)
           call
@@ -143,6 +147,18 @@ defmodule AB.Provider.Turn do
 
         content ->
           publish(%{state | content: [{:text, [text]} | content]}, event)
+      end
+    end
+  end
+
+  defp apply_command(state, {:reasoning_delta, text} = event) when is_binary(text) do
+    with {:ok, state} <- reserve(state, byte_size(text)) do
+      case state.content do
+        [{:reasoning, current} | rest] ->
+          publish(%{state | content: [{:reasoning, [text | current]} | rest]}, event)
+
+        content ->
+          publish(%{state | content: [{:reasoning, [text]} | content]}, event)
       end
     end
   end
