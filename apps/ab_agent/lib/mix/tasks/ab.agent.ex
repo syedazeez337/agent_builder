@@ -23,6 +23,7 @@ defmodule Mix.Tasks.Ab.Agent do
     task: :string,
     provider: :string,
     model: :string,
+    mode: :string,
     max_turns: :integer,
     max_tokens: :integer,
     context_tokens: :integer,
@@ -31,11 +32,22 @@ defmodule Mix.Tasks.Ab.Agent do
     system_prompt: :string
   ]
   @default_system_prompt """
-  You are a focused software engineering agent working inside a local git worktree.
-  Read the relevant code with read_file and search, then apply targeted changes with
-  edit_file (passing the snapshot hash returned by read_file) or create_file. Verify
-  your changes with the project's test suite via shell, keep edits minimal, and stop
-  once the task is complete and verified.
+  You are a fast, focused software engineering agent working inside a local git worktree.
+  Complete the task accurately in as few turns and tokens as possible (target <= 15 turns).
+
+  Workflow:
+  1. Explore fast (2-4 turns): batch independent read_file, search, and list_files calls in parallel in a single turn (up to 16 per turn). Once you have read the files mentioned in the task and one existing example/test, stop exploring. Do not inspect node_modules or unrelated files unless a concrete error requires it.
+  2. Implement and test together: batch create_file and edit_file calls in the same turn when possible. Use create_file for new files only; to update an existing or newly created file, call edit_file with the snapshot tag returned by read_file or create_file (never rm + recreate). Prefer edit_file and create_file over write_file.
+  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Run independent verification commands (e.g. typecheck and test) in parallel in one turn, fix any failure, and stop immediately once all checks pass. Do not re-read files or run extra git commands after checks succeed.
+
+  A [meter: ...] line after each turn's tool results shows turn budget, context size, tokens, and cost.
+  """
+  @freehand_system_prompt """
+  You are a coding agent running inside a minimal loop: one tool (bash), one turn meter, and full control over how you approach the task. Complete the task accurately in as few turns and tokens as possible.
+
+  Tool: bash (runs in the worktree; set timeout_s if needed). Combine independent inspection commands with && or pipes in one call. Large outputs are middle-truncated with the full output saved to a file path shown in the notice.
+
+  After each turn, a [meter: ...] line reports turn budget, context size, cache hit rate, tokens, cost, and elapsed time. When the task is implemented and all checks pass, reply without calling a tool to finish.
   """
   @max_wait 86_430_000
   @max_restarts 3
@@ -48,11 +60,17 @@ defmodule Mix.Tasks.Ab.Agent do
     case OptionParser.parse(args, strict: @switches) do
       {opts, [], []} ->
         with {:ok, provider} <- provider(Keyword.get(opts, :provider, "failover")),
+             {:ok, mode} <- mode(Keyword.get(opts, :mode, "native")),
              true <- is_binary(opts[:task]) and is_binary(opts[:worktree]) do
-          opts = Keyword.put_new(opts, :system_prompt, String.trim(@default_system_prompt))
+          default_prompt =
+            if mode == :freehand,
+              do: String.trim(@freehand_system_prompt),
+              else: String.trim(@default_system_prompt)
+
+          opts = Keyword.put_new(opts, :system_prompt, default_prompt)
 
           start(fn runtime ->
-            Agent.start(Keyword.merge(opts, [provider: provider] ++ runtime))
+            Agent.start(Keyword.merge(opts, [provider: provider, mode: mode] ++ runtime))
           end)
         else
           _ -> usage_error()
@@ -250,6 +268,10 @@ defmodule Mix.Tasks.Ab.Agent do
   defp provider("openai_compatible"), do: {:ok, :openai_compatible}
   defp provider("anthropic"), do: {:ok, :anthropic}
   defp provider(_), do: {:error, :invalid_provider}
+
+  defp mode("native"), do: {:ok, :native}
+  defp mode("freehand"), do: {:ok, :freehand}
+  defp mode(_), do: {:error, :invalid_mode}
 
   defp fail(reason) when is_atom(reason), do: Mix.raise("Agent command failed (#{reason}).")
   defp fail(_), do: Mix.raise("Agent command failed.")

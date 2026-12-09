@@ -21,16 +21,18 @@ defmodule AB.Agent.Options do
   defstruct [:initial, :runtime]
 
   @limits [
-    max_turns: {48, 1_000},
-    max_tokens: {2_000_000, 100_000_000},
-    context_tokens: {64_000, 128_000},
-    wall_ms: {900_000, 86_400_000},
-    turn_timeout_ms: {180_000, 600_000},
-    max_output_tokens: {16_384, 65_536}
+    max_turns: {1, 48, 1_000},
+    max_tokens: {1, 2_000_000, 100_000_000},
+    context_tokens: {1, 64_000, 128_000},
+    wall_ms: {1, 900_000, 86_400_000},
+    turn_timeout_ms: {1, 180_000, 600_000},
+    max_output_tokens: {1, 32_768, 65_536},
+    chunk_timeout_ms: {1, 120_000, 600_000},
+    max_retries: {0, 2, 5}
   ]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model instruction_files skill_files system_prompt
-             max_cost_nano_usd clock notify on_event adapter provider_options)a
+          ~w(root worktree task provider model mode editable_context instruction_files skill_files
+             system_prompt max_cost_nano_usd clock notify on_event adapter provider_options)a
 
   def prepare(opts) do
     with true <- Keyword.keyword?(opts),
@@ -99,12 +101,16 @@ defmodule AB.Agent.Options do
   defp initial(opts, root, runtime) do
     task = Keyword.get(opts, :task)
     provider = Keyword.get(opts, :provider, :mock)
+    mode = Keyword.get(opts, :mode, :native)
+    editable_context = Keyword.get(opts, :editable_context, mode == :freehand)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
     system_prompt = Keyword.get(opts, :system_prompt)
     cost = Keyword.get(opts, :max_cost_nano_usd)
 
     with true <- text?(task, 16_384),
+         true <- mode in [:native, :freehand],
+         true <- is_boolean(editable_context),
          true <- is_nil(system_prompt) or text?(system_prompt, 8_192),
          {:ok, model, failover_models} <- models(provider, opts),
          true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
@@ -115,7 +121,8 @@ defmodule AB.Agent.Options do
          ^worktree <- Redact.redact_string(worktree, secrets),
          ^model <- Redact.redact_string(model, secrets),
          ^failover_models <- Redact.redact(failover_models, secrets),
-         expires_at = Clock.system_time(runtime.clock) + limits["wall_ms"],
+         started_at_ms = Clock.system_time(runtime.clock),
+         expires_at = started_at_ms + limits["wall_ms"],
          {:ok, context} <- Files.instructions(worktree, instructions, skills, secrets) do
       system_msgs =
         if is_binary(system_prompt),
@@ -128,15 +135,21 @@ defmodule AB.Agent.Options do
          "base" => system_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
+         "mode" => Atom.to_string(mode),
+         "editable_context" => editable_context,
          "model" => model,
          "failover_models" => failover_models,
          "limits" => Map.put(limits, "max_cost_nano_usd", cost),
+         "started_at_ms" => started_at_ms,
          "expires_at" => expires_at,
          "groups" => [],
          "pending" => [],
          "summary" => nil,
          "turns" => 0,
+         "incomplete_retries" => 0,
          "tokens" => 0,
+         "input_tokens" => 0,
+         "cache_read_tokens" => 0,
          "cost" => 0,
          "result" => nil
        }}
@@ -146,16 +159,20 @@ defmodule AB.Agent.Options do
     end
   end
 
-  def provider(%{"provider" => "failover"} = snapshot, runtime, timeout, callback) do
+  def provider(snapshot, runtime, timeout, callback, session_id \\ nil)
+
+  def provider(%{"provider" => "failover"} = snapshot, runtime, timeout, callback, session_id) do
     models = snapshot["failover_models"]
     deadline = Clock.monotonic_time(runtime.clock) + timeout
 
     configured =
       for {name, _, _} <- @gateways, Map.has_key?(models, name) do
-        target(name, models[name], runtime)
+        target(name, models[name], runtime, session_id)
       end
 
     retry_429? = length(configured) == 1
+    chunk_timeout_ms = get_in(snapshot, ["limits", "chunk_timeout_ms"])
+    max_retries = get_in(snapshot, ["limits", "max_retries"])
 
     targets =
       Enum.with_index(configured, fn opts, index ->
@@ -163,12 +180,17 @@ defmodule AB.Agent.Options do
         default = if index == 0, do: timeout, else: @fallback_timeout_ms
         limit = min(Map.get(runtime.target_timeouts, name, default), timeout)
 
-        {Gateway,
-         Keyword.merge(opts,
-           timeout_ms: limit,
-           retry_429?: retry_429?,
-           agent_gateway: {name, runtime.clock, deadline, callback}
-         )}
+        target_opts =
+          opts
+          |> maybe_put_opt(:chunk_timeout_ms, chunk_timeout_ms)
+          |> Keyword.merge(
+            timeout_ms: limit,
+            retry_429?: retry_429?,
+            gateway_max_retries: max_retries,
+            agent_gateway: {name, runtime.clock, deadline, callback}
+          )
+
+        {Gateway, target_opts}
       end)
 
     opts =
@@ -181,11 +203,25 @@ defmodule AB.Agent.Options do
     {:ok, Failover, opts}
   end
 
-  def provider(snapshot, runtime, timeout, callback) do
+  def provider(snapshot, runtime, timeout, callback, session_id) do
     {adapter, preset} = preset(snapshot["provider"], runtime)
 
+    base =
+      if is_binary(session_id) and snapshot["provider"] == "openai_compatible",
+        do: Keyword.put(preset, :session_id, session_id),
+        else: preset
+
+    base =
+      if snapshot["provider"] in ["openai_compatible", "anthropic"] do
+        base
+        |> maybe_put_opt(:chunk_timeout_ms, get_in(snapshot, ["limits", "chunk_timeout_ms"]))
+        |> maybe_put_opt(:max_retries, get_in(snapshot, ["limits", "max_retries"]))
+      else
+        base
+      end
+
     opts =
-      preset
+      base
       |> Keyword.merge(runtime.provider_options)
       |> Keyword.merge(timeout_ms: max(timeout, 1), on_event: callback)
 
@@ -219,19 +255,24 @@ defmodule AB.Agent.Options do
   defp preset("anthropic", _),
     do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
 
-  defp target("openrouter", model, runtime) do
+  defp target("openrouter", model, runtime, session_id) do
     {OpenAICompatible, opts} = OpenAICompatible.openrouter_target(model)
+
+    opts =
+      if is_binary(session_id),
+        do: Keyword.put(opts, :session_id, session_id),
+        else: opts
 
     if runtime.openrouter_endpoint,
       do: Keyword.put(opts, :endpoint, runtime.openrouter_endpoint),
       else: opts
   end
 
-  defp target("numes", model, runtime) do
+  defp target("numes", model, runtime, _session_id) do
     [name: :numes, model: model, api_key_env: "NUMES_API_KEY", endpoint: runtime.numes_endpoint]
   end
 
-  defp target("crowllm", model, runtime) do
+  defp target("crowllm", model, runtime, _session_id) do
     {OpenAICompatible, opts} = OpenAICompatible.crowllm_target(model)
 
     if runtime.crowllm_endpoint,
@@ -341,11 +382,14 @@ defmodule AB.Agent.Options do
   defp paths?(paths),
     do: is_list(paths) and length(paths) <= 8 and Enum.all?(paths, &text?(&1, 512))
 
+  defp maybe_put_opt(opts, _key, nil), do: opts
+  defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
+
   defp limits(opts) do
-    Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {default, maximum}}, {:ok, limits} ->
+    Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {minimum, default, maximum}}, {:ok, limits} ->
       value = Keyword.get(opts, key, default)
 
-      if is_integer(value) and value in 1..maximum do
+      if is_integer(value) and value in minimum..maximum do
         {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
       else
         {:halt, {:error, {:invalid_budget, key}}}

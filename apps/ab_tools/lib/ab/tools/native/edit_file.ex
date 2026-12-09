@@ -34,8 +34,8 @@ defmodule AB.Tools.Native.EditFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Edit an existing UTF-8 file by exact string match or 1-based line range. " <>
-      "Requires the current snapshot tag from read_file and preserves line endings."
+    "Edit an existing UTF-8 file by exact string match, 1-based line range, or an atomic list of " <>
+      "string edits (`edits`). Requires the current snapshot tag from read_file and preserves line endings."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `edit_file`."
@@ -44,7 +44,7 @@ defmodule AB.Tools.Native.EditFile do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["path", "snapshot", "new_string"],
+      "required" => ["path", "snapshot"],
       "additionalProperties" => false,
       "properties" => %{
         "path" => %{"type" => "string", "minLength" => 1},
@@ -53,7 +53,22 @@ defmodule AB.Tools.Native.EditFile do
         "new_string" => %{"type" => "string"},
         "start_line" => %{"type" => "integer", "minimum" => 1},
         "end_line" => %{"type" => "integer", "minimum" => 1},
-        "replace_all" => %{"type" => "boolean"}
+        "replace_all" => %{"type" => "boolean"},
+        "edits" => %{
+          "type" => "array",
+          "minItems" => 1,
+          "maxItems" => 32,
+          "items" => %{
+            "type" => "object",
+            "required" => ["old_string", "new_string"],
+            "additionalProperties" => false,
+            "properties" => %{
+              "old_string" => %{"type" => "string", "minLength" => 1},
+              "new_string" => %{"type" => "string"},
+              "replace_all" => %{"type" => "boolean"}
+            }
+          }
+        }
       }
     }
   end
@@ -136,20 +151,43 @@ defmodule AB.Tools.Native.EditFile do
     if Clock.remaining(clock, deadline) > 0, do: :ok, else: {:error, :timeout}
   end
 
+  @doc """
+  Parses and applies an `edit_file` input map to `bytes` while preserving line
+  endings and enforcing `max_bytes`.
+  """
+  @spec apply_input(binary(), map(), pos_integer()) ::
+          {:ok, binary(), pos_integer()} | {:error, atom()}
+  def apply_input(bytes, input, max_bytes \\ @default_max_file_bytes)
+      when is_binary(bytes) and is_map(input) and is_integer(max_bytes) and max_bytes > 0 do
+    with {:ok, mode} <- parse_edit_mode(input) do
+      apply_edit(bytes, mode, max_bytes)
+    end
+  end
+
   defp parse_edit_mode(input) do
     has_old? = Map.has_key?(input, "old_string")
+    has_new? = Map.has_key?(input, "new_string")
     has_start? = Map.has_key?(input, "start_line")
     has_end? = Map.has_key?(input, "end_line")
-    new_string = Map.fetch!(input, "new_string")
+    has_edits? = Map.has_key?(input, "edits")
 
     cond do
-      has_old? and not has_start? and not has_end? ->
-        replace_all? = Map.get(input, "replace_all", false)
-        {:ok, {:string, Map.fetch!(input, "old_string"), new_string, replace_all?}}
+      has_edits? and not has_old? and not has_new? and not has_start? and not has_end? ->
+        case Map.fetch!(input, "edits") do
+          edits when is_list(edits) and edits != [] -> {:ok, {:multi, edits}}
+          _ -> {:error, :invalid_edit_mode}
+        end
 
-      not has_old? and has_start? and has_end? ->
+      has_old? and has_new? and not has_start? and not has_end? and not has_edits? ->
+        replace_all? = Map.get(input, "replace_all", false)
+
         {:ok,
-         {:lines, Map.fetch!(input, "start_line"), Map.fetch!(input, "end_line"), new_string}}
+         {:string, Map.fetch!(input, "old_string"), Map.fetch!(input, "new_string"), replace_all?}}
+
+      not has_old? and has_new? and has_start? and has_end? and not has_edits? ->
+        {:ok,
+         {:lines, Map.fetch!(input, "start_line"), Map.fetch!(input, "end_line"),
+          Map.fetch!(input, "new_string")}}
 
       true ->
         {:error, :invalid_edit_mode}
@@ -162,6 +200,19 @@ defmodule AB.Tools.Native.EditFile do
 
   defp apply_edit(bytes, {:lines, start_line, end_line, new_string}, max_bytes) do
     Lines.replace_line_range(bytes, start_line, end_line, new_string, max_bytes)
+  end
+
+  defp apply_edit(bytes, {:multi, edits}, max_bytes) do
+    Enum.reduce_while(edits, {:ok, bytes, 0}, fn edit, {:ok, acc_bytes, acc_count} ->
+      old_string = Map.fetch!(edit, "old_string")
+      new_string = Map.fetch!(edit, "new_string")
+      replace_all? = Map.get(edit, "replace_all", false)
+
+      case Lines.replace_string(acc_bytes, old_string, new_string, replace_all?, max_bytes) do
+        {:ok, next_bytes, count} -> {:cont, {:ok, next_bytes, acc_count + count}}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp check_size(size, max_bytes) when size <= max_bytes, do: :ok

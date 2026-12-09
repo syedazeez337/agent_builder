@@ -8,10 +8,12 @@ defmodule AB.Agent.Result do
           report: String.t(),
           turns: non_neg_integer(),
           tokens: non_neg_integer(),
+          input_tokens: non_neg_integer(),
+          cache_read_tokens: non_neg_integer(),
           cost_nano_usd: non_neg_integer() | nil,
           target: String.t() | nil
         }
 
   @enforce_keys [:status, :reason, :report, :turns, :tokens, :cost_nano_usd]
-  defstruct @enforce_keys ++ [:target]
+  defstruct @enforce_keys ++ [:target, input_tokens: 0, cache_read_tokens: 0]
 end

@@ -142,7 +142,7 @@ defmodule AB.Agent.RealRepoFixesTest do
         2 ->
           [read_res, rej_res] = tool_results
           send(test_pid, {:read_and_rej, read_res, rej_res})
-          {:ok, %{"snapshot" => snapshot}} = extract_json(read_res)
+          [_, snapshot] = Regex.run(~r/snapshot: (sha256:[0-9a-f]+)/, read_res)
 
           {:ok,
            %AB.Provider.Result{
@@ -207,7 +207,7 @@ defmodule AB.Agent.RealRepoFixesTest do
     assert_receive {:ab_agent_result, ^id, %Result{status: :completed}}, 10_000
     assert_receive {:turn_messages, [["system", "Be concise."], ["user", "Update needle"]]}
     assert_receive {:read_and_rej, read_res, rej_res}
-    assert read_res =~ "\"snapshot\":\"sha256:"
+    assert read_res =~ "snapshot: sha256:"
     assert rej_res =~ "Tool rejected:"
     assert rej_res =~ "path_outside_scope"
     assert_receive {:extra_results, [edit_res, search_res, shell_res, fail_res]}
@@ -321,13 +321,6 @@ defmodule AB.Agent.RealRepoFixesTest do
     assert [{Gateway, gw_opts}] = prov_opts[:targets]
     assert gw_opts[:name] == :openrouter
     assert gw_opts[:retry_429?] == true
-  end
-
-  defp extract_json(untrusted_text) do
-    case Regex.run(~r/(\{.*\})/s, untrusted_text) do
-      [_, json] -> JSON.decode(json)
-      _ -> :error
-    end
   end
 
   defp build_script_adapter(script) do
