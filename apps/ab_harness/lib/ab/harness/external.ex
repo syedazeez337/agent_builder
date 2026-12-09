@@ -394,14 +394,55 @@ defmodule AB.Harness.External do
     end
   end
 
-  defp emit_event(fun, event) when is_function(fun, 1) do
-    fun.(event)
-    :ok
-  rescue
-    _ -> :ok
+  defp emit_event(fun, %Event{} = event) do
+    Telemetry.execute(
+      [:ab, :harness, :event],
+      %{count: 1},
+      %{
+        plugin: event.plugin,
+        run_id: event.run_id,
+        type: event.type,
+        payload: sanitize_event_payload(event)
+      }
+    )
+
+    if is_function(fun, 1) do
+      try do
+        fun.(event)
+        :ok
+      rescue
+        _ -> :ok
+      end
+    else
+      :ok
+    end
   end
 
   defp emit_event(_, _), do: :ok
+
+  defp sanitize_event_payload(%Event{type: :text, payload: %{"text" => text}})
+       when is_binary(text) do
+    %{"bytes" => byte_size(text)}
+  end
+
+  defp sanitize_event_payload(%Event{payload: payload}) when is_map(payload) do
+    Map.take(payload, [
+      "type",
+      "reason",
+      "tool",
+      "status",
+      "duration_ms",
+      "input_tokens",
+      "output_tokens",
+      "reasoning_tokens",
+      "cache_read_tokens",
+      "cache_write_tokens",
+      "cost_usd",
+      "message"
+    ])
+  end
+
+  defp sanitize_event_payload(_), do: %{}
 
   defp check_version(module, id, caps, path, min_version_str, probe) do
     probe_result =

@@ -50,6 +50,30 @@ defmodule AB.Harness.Plugins.OpenCode do
         _ -> base
       end
 
+    base =
+      case Map.get(brief.config, :variant) do
+        variant when is_binary(variant) and byte_size(variant) > 0 ->
+          base ++ ["--variant", variant]
+
+        _ ->
+          base
+      end
+
+    base =
+      case Map.get(brief.config, :agent) do
+        agent when is_binary(agent) and byte_size(agent) > 0 -> base ++ ["--agent", agent]
+        _ -> base
+      end
+
+    base =
+      case Map.get(brief.config, :extra_args) do
+        extra when is_list(extra) ->
+          base ++ Enum.filter(extra, &(is_binary(&1) and byte_size(&1) > 0))
+
+        _ ->
+          base
+      end
+
     base ++ [brief.task]
   end
 
@@ -67,12 +91,27 @@ defmodule AB.Harness.Plugins.OpenCode do
         {next, [Event.new(:text, state.plugin, state.run_id, %{"text" => text})]}
 
       {:ok, %{"type" => "tool_use", "part" => %{"tool" => tool} = part}} when is_binary(tool) ->
-        ev =
-          Event.new(:tool_call, state.plugin, state.run_id, %{
-            "id" => part["id"],
-            "tool" => tool
-          })
+        tool_state = if is_map(part["state"]), do: part["state"], else: %{}
+        tool_time = if is_map(tool_state["time"]), do: tool_state["time"], else: %{}
 
+        duration_ms =
+          case {tool_time["start"], tool_time["end"]} do
+            {s, e} when is_integer(s) and is_integer(e) and e >= s -> e - s
+            _ -> nil
+          end
+
+        payload =
+          %{
+            "id" => part["id"],
+            "tool" => tool,
+            "status" => tool_state["status"],
+            "title" => tool_state["title"],
+            "duration_ms" => duration_ms
+          }
+          |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+          |> Map.new()
+
+        ev = Event.new(:tool_call, state.plugin, state.run_id, payload)
         {state, [ev]}
 
       {:ok, %{"type" => "step_finish", "part" => %{"reason" => reason} = part}}
@@ -85,7 +124,17 @@ defmodule AB.Harness.Plugins.OpenCode do
             do: %{next | status: :completed},
             else: next
 
-        {next, [Event.new(:status, state.plugin, state.run_id, %{"reason" => reason})]}
+        step_usage = extract_step_usage(part["tokens"], part["cost"])
+
+        events = [
+          Event.new(:status, state.plugin, state.run_id, %{"reason" => reason})
+          | if(map_size(step_usage) > 0,
+              do: [Event.new(:usage, state.plugin, state.run_id, step_usage)],
+              else: []
+            )
+        ]
+
+        {next, events}
 
       {:ok, %{"type" => "error"} = msg} ->
         message = extract_error_message(msg)
@@ -109,6 +158,7 @@ defmodule AB.Harness.Plugins.OpenCode do
 
   defp accumulate_usage(%{} = tokens, prev) do
     prev_map = if is_map(prev), do: prev, else: %{}
+    cache = if is_map(tokens["cache"]), do: tokens["cache"], else: %{}
 
     %{}
     |> add_int(
@@ -121,6 +171,16 @@ defmodule AB.Harness.Plugins.OpenCode do
       prev_map["output_tokens"],
       tokens["output"] || tokens["output_tokens"]
     )
+    |> add_int(
+      "cache_read_tokens",
+      prev_map["cache_read_tokens"],
+      cache["read"] || tokens["cache_read_tokens"]
+    )
+    |> add_int(
+      "cache_write_tokens",
+      prev_map["cache_write_tokens"],
+      cache["write"] || tokens["cache_write_tokens"]
+    )
     |> case do
       empty when map_size(empty) == 0 -> prev
       map -> map
@@ -128,6 +188,29 @@ defmodule AB.Harness.Plugins.OpenCode do
   end
 
   defp accumulate_usage(_other, fallback), do: fallback
+
+  defp extract_step_usage(tokens, cost) do
+    tokens_map = if is_map(tokens), do: tokens, else: %{}
+    cache = if is_map(tokens_map["cache"]), do: tokens_map["cache"], else: %{}
+
+    %{}
+    |> put_non_neg_int("input_tokens", tokens_map["input"] || tokens_map["input_tokens"])
+    |> put_non_neg_int("output_tokens", tokens_map["output"] || tokens_map["output_tokens"])
+    |> put_non_neg_int("reasoning_tokens", tokens_map["reasoning"])
+    |> put_non_neg_int("cache_read_tokens", cache["read"] || tokens_map["cache_read_tokens"])
+    |> put_non_neg_int("cache_write_tokens", cache["write"] || tokens_map["cache_write_tokens"])
+    |> put_non_neg_float("cost_usd", cost)
+  end
+
+  defp put_non_neg_int(map, key, val) when is_integer(val) and val >= 0,
+    do: Map.put(map, key, val)
+
+  defp put_non_neg_int(map, _key, _val), do: map
+
+  defp put_non_neg_float(map, key, val) when is_number(val) and val >= 0,
+    do: Map.put(map, key, val * 1.0)
+
+  defp put_non_neg_float(map, _key, _val), do: map
 
   defp add_int(map, key, prev, val) when is_integer(val) and val >= 0 do
     base = if is_integer(prev) and prev >= 0, do: prev, else: 0

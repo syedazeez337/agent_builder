@@ -16,6 +16,7 @@ defmodule AB.Factory.MixProject do
         {:ab_agent, in_umbrella: true},
         {:ab_data, in_umbrella: true},
         {:ab_forge, in_umbrella: true},
+        {:ab_harness, in_umbrella: true},
         {:ab_httpc, in_umbrella: true},
         {:ab_journal, in_umbrella: true},
         {:ab_observe, in_umbrella: true},

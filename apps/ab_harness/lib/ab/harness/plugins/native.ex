@@ -53,7 +53,11 @@ defmodule AB.Harness.Plugins.Native do
           send(runner_pid, {:ab_harness_register_cancel, fn -> Agent.cancel(agent_id) end})
         end
 
-        emit(brief.on_event, Event.new(:started, id(), brief.id, %{"session_id" => agent_id}))
+        emit_telemetry_and_callback(
+          brief.on_event,
+          Event.new(:started, id(), brief.id, %{"session_id" => agent_id})
+        )
+
         mon = Process.monitor(pid)
         await_agent(agent_id, pid, mon, brief)
 
@@ -83,7 +87,8 @@ defmodule AB.Harness.Plugins.Native do
       task: brief.task,
       wall_ms: brief.timeout_ms,
       clock: brief.clock,
-      notify: self()
+      notify: self(),
+      on_event: fn ev -> forward_agent_event(ev, brief) end
     ]
 
     optional_keys = [
@@ -101,6 +106,12 @@ defmodule AB.Harness.Plugins.Native do
     ]
 
     extra = Keyword.take(merged, optional_keys)
+
+    extra =
+      if Keyword.get(extra, :provider) == :failover,
+        do: Keyword.delete(extra, :model),
+        else: extra
+
     Keyword.merge(base, extra)
   end
 
@@ -109,9 +120,19 @@ defmodule AB.Harness.Plugins.Native do
       {:ab_agent_result, ^agent_id, %AgentResult{} = agent_res} ->
         Process.demonitor(mon, [:flush])
 
-        emit(
+        if is_integer(agent_res.tokens) and agent_res.tokens > 0 do
+          emit_telemetry_and_callback(
+            brief.on_event,
+            Event.new(:usage, id(), brief.id, %{"output_tokens" => agent_res.tokens})
+          )
+        end
+
+        emit_telemetry_and_callback(
           brief.on_event,
-          Event.new(:completed, id(), brief.id, %{"status" => agent_res.status})
+          Event.new(:completed, id(), brief.id, %{
+            "status" => Atom.to_string(agent_res.status),
+            "turns" => agent_res.turns || 0
+          })
         )
 
         map_agent_result(agent_id, agent_res, brief)
@@ -212,12 +233,52 @@ defmodule AB.Harness.Plugins.Native do
     })
   end
 
-  defp emit(fun, event) when is_function(fun, 1) do
-    fun.(event)
-    :ok
-  rescue
-    _ -> :ok
+  defp forward_agent_event({:provider, :tool_use_start}, brief) do
+    emit_telemetry_and_callback(
+      brief.on_event,
+      Event.new(:tool_call, id(), brief.id, %{"tool" => "native_tool", "status" => "started"})
+    )
   end
 
-  defp emit(_, _), do: :ok
+  defp forward_agent_event({:provider, :message_start}, brief) do
+    emit_telemetry_and_callback(
+      brief.on_event,
+      Event.new(:status, id(), brief.id, %{"type" => "step_start"})
+    )
+  end
+
+  defp forward_agent_event({:gateway_rejected, target, _status, reason}, brief) do
+    emit_telemetry_and_callback(
+      brief.on_event,
+      Event.new(:error, id(), brief.id, %{
+        "message" => "gateway_rejected #{target}: #{inspect(reason)}"
+      })
+    )
+  end
+
+  defp forward_agent_event(_other, _brief), do: :ok
+
+  defp emit_telemetry_and_callback(fun, %Event{} = event) do
+    Telemetry.execute(
+      [:ab, :harness, :event],
+      %{count: 1},
+      %{
+        plugin: event.plugin,
+        run_id: event.run_id,
+        type: event.type,
+        payload: event.payload
+      }
+    )
+
+    if is_function(fun, 1) do
+      try do
+        fun.(event)
+        :ok
+      rescue
+        _ -> :ok
+      end
+    else
+      :ok
+    end
+  end
 end
