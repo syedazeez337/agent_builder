@@ -22,6 +22,7 @@ defmodule AB.Agent.Server do
     :snapshot,
     :deadline,
     :timer,
+    :retry_timer,
     :task,
     seq: 0
   ]
@@ -80,6 +81,14 @@ defmodule AB.Agent.Server do
     transition_stop(phase, data, :deadline)
   end
 
+  def handle_event(:info, :retry_step, :running, %{task: nil} = data) do
+    {:keep_state, %{data | retry_timer: nil}, {:next_event, :internal, :schedule}}
+  end
+
+  def handle_event(:info, :retry_step, _phase, data) do
+    {:keep_state, %{data | retry_timer: nil}}
+  end
+
   def handle_event(:internal, :schedule, phase, %{task: nil} = data) do
     {:keep_state, %{data | task: spawn_worker(phase, data)}}
   end
@@ -124,11 +133,13 @@ defmodule AB.Agent.Server do
   end
 
   defp transition_stop(:running, %{task: %Task{pid: pid}} = data, reason) do
+    data = cancel_retry_timer(data)
     Process.exit(pid, :kill)
     {:next_state, {:stopping_wait_kill, reason}, data, []}
   end
 
   defp transition_stop(:running, %{task: nil} = data, reason) do
+    data = cancel_retry_timer(data)
     {:next_state, {:stopping_persist, reason}, data, {:next_event, :internal, :schedule}}
   end
 
@@ -183,6 +194,24 @@ defmodule AB.Agent.Server do
   end
 
   defp close_finished(response), do: response
+
+  defp handle_worker_result(phase, data, {:retry_after, delay_ms, store, snapshot, seq}) do
+    data = %{data | store: store, snapshot: snapshot, seq: seq} |> cancel_retry_timer()
+
+    cond do
+      match?({:booting_stopping, _}, phase) ->
+        {:booting_stopping, reason} = phase
+        {:next_state, {:stopping_persist, reason}, data, {:next_event, :internal, :schedule}}
+
+      match?({:stopping_wait_kill, _}, phase) ->
+        {:stopping_wait_kill, reason} = phase
+        {:next_state, {:stopping_persist, reason}, data, {:next_event, :internal, :schedule}}
+
+      true ->
+        retry_timer = Clock.send_after(data.runtime.clock, self(), :retry_step, delay_ms)
+        {:keep_state, %{data | retry_timer: retry_timer}}
+    end
+  end
 
   defp handle_worker_result(phase, data, {:ok, store, snapshot, seq}) do
     data = %{data | store: store, snapshot: snapshot, seq: seq}
@@ -244,7 +273,15 @@ defmodule AB.Agent.Server do
   defp classify(reason) when is_atom(reason), do: reason
   defp classify(_), do: :operation_failed
 
+  defp cancel_retry_timer(%{retry_timer: nil} = data), do: data
+
+  defp cancel_retry_timer(%{retry_timer: timer} = data) do
+    Clock.cancel_timer(data.runtime.clock, timer)
+    %{data | retry_timer: nil}
+  end
+
   defp finish(data, result) do
+    data = cancel_retry_timer(data)
     if data.timer, do: Clock.cancel_timer(data.runtime.clock, data.timer)
 
     :telemetry.execute([:ab, :agent, :finished], %{turns: result.turns, tokens: result.tokens}, %{

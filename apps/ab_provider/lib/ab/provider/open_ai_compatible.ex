@@ -151,8 +151,14 @@ defmodule AB.Provider.OpenAICompatible do
 
   defp effort(request, endpoint, opts) do
     cond do
+      openrouter_endpoint?(endpoint) and request.reasoning_effort == :none ->
+        {:ok, %{"reasoning" => %{"enabled" => false}}}
+
+      request.reasoning_effort == :none ->
+        {:ok, %{}}
+
       openrouter_endpoint?(endpoint) and
-          request.reasoning_effort in [:none, :minimal, :low, :medium, :high] ->
+          request.reasoning_effort in [:minimal, :low, :medium, :high] ->
         {:ok, %{"reasoning" => %{"effort" => Atom.to_string(request.reasoning_effort)}}}
 
       request.model in Keyword.get(opts, :reasoning_models, []) and

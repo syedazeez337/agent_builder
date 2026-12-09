@@ -77,7 +77,7 @@ defmodule AB.AgentTest do
     opts =
       runtime(fn _history, _ ->
         [["error", "timeout_unknown_outcome", nil]]
-      end)
+      end) ++ [max_model_retries: 0]
 
     {:ok, id, _pid} = start(ctx, opts)
     assert %{status: :unknown, reason: :model_outcome_unknown} = await(id)
@@ -85,6 +85,23 @@ defmodule AB.AgentTest do
     opts = runtime(fn _, _ -> flunk("held turn was resent") end)
     assert {:ok, _} = resume(ctx, id, opts)
     assert %{status: :unknown, reason: :model_outcome_unknown} = await(id)
+  end
+
+  test "retries transient mid-stream model_outcome_unknown drops without bricking", ctx do
+    counter = :atomics.new(1, [])
+
+    opts =
+      runtime(fn _history, _ ->
+        case :atomics.add_get(counter, 1, 1) do
+          1 -> [["error", "timeout_unknown_outcome", nil]]
+          2 -> [["error", "overloaded", nil]]
+          _ -> done()
+        end
+      end) ++ [max_model_retries: 3]
+
+    {:ok, id, _pid} = start(ctx, opts)
+    assert %{status: :completed, turns: 1} = await(id)
+    assert :atomics.get(counter, 1) == 3
   end
 
   test "the CLI follows an automatically restarted run through its Registry name", ctx do
@@ -227,8 +244,8 @@ defmodule AB.AgentTest do
         [["text_delta", "Read the seed."], ["message_stop", "end_turn"]]
 
       [
-        ["system", summary],
         ["user", "copy seed"],
+        ["system", summary],
         ["assistant", [call]],
         ["tool_result", "write", _]
       ],

@@ -28,7 +28,8 @@ defmodule AB.Agent.Options do
     turn_timeout_ms: {1, 180_000, 600_000},
     max_output_tokens: {1, 32_768, 65_536},
     chunk_timeout_ms: {1, 120_000, 600_000},
-    max_retries: {0, 2, 5}
+    max_retries: {0, 2, 5},
+    max_model_retries: {0, 4, 15}
   ]
   @keys Keyword.keys(@limits) ++
           ~w(root worktree task provider model mode editable_context adaptive_reasoning
@@ -172,6 +173,8 @@ defmodule AB.Agent.Options do
          "summary" => nil,
          "turns" => 0,
          "incomplete_retries" => 0,
+         "model_retries" => 0,
+         "total_model_retries" => 0,
          "tokens" => 0,
          "input_tokens" => 0,
          "cache_read_tokens" => 0,

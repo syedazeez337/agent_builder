@@ -178,14 +178,20 @@ defmodule AB.Tools.Native.Lines do
 
     case resolve_search_target(text, old_string, nl) do
       nil ->
-        {:error, :not_found}
+        if replace_all? do
+          {:error, :not_found}
+        else
+          fuzzy_replace_string(text, old_string, new_string, nl, max_bytes)
+        end
 
       matched ->
         delta = byte_size(normalized_new) - byte_size(matched)
 
         case scan_matches_bounded(text, matched, replace_all?, delta, max_bytes) do
           {:ok, [], 0} ->
-            {:error, :not_found}
+            if replace_all?,
+              do: {:error, :not_found},
+              else: fuzzy_replace_string(text, old_string, new_string, nl, max_bytes)
 
           {:ok, matches, count} ->
             {:ok, apply_matches(text, matches, normalized_new), count}
@@ -476,5 +482,322 @@ defmodule AB.Tools.Native.Lines do
       _byte ->
         do_split(text, line_start, pos + 1, size, acc)
     end
+  end
+
+  # Safe 6-level fallback cascade for single-target edits (#140).
+  # Each level requires a unique match; ambiguous matches always error rather
+  # than silently corrupting the file.
+  @hashline_prefix_re ~r/\A[1-9]\d*:[0-9a-f]{2}\| /
+
+  defp fuzzy_replace_string(text, old_string, new_string, nl, max_bytes) do
+    {clean_old, clean_new} = maybe_strip_hashline_prefixes(old_string, new_string)
+
+    if clean_old != old_string and clean_old != "" do
+      case exact_replace_once(text, clean_old, clean_new, nl, max_bytes) do
+        {:ok, _, _} = ok -> ok
+        {:error, :ambiguous_match} = err -> err
+        {:error, :file_too_large} = err -> err
+        _ -> run_fuzzy_cascade(text, clean_old, clean_new, nl, max_bytes)
+      end
+    else
+      run_fuzzy_cascade(text, old_string, new_string, nl, max_bytes)
+    end
+  end
+
+  defp maybe_strip_hashline_prefixes(old_string, new_string) do
+    old_lines = String.split(String.replace(old_string, "\r\n", "\n"), "\n")
+
+    if old_lines != [] and Enum.all?(old_lines, &Regex.match?(@hashline_prefix_re, &1)) do
+      stripped_old = Enum.map_join(old_lines, "\n", &Regex.replace(@hashline_prefix_re, &1, ""))
+      new_lines = String.split(String.replace(new_string, "\r\n", "\n"), "\n")
+
+      stripped_new =
+        if new_lines != [] and Enum.all?(new_lines, &Regex.match?(@hashline_prefix_re, &1)) do
+          Enum.map_join(new_lines, "\n", &Regex.replace(@hashline_prefix_re, &1, ""))
+        else
+          new_string
+        end
+
+      {stripped_old, stripped_new}
+    else
+      {old_string, new_string}
+    end
+  end
+
+  defp exact_replace_once(text, old_string, new_string, nl, max_bytes) do
+    normalized_new = normalize_newlines(new_string, nl)
+
+    case resolve_search_target(text, old_string, nl) do
+      nil ->
+        {:error, :not_found}
+
+      matched ->
+        delta = byte_size(normalized_new) - byte_size(matched)
+
+        case scan_matches_bounded(text, matched, false, delta, max_bytes) do
+          {:ok, [], 0} -> {:error, :not_found}
+          {:ok, matches, count} -> {:ok, apply_matches(text, matches, normalized_new), count}
+          {:error, _} = err -> err
+        end
+    end
+  end
+
+  defp run_fuzzy_cascade(text, old_string, new_string, nl, max_bytes) do
+    file_lines = split_lines(text)
+    file_bodies = Enum.map(file_lines, &elem(&1, 0))
+    old_lines = split_raw_lines(old_string)
+
+    strategies = [
+      fn -> match_indent_flexible(text, file_bodies, old_lines, new_string, max_bytes) end,
+      fn -> match_line_trimmed(text, file_bodies, old_lines, new_string, max_bytes) end,
+      fn -> match_trimmed_boundary(text, file_bodies, old_string, new_string, nl, max_bytes) end,
+      fn ->
+        match_escape_and_unicode(text, file_bodies, old_string, new_string, nl, max_bytes)
+      end,
+      fn -> match_safe_block_anchor(text, file_bodies, old_lines, new_string, max_bytes) end
+    ]
+
+    Enum.reduce_while(strategies, {:error, :not_found}, fn strategy, _acc ->
+      case strategy.() do
+        {:ok, _, _} = ok -> {:halt, ok}
+        {:error, :ambiguous_match} = err -> {:halt, err}
+        {:error, :file_too_large} = err -> {:halt, err}
+        {:error, :not_found} -> {:cont, {:error, :not_found}}
+      end
+    end)
+  end
+
+  defp split_raw_lines(str) do
+    normalized = String.replace(str, "\r\n", "\n")
+
+    normalized
+    |> String.replace_suffix("\n", "")
+    |> String.split("\n")
+  end
+
+  # Level 2: LineTrimmed
+  defp match_line_trimmed(text, file_bodies, old_lines, new_string, max_bytes) do
+    target = Enum.map(old_lines, &String.trim/1)
+    len = length(target)
+
+    if len == 0 or Enum.all?(target, &(&1 == "")) do
+      {:error, :not_found}
+    else
+      trimmed_file = Enum.map(file_bodies, &String.trim/1)
+      matches = find_window_indices(trimmed_file, target, len)
+
+      case matches do
+        [] -> {:error, :not_found}
+        [idx] -> replace_line_range(text, idx + 1, idx + len, new_string, max_bytes)
+        _many -> {:error, :ambiguous_match}
+      end
+    end
+  end
+
+  # Level 3: IndentationFlexible (dedent + re-indent new_string by matched indent delta)
+  defp match_indent_flexible(text, file_bodies, old_lines, new_string, max_bytes) do
+    len = length(old_lines)
+    old_indent = common_indent(old_lines)
+    dedented_old = Enum.map(old_lines, &strip_prefix_indent(&1, old_indent))
+
+    if len == 0 or Enum.all?(dedented_old, &(String.trim(&1) == "")) do
+      {:error, :not_found}
+    else
+      total = length(file_bodies)
+
+      matches =
+        if total < len do
+          []
+        else
+          for idx <- 0..(total - len),
+              window = Enum.slice(file_bodies, idx, len),
+              win_indent = common_indent(window),
+              Enum.map(window, &strip_prefix_indent(&1, win_indent)) == dedented_old do
+            {idx, win_indent}
+          end
+        end
+
+      case matches do
+        [] ->
+          {:error, :not_found}
+
+        [{idx, win_indent}] ->
+          adjusted_new = reindent_block(new_string, old_indent, win_indent)
+          replace_line_range(text, idx + 1, idx + len, adjusted_new, max_bytes)
+
+        _many ->
+          {:error, :ambiguous_match}
+      end
+    end
+  end
+
+  # Level 4: TrimmedBoundary (strip accidental leading/trailing blank lines)
+  defp match_trimmed_boundary(text, file_bodies, old_string, new_string, nl, max_bytes) do
+    trimmed_old = String.trim(old_string, "\n") |> String.trim("\r")
+
+    if trimmed_old == "" or trimmed_old == old_string do
+      {:error, :not_found}
+    else
+      trimmed_new = String.trim(new_string, "\n") |> String.trim("\r")
+
+      case exact_replace_once(text, trimmed_old, trimmed_new, nl, max_bytes) do
+        {:ok, _, _} = ok ->
+          ok
+
+        {:error, :not_found} ->
+          match_line_trimmed(
+            text,
+            file_bodies,
+            split_raw_lines(trimmed_old),
+            trimmed_new,
+            max_bytes
+          )
+
+        err ->
+          err
+      end
+    end
+  end
+
+  # Level 5: EscapeNormalized + Unicode smart-quote/dash normalization
+  defp match_escape_and_unicode(text, file_bodies, old_string, new_string, _nl, max_bytes) do
+    norm_old = old_string |> unescape_literals() |> normalize_unicode_punct()
+    norm_old_lines = split_raw_lines(norm_old) |> Enum.map(&String.trim/1)
+    len = length(norm_old_lines)
+
+    if len == 0 or Enum.all?(norm_old_lines, &(&1 == "")) do
+      {:error, :not_found}
+    else
+      norm_file =
+        Enum.map(file_bodies, fn l -> l |> normalize_unicode_punct() |> String.trim() end)
+
+      case find_window_indices(norm_file, norm_old_lines, len) do
+        [] -> {:error, :not_found}
+        [idx] -> replace_line_range(text, idx + 1, idx + len, new_string, max_bytes)
+        _many -> {:error, :ambiguous_match}
+      end
+    end
+  end
+
+  # Level 6: SafeBlockAnchor (>= 3 lines, exact trimmed first+last line, middle similarity >= 0.85)
+  defp match_safe_block_anchor(text, file_bodies, old_lines, new_string, max_bytes) do
+    len = length(old_lines)
+
+    if len < 3 or length(file_bodies) < len do
+      {:error, :not_found}
+    else
+      first_t = String.trim(hd(old_lines))
+      last_t = String.trim(List.last(old_lines))
+      mid_old = old_lines |> Enum.slice(1..(len - 2)) |> Enum.map_join("\n", &String.trim/1)
+
+      if first_t == "" or last_t == "" do
+        {:error, :not_found}
+      else
+        total = length(file_bodies)
+
+        scored =
+          for idx <- 0..(total - len),
+              String.trim(Enum.at(file_bodies, idx)) == first_t,
+              String.trim(Enum.at(file_bodies, idx + len - 1)) == last_t do
+            mid_win =
+              file_bodies
+              |> Enum.slice((idx + 1)..(idx + len - 2))
+              |> Enum.map_join("\n", &String.trim/1)
+
+            {idx, String.jaro_distance(mid_old, mid_win)}
+          end
+
+        high = Enum.filter(scored, fn {_idx, score} -> score >= 0.85 end)
+
+        case high do
+          [{idx, _score}] ->
+            # Ensure no second close competitor exists
+            others = Enum.count(scored, fn {i, score} -> i != idx and score >= 0.75 end)
+
+            if others == 0 do
+              replace_line_range(text, idx + 1, idx + len, new_string, max_bytes)
+            else
+              {:error, :ambiguous_match}
+            end
+
+          [] ->
+            {:error, :not_found}
+
+          _many ->
+            {:error, :ambiguous_match}
+        end
+      end
+    end
+  end
+
+  defp find_window_indices(list, target, len) do
+    total = length(list)
+
+    if total < len do
+      []
+    else
+      Enum.reduce(0..(total - len), [], fn idx, acc ->
+        if Enum.slice(list, idx, len) == target, do: [idx | acc], else: acc
+      end)
+      |> Enum.reverse()
+    end
+  end
+
+  defp common_indent(lines) do
+    lines
+    |> Enum.reject(&(String.trim(&1) == ""))
+    |> Enum.map(&leading_ws/1)
+    |> case do
+      [] -> ""
+      indents -> Enum.min_by(indents, &byte_size/1)
+    end
+  end
+
+  defp leading_ws(line) do
+    case Regex.run(~r/\A[ \t]*/, line) do
+      [ws] -> ws
+      _ -> ""
+    end
+  end
+
+  defp strip_prefix_indent(line, ""), do: line
+
+  defp strip_prefix_indent(line, indent) do
+    if String.starts_with?(line, indent) do
+      String.replace_prefix(line, indent, "")
+    else
+      String.trim_leading(line)
+    end
+  end
+
+  defp reindent_block(new_string, old_indent, win_indent) when old_indent == win_indent,
+    do: new_string
+
+  defp reindent_block(new_string, old_indent, win_indent) do
+    new_string
+    |> String.replace("\r\n", "\n")
+    |> String.split("\n")
+    |> Enum.map_join("\n", fn line ->
+      if String.trim(line) == "" do
+        ""
+      else
+        win_indent <> strip_prefix_indent(line, old_indent)
+      end
+    end)
+  end
+
+  defp unescape_literals(str) do
+    str
+    |> String.replace("\\n", "\n")
+    |> String.replace("\\t", "\t")
+    |> String.replace("\\\"", "\"")
+  end
+
+  defp normalize_unicode_punct(str) do
+    str
+    |> String.replace(["\u2018", "\u2019", "\u201A", "\u201B"], "'")
+    |> String.replace(["\u201C", "\u201D", "\u201E", "\u201F"], "\"")
+    |> String.replace(["\u2013", "\u2014", "\u2212"], "-")
+    |> String.replace("\u00A0", " ")
   end
 end

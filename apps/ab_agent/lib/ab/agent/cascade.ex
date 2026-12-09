@@ -27,7 +27,7 @@ defmodule AB.Agent.Cascade do
   """
   @spec route(map(), :turn | :compact) :: {effort(), atom()}
   def route(%{} = snapshot, :compact) do
-    if adaptive_enabled?(snapshot), do: {:low, :compaction}, else: {nil, :disabled}
+    if adaptive_enabled?(snapshot), do: {:none, :compaction}, else: {nil, :disabled}
   end
 
   def route(%{} = snapshot, :turn) do
@@ -48,10 +48,9 @@ defmodule AB.Agent.Cascade do
 
         {effort, trigger} =
           cond do
-            turns == 0 -> {:medium, :plan_turn}
-            loop_hit? -> {:high, :doom_loop_recovery}
-            recent_failures >= 2 -> {:medium, :error_recovery}
-            true -> {:low, :exec_turn}
+            loop_hit? -> {:medium, :doom_loop_recovery}
+            recent_failures >= 2 -> {:low, :error_recovery}
+            true -> {:none, :exec_turn}
           end
 
         Telemetry.execute(

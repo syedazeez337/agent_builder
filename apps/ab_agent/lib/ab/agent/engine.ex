@@ -30,6 +30,15 @@ defmodule AB.Agent.Engine do
   @read_only_tool_names MapSet.new(["read_file", "search", "list_files"])
   @max_parallel_reads 8
   @max_incomplete_retries 2
+  @default_max_model_retries 4
+  @retryable_model_errors [
+    :timeout_unknown_outcome,
+    :rate_limited,
+    :overloaded,
+    :transport,
+    :server_error,
+    :unavailable
+  ]
   @dispatch_max_output_bytes 512 * 1024
   @max_transcript_bytes 2 * 1024 * 1024
   @reasons %{
@@ -81,7 +90,7 @@ defmodule AB.Agent.Engine do
 
   def restore(store, snapshot, projection, cancelled?) do
     with {:ok, projection} <- reconcile(store, projection) do
-      recovered = apply_tail(snapshot, projection)
+      recovered = apply_tail(snapshot, projection, cancelled?)
 
       updated =
         if cancelled? and is_nil(recovered["result"]),
@@ -109,27 +118,67 @@ defmodule AB.Agent.Engine do
 
   defp reconcile(_, projection), do: {:ok, projection}
 
-  defp apply_tail(snapshot, %{intent: nil}), do: snapshot
+  defp apply_tail(snapshot, %{intent: nil}, _cancelled?), do: snapshot
 
-  defp apply_tail(snapshot, %{intent: %{operation: operation}, outcome: %{status: :ambiguous}})
+  defp apply_tail(
+         snapshot,
+         %{intent: %{operation: operation}, outcome: %{status: :ambiguous}},
+         cancelled?
+       )
        when operation in ["model_turn", "model_compaction"] do
-    snapshot |> Map.update!("turns", &(&1 + 1)) |> finish(:model_outcome_unknown)
+    max_retries = max_model_retries(snapshot)
+    max_total = max(max_retries * 3, 15)
+    consecutive = (snapshot["model_retries"] || 0) + 1
+    total = (snapshot["total_model_retries"] || 0) + 1
+
+    # Operator cancel during an active model call always preserves the hold.
+    # Unplanned crash recovery retries if within bounded retry budget.
+    if not cancelled? and consecutive <= max_retries and total <= max_total do
+      snapshot
+      |> Map.put("model_retries", consecutive)
+      |> Map.put("total_model_retries", total)
+    else
+      snapshot |> Map.update!("turns", &(&1 + 1)) |> finish(:model_outcome_unknown)
+    end
   end
 
-  defp apply_tail(snapshot, %{outcome: %{status: :ambiguous}}),
+  defp apply_tail(snapshot, %{outcome: %{status: :ambiguous}}, _cancelled?),
     do: finish(snapshot, :tool_outcome_unknown)
 
-  defp apply_tail(snapshot, %{outcome: outcome}),
+  defp apply_tail(snapshot, %{outcome: outcome}, _cancelled?),
     do: add_tool_result(snapshot, tool_text(outcome))
 
   def step(store, snapshot, seq, runtime, deadline) do
     cond do
-      snapshot["result"] -> {:ok, store, snapshot, seq}
-      Clock.remaining(runtime.clock, deadline) == 0 -> save(store, finish(snapshot, :deadline))
-      reason = exhaustion(snapshot) -> save(store, finish(snapshot, reason))
-      snapshot["pending"] != [] -> run_tool(store, snapshot, seq, runtime, deadline)
-      compact?(snapshot) -> model(store, snapshot, runtime, deadline, :compact)
-      true -> model(store, snapshot, runtime, deadline, :turn)
+      snapshot["result"] ->
+        {:ok, store, snapshot, seq}
+
+      Clock.remaining(runtime.clock, deadline) == 0 ->
+        save(store, finish(snapshot, :deadline))
+
+      reason = exhaustion(snapshot) ->
+        save(store, finish(snapshot, reason))
+
+      snapshot["pending"] != [] ->
+        run_tool(store, snapshot, seq, runtime, deadline)
+
+      compact?(snapshot) ->
+        case prune_old_tool_outputs(snapshot) do
+          {:pruned, pruned_snapshot} ->
+            with {:ok, store, pruned_snapshot, _next_seq} <- save(store, pruned_snapshot) do
+              if compact?(pruned_snapshot) do
+                model(store, pruned_snapshot, runtime, deadline, :compact)
+              else
+                model(store, pruned_snapshot, runtime, deadline, :turn)
+              end
+            end
+
+          :unchanged ->
+            model(store, snapshot, runtime, deadline, :compact)
+        end
+
+      true ->
+        model(store, snapshot, runtime, deadline, :turn)
     end
   end
 
@@ -224,7 +273,16 @@ defmodule AB.Agent.Engine do
             adapter.turn(request, options)
           end
 
-        handle_model_outcome(outcome, request, store, snapshot, {intent, seq}, runtime, kind)
+        handle_model_outcome(
+          outcome,
+          request,
+          store,
+          snapshot,
+          {intent, seq},
+          runtime,
+          kind,
+          deadline
+        )
       end
     end
   end
@@ -236,7 +294,8 @@ defmodule AB.Agent.Engine do
          snapshot,
          {intent, _},
          runtime,
-         kind
+         kind,
+         _deadline
        ) do
     secrets = Options.secrets()
 
@@ -245,6 +304,7 @@ defmodule AB.Agent.Engine do
 
     updated =
       snapshot
+      |> Map.put("model_retries", 0)
       |> account(response, request)
       |> Map.put("target", target)
       |> apply_response(response, secrets, kind)
@@ -258,28 +318,92 @@ defmodule AB.Agent.Engine do
   end
 
   defp handle_model_outcome(
-         {:error, %Error{type: :timeout_unknown_outcome}},
+         {:error, %Error{type: type} = error},
          _request,
          store,
          snapshot,
          {intent, seq},
-         _runtime,
-         _kind
-       ) do
-    with {:ok, _} <- Store.outcome(store, intent, :ambiguous, nil),
-         {:ok, projection} <- Store.projection(store, seq) do
-      restore(store, snapshot, projection, false)
+         runtime,
+         _kind,
+         deadline
+       )
+       when type in @retryable_model_errors do
+    max_retries = max_model_retries(snapshot)
+    max_total = max(max_retries * 3, 15)
+    consecutive = (snapshot["model_retries"] || 0) + 1
+    total = (snapshot["total_model_retries"] || 0) + 1
+    remaining = Clock.remaining(runtime.clock, deadline)
+    outcome_status = if type == :timeout_unknown_outcome, do: :ambiguous, else: :failed
+
+    if consecutive <= max_retries and total <= max_total and remaining > 2_000 do
+      delay_ms = retry_backoff_ms(consecutive, error.retry_after_ms, remaining)
+
+      updated =
+        snapshot
+        |> Map.put("model_retries", consecutive)
+        |> Map.put("total_model_retries", total)
+
+      extra = %{
+        "retryable" => true,
+        "error_type" => Atom.to_string(type),
+        "attempt" => consecutive
+      }
+
+      with {:ok, next_seq} <-
+             Store.outcome(store, intent, outcome_status, updated, nil, extra) do
+        :telemetry.execute(
+          [:ab, :agent, :model_retry],
+          %{attempt: consecutive, total_attempts: total, delay_ms: delay_ms},
+          %{run_id: store.run.id, reason: type, target: snapshot["target"]}
+        )
+
+        {:retry_after, delay_ms, store, updated, next_seq}
+      end
+    else
+      if type == :timeout_unknown_outcome do
+        with {:ok, _} <- Store.outcome(store, intent, :ambiguous, nil),
+             {:ok, projection} <- Store.projection(store, seq) do
+          restore(store, snapshot, projection, true)
+        end
+      else
+        updated = snapshot |> Map.update!("turns", &(&1 + 1)) |> finish(:provider_unavailable)
+        record_model(store, intent, :failed, updated)
+      end
     end
   end
 
-  defp handle_model_outcome({:error, %Error{type: type}}, _, store, snapshot, {intent, _}, _, _) do
-    reason =
-      if type in [:overloaded, :rate_limited, :transport, :server_error, :unavailable],
-        do: :provider_unavailable,
-        else: :provider_failed
-
-    updated = snapshot |> Map.update!("turns", &(&1 + 1)) |> finish(reason)
+  defp handle_model_outcome(
+         {:error, %Error{type: _type}},
+         _,
+         store,
+         snapshot,
+         {intent, _},
+         _,
+         _,
+         _
+       ) do
+    updated = snapshot |> Map.update!("turns", &(&1 + 1)) |> finish(:provider_failed)
     record_model(store, intent, :failed, updated)
+  end
+
+  defp max_model_retries(snapshot) do
+    case get_in(snapshot, ["limits", "max_model_retries"]) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> @default_max_model_retries
+    end
+  end
+
+  defp retry_backoff_ms(attempt, retry_after_ms, remaining_ms) do
+    base_ms = min(30_000, 1_000 * Integer.pow(2, min(attempt - 1, 5)))
+
+    raw_delay =
+      if is_integer(retry_after_ms) and retry_after_ms > 0 do
+        retry_after_ms
+      else
+        :rand.uniform(base_ms)
+      end
+
+    min(raw_delay, max(remaining_ms - 1_000, 100))
   end
 
   defp record_model(store, intent, status, snapshot, target \\ nil) do
@@ -432,11 +556,59 @@ defmodule AB.Agent.Engine do
     end
   end
 
+  @prune_protect_tokens 40_000
+  @prune_minimum_tokens 20_000
+  @pruned_placeholder "[Old tool result content cleared]"
+
   defp compact?(snapshot) do
     length(snapshot["groups"]) >= 2 and
       estimate([snapshot["base"], snapshot["summary"], snapshot["groups"]]) >=
         snapshot["limits"]["context_tokens"]
   end
+
+  # OpenCode-style pre-compaction pruning (#142): walk backward protecting the
+  # most recent 40k tokens of tool outputs, clearing older tool results only
+  # when at least 20k tokens can be reclaimed.
+  defp prune_old_tool_outputs(%{"groups" => groups} = snapshot) when is_list(groups) do
+    {rev_groups, _protected, reclaimed} =
+      groups
+      |> Enum.reverse()
+      |> Enum.reduce({[], 0, 0}, fn group, {acc, protected, saved} ->
+        {rev_msgs, next_prot, next_saved} =
+          group
+          |> Enum.reverse()
+          |> Enum.reduce({[], protected, saved}, fn
+            ["tool_result", id, text], {m_acc, prot, rec}
+            when is_binary(text) and text != @pruned_placeholder ->
+              toks = estimate(text)
+
+              if prot >= @prune_protect_tokens and toks > 32 do
+                {[["tool_result", id, @pruned_placeholder] | m_acc], prot, rec + toks}
+              else
+                {[["tool_result", id, text] | m_acc], prot + toks, rec}
+              end
+
+            msg, {m_acc, prot, rec} ->
+              {[msg | m_acc], prot, rec}
+          end)
+
+        {[rev_msgs | acc], next_prot, next_saved}
+      end)
+
+    if reclaimed >= @prune_minimum_tokens do
+      :telemetry.execute(
+        [:ab, :agent, :context_pruned],
+        %{reclaimed_tokens: reclaimed},
+        %{mode: snapshot["mode"] || "native"}
+      )
+
+      {:pruned, Map.put(snapshot, "groups", rev_groups)}
+    else
+      :unchanged
+    end
+  end
+
+  defp prune_old_tool_outputs(_), do: :unchanged
 
   defp estimate(value), do: div(approx_json_bytes(value) + 3, 4)
 
@@ -690,14 +862,14 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp recover_tool(store, snapshot, %{intent: nil}, result, _call, clock, nudge) do
+  defp recover_tool(store, snapshot, %{intent: nil}, result, call, clock, nudge) do
     case result do
       {:error, {:journal_error, _}} ->
         {:error, :journal_unavailable}
 
       {:error, reason} ->
         snapshot
-        |> add_tool_result(format_rejection(reason) <> (nudge || ""), clock)
+        |> add_tool_result(format_rejection(reason, call) <> (nudge || ""), clock)
         |> maybe_write_transcript_end_of_batch(store)
         |> then(&save(store, &1))
 
@@ -882,18 +1054,30 @@ defmodule AB.Agent.Engine do
          opts
        )
        when is_binary(path) and is_binary(snapshot) and is_binary(content) do
+    anchored = format_hashline_content(content, start_line)
+
     body =
       middle_truncate(
-        content,
-        10_000,
+        anchored,
+        12_000,
+        6_000,
         5_000,
-        4_000,
         "use start_line/end_line to read specific lines",
         opts
       )
 
     "path: #{path} (lines #{start_line}-#{end_line}/#{total_lines}, snapshot: #{snapshot})\n" <>
       body
+  end
+
+  defp format_tool_payload(
+         %{"path" => path, "diagnostics" => diags} = map,
+         opts
+       )
+       when is_binary(path) and is_binary(diags) and diags != "" do
+    base = map |> Map.delete("diagnostics") |> JSON.encode!()
+    text = "#{base}\n<diagnostics file=\"#{path}\">\n#{diags}\n</diagnostics>"
+    middle_truncate(text, 16_000, 8_000, 6_000, nil, opts)
   end
 
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
@@ -1080,6 +1264,38 @@ defmodule AB.Agent.Engine do
     if body == "", do: header, else: header <> "\n" <> body
   end
 
+  defp format_error_value(:invalid_edit_mode) do
+    "invalid_edit_mode: provide one of: (1) old_string + new_string, " <>
+      "(2) start_anchor (+ optional end_anchor) + new_string, " <>
+      "(3) start_line (+ optional end_line) + new_string, or " <>
+      "(4) edits: [{old_string, new_string}]."
+  end
+
+  defp format_error_value(:not_found) do
+    "not_found: old_string did not match the file. Re-read the target lines with read_file " <>
+      "and either pass exact old_string/new_string or use start_anchor/end_anchor from the read_file output."
+  end
+
+  defp format_error_value(:ambiguous_match) do
+    "ambiguous_match: old_string matched multiple locations. Include 2-3 more surrounding lines " <>
+      "of context, set replace_all: true, or use start_anchor/end_anchor."
+  end
+
+  defp format_error_value({:stale_anchor, line_no, expected, actual}) do
+    "stale_anchor: line #{line_no} hash changed (expected #{expected}, actual #{actual}). " <>
+      "Re-read the file with read_file to get current anchors."
+  end
+
+  defp format_error_value(:command_must_be_executable_name) do
+    "command_must_be_executable_name: \"command\" must be a single executable name without spaces or " <>
+      "shell operators (&&, ||, |, ;). Pass flags/arguments in \"args\" and chain sequential commands with \"then\"."
+  end
+
+  defp format_error_value(:enoent) do
+    "enoent: file or executable not found. For shell, pass only the program name in \"command\" " <>
+      "(no spaces or shell operators like &&/|) and pass arguments in \"args\" (or chain commands with \"then\")."
+  end
+
   defp format_error_value(value) when is_binary(value), do: value
   defp format_error_value(value) when is_atom(value), do: Atom.to_string(value)
 
@@ -1091,9 +1307,44 @@ defmodule AB.Agent.Engine do
 
   defp format_error_value(value), do: inspect(value, limit: 20, printable_limit: 512)
 
-  defp format_rejection(reason) do
+  defp format_hashline_content("", _start_line), do: ""
+
+  defp format_hashline_content(content, start_line)
+       when is_binary(content) and is_integer(start_line) and start_line >= 1 do
+    normalized = String.replace(content, "\r\n", "\n")
+    trimmed = String.replace_suffix(normalized, "\n", "")
+    lines = String.split(trimmed, "\n")
+    AB.Tools.Native.Hashline.format_lines(lines, start_line)
+  end
+
+  defp format_hashline_content(content, _start_line), do: content
+
+  defp format_rejection(reason, call \\ nil)
+
+  defp format_rejection({:invalid_input, :schema_validation_failed}, [_, tool_name, args])
+       when is_binary(tool_name) and is_map(args) do
+    details = describe_schema_errors(tool_name, args)
+    "Tool rejected: schema validation failed for #{tool_name}: #{details}"
+  end
+
+  defp format_rejection(reason, _call) do
     safe = Redact.redact(reason, Options.secrets())
     "Tool rejected: " <> inspect(safe, limit: 20, printable_limit: 512)
+  end
+
+  defp describe_schema_errors(tool_name, args) do
+    with {:ok, entry} <- Registry.fetch(AB.Agent.Tools, tool_name),
+         {:error, errors} when is_list(errors) and errors != [] <-
+           AB.Data.Schema.validate(entry.input_schema, args, max_errors: 5) do
+      Enum.map_join(errors, "; ", fn err ->
+        loc = if err.instance_path == "", do: "root", else: err.instance_path
+        "#{loc} (#{err.keyword}): #{err.message}"
+      end)
+    else
+      _ -> "check required fields and types against the tool schema"
+    end
+  rescue
+    _ -> "check required fields and types against the tool schema"
   end
 
   defp tool_text(%{status: :succeeded, details: %{"output" => output} = details}) do

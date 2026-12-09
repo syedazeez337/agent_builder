@@ -145,6 +145,7 @@ defmodule AB.Agent.FailoverTest do
                task: "Wait",
                provider: :failover,
                provider_options: [target_timeouts: %{crowllm: 250}],
+               max_model_retries: 0,
                notify: owner
              )
 

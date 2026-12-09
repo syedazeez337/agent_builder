@@ -123,14 +123,15 @@ defmodule AB.Tools.Native.EditFile do
          {:ok, recheck_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
          :ok <- Lines.verify_snapshot(recheck_bytes, effective_snapshot),
          {:ok, _written_path} <- Files.write(canonical, updated_bytes) do
-      {:ok,
-       %{
-         "path" => PathGuard.display_path(canonical, context.worktree),
-         "snapshot" => Lines.snapshot_tag(updated_bytes),
-         "bytes_written" => byte_size(updated_bytes),
-         "replacements" => replacements,
-         "line_ending" => Atom.to_string(Lines.detect_line_ending(updated_bytes))
-       }}
+      base_result = %{
+        "path" => PathGuard.display_path(canonical, context.worktree),
+        "snapshot" => Lines.snapshot_tag(updated_bytes),
+        "bytes_written" => byte_size(updated_bytes),
+        "replacements" => replacements,
+        "line_ending" => Atom.to_string(Lines.detect_line_ending(updated_bytes))
+      }
+
+      {:ok, maybe_attach_diagnostics(base_result, canonical)}
     end
   end
 
@@ -170,37 +171,32 @@ defmodule AB.Tools.Native.EditFile do
     has_old? = Map.has_key?(input, "old_string")
     has_new? = Map.has_key?(input, "new_string")
     has_start? = Map.has_key?(input, "start_line")
-    has_end? = Map.has_key?(input, "end_line")
     has_sa? = Map.has_key?(input, "start_anchor")
     has_ea? = Map.has_key?(input, "end_anchor")
     has_edits? = Map.has_key?(input, "edits")
 
     cond do
-      has_sa? and has_ea? and has_new? and not has_old? and not has_start? and not has_end? and
-          not has_edits? ->
-        {:ok,
-         {:anchors, Map.fetch!(input, "start_anchor"), Map.fetch!(input, "end_anchor"),
-          Map.fetch!(input, "new_string")}}
+      has_sa? and has_new? and not has_old? and not has_edits? ->
+        start_a = Map.fetch!(input, "start_anchor")
+        end_a = Map.get(input, "end_anchor") || start_a
+        {:ok, {:anchors, start_a, end_a, Map.fetch!(input, "new_string")}}
 
-      has_edits? and not has_old? and not has_new? and not has_start? and not has_end? and
-        not has_sa? and not has_ea? ->
+      has_edits? and not has_old? and not has_new? and not has_sa? and not has_ea? ->
         case Map.fetch!(input, "edits") do
           edits when is_list(edits) and edits != [] -> {:ok, {:multi, edits}}
           _ -> {:error, :invalid_edit_mode}
         end
 
-      has_old? and has_new? and not has_start? and not has_end? and not has_edits? and
-        not has_sa? and not has_ea? ->
+      has_old? and has_new? and not has_edits? and not has_sa? and not has_ea? ->
         replace_all? = Map.get(input, "replace_all", false)
 
         {:ok,
          {:string, Map.fetch!(input, "old_string"), Map.fetch!(input, "new_string"), replace_all?}}
 
-      not has_old? and has_new? and has_start? and has_end? and not has_edits? and not has_sa? and
-          not has_ea? ->
-        {:ok,
-         {:lines, Map.fetch!(input, "start_line"), Map.fetch!(input, "end_line"),
-          Map.fetch!(input, "new_string")}}
+      not has_old? and has_new? and has_start? and not has_edits? and not has_sa? and not has_ea? ->
+        start_l = Map.fetch!(input, "start_line")
+        end_l = Map.get(input, "end_line") || start_l
+        {:ok, {:lines, start_l, end_l, Map.fetch!(input, "new_string")}}
 
       true ->
         {:error, :invalid_edit_mode}
@@ -262,5 +258,27 @@ defmodule AB.Tools.Native.EditFile do
 
   defp verify_optional_snapshot(bytes, snapshot) do
     with :ok <- Lines.verify_snapshot(bytes, snapshot), do: {:ok, snapshot}
+  end
+
+  defp maybe_attach_diagnostics(result, canonical_path) do
+    if Code.ensure_loaded?(AB.LSP.Diagnostics) and
+         function_exported?(AB.LSP.Diagnostics, :check_file, 1) do
+      case apply(AB.LSP.Diagnostics, :check_file, [canonical_path]) do
+        {:ok, [_ | _] = diags} ->
+          formatted =
+            Enum.map_join(diags, "\n", fn d ->
+              "line #{d.line}: #{d.message}"
+            end)
+
+          Map.put(result, "diagnostics", formatted)
+
+        _ ->
+          result
+      end
+    else
+      result
+    end
+  rescue
+    _ -> result
   end
 end

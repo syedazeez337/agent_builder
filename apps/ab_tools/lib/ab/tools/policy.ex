@@ -357,14 +357,15 @@ defmodule AB.Tools.Policy do
   defp resolve_and_check_paths(%Role{path_scopes: scopes}, path_fields, input, worktree) do
     Enum.reduce_while(path_fields, {:ok, input}, fn field, {:ok, acc_input} ->
       case Map.fetch(acc_input, field) do
-        :error ->
-          {:halt, {:error, {:forbidden, {:missing_path, field}}}}
-
-        {:ok, nil} ->
-          {:halt, {:error, {:forbidden, {:missing_path, field}}}}
-
-        {:ok, ""} ->
-          {:halt, {:error, {:forbidden, {:missing_path, field}}}}
+        missing when missing in [:error, {:ok, nil}, {:ok, ""}] ->
+          if field == "cwd" and is_binary(worktree) and worktree != "" do
+            case resolve_single_path(scopes, field, worktree, worktree) do
+              {:ok, resolved} -> {:cont, {:ok, Map.put(acc_input, field, resolved)}}
+              {:error, _reason} = error -> {:halt, error}
+            end
+          else
+            {:halt, {:error, {:forbidden, {:missing_path, field}}}}
+          end
 
         {:ok, path} when is_binary(path) ->
           case resolve_single_path(scopes, field, path, worktree) do
