@@ -80,18 +80,10 @@ defmodule AB.Factory.Experiment do
       |> Enum.map(fn entry ->
         case String.split(String.trim(entry), ":", parts: 2) do
           [harness, model] when harness != "" ->
-            %{
-              harness: String.trim(harness),
-              model: String.trim(model),
-              provider: if(String.trim(harness) == "native", do: :failover, else: nil)
-            }
+            build_worker_spec(String.trim(harness), String.trim(model))
 
           [harness] when harness != "" ->
-            %{
-              harness: String.trim(harness),
-              model: nil,
-              provider: if(String.trim(harness) == "native", do: :failover, else: nil)
-            }
+            build_worker_spec(String.trim(harness), nil)
 
           _ ->
             nil
@@ -452,10 +444,23 @@ defmodule AB.Factory.Experiment do
     cfg
     |> Map.put(:root, agent_home)
     |> Map.put(:provider, worker[:provider] || :failover)
-    |> Map.put(:max_turns, 32)
+    |> Map.put(:mode, worker[:agent_mode] || :native)
+    |> Map.put(:max_turns, 48)
   end
 
   defp maybe_put_native_opts(cfg, _worker, _ctx, _issue_id), do: cfg
+
+  defp build_worker_spec("freehand", model) do
+    %{harness: "native", agent_mode: :freehand, model: model, provider: :failover}
+  end
+
+  defp build_worker_spec("native", model) do
+    %{harness: "native", agent_mode: :native, model: model, provider: :failover}
+  end
+
+  defp build_worker_spec(harness, model) do
+    %{harness: harness, model: model, provider: nil}
+  end
 
   defp build_prompt(issue, ctx) do
     check_line =

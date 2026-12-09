@@ -97,6 +97,10 @@ defmodule AB.Harness.Plugins.Native do
       :adapter,
       :provider_options,
       :model,
+      :mode,
+      :editable_context,
+      :chunk_timeout_ms,
+      :max_retries,
       :instruction_files,
       :skill_files,
       :max_turns,
@@ -120,10 +124,12 @@ defmodule AB.Harness.Plugins.Native do
       {:ab_agent_result, ^agent_id, %AgentResult{} = agent_res} ->
         Process.demonitor(mon, [:flush])
 
-        if is_integer(agent_res.tokens) and agent_res.tokens > 0 do
+        usage_payload = build_usage_payload(agent_res)
+
+        if map_size(usage_payload) > 0 do
           emit_telemetry_and_callback(
             brief.on_event,
-            Event.new(:usage, id(), brief.id, %{"output_tokens" => agent_res.tokens})
+            Event.new(:usage, id(), brief.id, usage_payload)
           )
         end
 
@@ -218,6 +224,10 @@ defmodule AB.Harness.Plugins.Native do
         true -> "native agent ended with #{res.status}"
       end
 
+    usage_map =
+      build_usage_payload(res)
+      |> Map.take(["input_tokens", "output_tokens", "cache_read_tokens"])
+
     Result.build(%{
       plugin: id(),
       plugin_version: @version,
@@ -225,13 +235,41 @@ defmodule AB.Harness.Plugins.Native do
       session_id: agent_id,
       exit_code: if(status == :completed, do: 0, else: 1),
       summary: summary,
-      usage: %{"output_tokens" => max(res.tokens || 0, 0)},
+      usage: if(map_size(usage_map) > 0, do: usage_map, else: nil),
       error: error,
       run_id: brief.id,
       issue_id: brief.issue_id,
-      metadata: %{"turns" => res.turns || 0, "target" => res.target}
+      metadata: %{
+        "turns" => res.turns || 0,
+        "target" => res.target,
+        "cost_usd" => nano_to_usd(res.cost_nano_usd)
+      }
     })
   end
+
+  defp build_usage_payload(%AgentResult{} = res) do
+    input = max(res.input_tokens || 0, 0)
+    cache_read = max(res.cache_read_tokens || 0, 0)
+    total = max(res.tokens || 0, 0)
+    uncached_input = max(input - cache_read, 0)
+    output = max(total - input, 0)
+    cost = nano_to_usd(res.cost_nano_usd)
+
+    %{}
+    |> maybe_put_pos("input_tokens", uncached_input)
+    |> maybe_put_pos("output_tokens", output)
+    |> maybe_put_pos("cache_read_tokens", cache_read)
+    |> maybe_put_cost("cost_usd", cost)
+  end
+
+  defp maybe_put_pos(map, key, val) when is_integer(val) and val > 0, do: Map.put(map, key, val)
+  defp maybe_put_pos(map, _key, _val), do: map
+
+  defp maybe_put_cost(map, key, val) when is_float(val) and val > 0.0, do: Map.put(map, key, val)
+  defp maybe_put_cost(map, _key, _val), do: map
+
+  defp nano_to_usd(n) when is_integer(n) and n > 0, do: Float.round(n / 1_000_000_000, 8)
+  defp nano_to_usd(_), do: nil
 
   defp forward_agent_event({:provider, :tool_use_start}, brief) do
     emit_telemetry_and_callback(
