@@ -204,7 +204,7 @@ defmodule AB.Factory.Experiment do
                 "issue_id" => sanitize_id(issue.id),
                 "title" => issue.title,
                 "url" => issue[:url],
-                "harness" => worker.harness,
+                "harness" => worker[:label] || worker.harness,
                 "model" => worker[:model],
                 "harness_status" => "task_exit",
                 "harness_error" => inspect(reason),
@@ -297,7 +297,7 @@ defmodule AB.Factory.Experiment do
             "issue_id" => issue_id,
             "title" => issue.title,
             "url" => issue[:url],
-            "harness" => worker.harness,
+            "harness" => worker[:label] || worker.harness,
             "model" => worker[:model],
             "harness_status" => "worktree_failed",
             "harness_error" => inspect(reason),
@@ -418,7 +418,7 @@ defmodule AB.Factory.Experiment do
       "issue_id" => issue_id,
       "title" => issue.title,
       "url" => issue[:url],
-      "harness" => worker.harness,
+      "harness" => worker[:label] || worker.harness,
       "model" => worker[:model],
       "session_id" => session_id,
       "harness_status" => harness_status,
@@ -451,15 +451,27 @@ defmodule AB.Factory.Experiment do
   defp maybe_put_native_opts(cfg, _worker, _ctx, _issue_id), do: cfg
 
   defp build_worker_spec("freehand", model) do
-    %{harness: "native", agent_mode: :freehand, model: model, provider: :failover}
+    %{
+      harness: "native",
+      label: "ab_freehand",
+      agent_mode: :freehand,
+      model: model,
+      provider: :failover
+    }
   end
 
   defp build_worker_spec("native", model) do
-    %{harness: "native", agent_mode: :native, model: model, provider: :failover}
+    %{
+      harness: "native",
+      label: "ab_native",
+      agent_mode: :native,
+      model: model,
+      provider: :failover
+    }
   end
 
   defp build_worker_spec(harness, model) do
-    %{harness: harness, model: model, provider: nil}
+    %{harness: harness, label: harness, model: model, provider: nil}
   end
 
   defp build_prompt(issue, ctx) do

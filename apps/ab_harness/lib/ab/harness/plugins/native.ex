@@ -99,6 +99,9 @@ defmodule AB.Harness.Plugins.Native do
       :model,
       :mode,
       :editable_context,
+      :system_prompt,
+      :turn_timeout_ms,
+      :max_output_tokens,
       :chunk_timeout_ms,
       :max_retries,
       :instruction_files,
@@ -116,6 +119,14 @@ defmodule AB.Harness.Plugins.Native do
         do: Keyword.delete(extra, :model),
         else: extra
 
+    extra =
+      if Keyword.has_key?(extra, :system_prompt) do
+        extra
+      else
+        mode = Keyword.get(extra, :mode, :native)
+        Keyword.put(extra, :system_prompt, AB.Agent.CLI.default_system_prompt(mode))
+      end
+
     Keyword.merge(base, extra)
   end
 
@@ -123,15 +134,6 @@ defmodule AB.Harness.Plugins.Native do
     receive do
       {:ab_agent_result, ^agent_id, %AgentResult{} = agent_res} ->
         Process.demonitor(mon, [:flush])
-
-        usage_payload = build_usage_payload(agent_res)
-
-        if map_size(usage_payload) > 0 do
-          emit_telemetry_and_callback(
-            brief.on_event,
-            Event.new(:usage, id(), brief.id, usage_payload)
-          )
-        end
 
         emit_telemetry_and_callback(
           brief.on_event,
@@ -271,17 +273,48 @@ defmodule AB.Harness.Plugins.Native do
   defp nano_to_usd(n) when is_integer(n) and n > 0, do: Float.round(n / 1_000_000_000, 8)
   defp nano_to_usd(_), do: nil
 
-  defp forward_agent_event({:provider, :tool_use_start}, brief) do
+  defp forward_agent_event({:model_started, %{turn: turn}}, brief) do
     emit_telemetry_and_callback(
       brief.on_event,
-      Event.new(:tool_call, id(), brief.id, %{"tool" => "native_tool", "status" => "started"})
+      Event.new(:status, id(), brief.id, %{"type" => "step_start", "turn" => turn})
     )
   end
 
-  defp forward_agent_event({:provider, :message_start}, brief) do
+  defp forward_agent_event({:turn_usage, %{} = meta}, brief) do
     emit_telemetry_and_callback(
       brief.on_event,
-      Event.new(:status, id(), brief.id, %{"type" => "step_start"})
+      Event.new(:status, id(), brief.id, %{
+        "type" => "step_finish",
+        "turn" => meta.turn,
+        "reason" => to_string(meta.stop_reason)
+      })
+    )
+
+    usage_payload =
+      %{}
+      |> maybe_put_pos("input_tokens", meta.input_tokens)
+      |> maybe_put_pos("output_tokens", meta.output_tokens)
+      |> maybe_put_pos("cache_read_tokens", meta.cache_read_tokens)
+      |> maybe_put_pos("cache_write_tokens", meta.cache_write_tokens)
+      |> maybe_put_cost("cost_usd", nano_to_usd(meta.cost_nano_usd))
+
+    if map_size(usage_payload) > 0 do
+      emit_telemetry_and_callback(
+        brief.on_event,
+        Event.new(:usage, id(), brief.id, usage_payload)
+      )
+    end
+  end
+
+  defp forward_agent_event({:tool_done, %{} = meta}, brief) do
+    emit_telemetry_and_callback(
+      brief.on_event,
+      Event.new(:tool_call, id(), brief.id, %{
+        "id" => meta.id,
+        "tool" => meta.tool,
+        "status" => meta.status,
+        "duration_ms" => meta.duration_ms
+      })
     )
   end
 

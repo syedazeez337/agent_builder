@@ -74,7 +74,9 @@ defmodule AB.Agent.Tools.FreehandExec do
           "command" => program,
           "args" => args,
           "cwd" => context.worktree,
-          "timeout_ms" => timeout_ms
+          "timeout_ms" => timeout_ms,
+          "max_output_bytes" => 65_536,
+          "output_mode" => "head_tail"
         },
         context,
         deadline
