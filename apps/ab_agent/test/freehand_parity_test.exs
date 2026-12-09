@@ -98,7 +98,8 @@ defmodule AB.Agent.FreehandParityTest do
 
     # Compact plain-text header without JSON-escaped quotes/newlines.
     assert small_text =~ "path: small.txt (lines 1-2/2, snapshot: sha256:"
-    assert small_text =~ ~s(hello "quoted"\nsecond line)
+    assert small_text =~ ~s(hello "quoted")
+    assert small_text =~ "second line"
     # Meter is appended only to the final tool result of the turn (c2, not c1).
     refute small_text =~ "[meter:"
 

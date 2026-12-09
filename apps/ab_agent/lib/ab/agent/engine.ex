@@ -240,7 +240,11 @@ defmodule AB.Agent.Engine do
     operation = if kind == :compact, do: "model_compaction", else: "model_turn"
 
     with {:ok, context} <- context(store, snapshot, runtime),
-         {:ok, tools} <- definitions(kind, context),
+         {:ok, tools} <-
+           if(kind == :turn,
+             do: definitions(:turn, context, snapshot["mode"]),
+             else: definitions(kind, context)
+           ),
          {:ok, intent, seq} <- Store.intent(store, operation) do
       turn_timeout = snapshot["limits"]["turn_timeout_ms"] || 180_000
       timeout = min(turn_timeout, Clock.remaining(runtime.clock, deadline))
@@ -680,9 +684,20 @@ defmodule AB.Agent.Engine do
 
   defp definitions(:compact, _), do: {:ok, []}
 
-  defp definitions(:turn, context) do
+  defp definitions(:turn, context, mode) do
     with :ok <- register_tools() do
-      {:ok, Registry.list_for_model(Registry, context.actor)}
+      advertised =
+        if mode == "freehand" do
+          MapSet.new(Enum.map(@freehand_tools, & &1.name()))
+        else
+          MapSet.new(Enum.map(active_native_tools(), & &1.name()))
+        end
+
+      tools =
+        Registry.list_for_model(Registry, context.actor)
+        |> Enum.filter(&MapSet.member?(advertised, &1["name"]))
+
+      {:ok, tools}
     end
   end
 
@@ -691,7 +706,9 @@ defmodule AB.Agent.Engine do
   end
 
   defp register_tools do
-    Enum.reduce_while(active_native_tools() ++ @freehand_tools, :ok, fn module, :ok ->
+    all_tools = Enum.uniq(active_native_tools() ++ @freehand_tools ++ [AB.Tools.Native.Shell])
+
+    Enum.reduce_while(all_tools, :ok, fn module, :ok ->
       case Registry.fetch(module.name()) do
         {:ok, %{module: ^module}} ->
           {:cont, :ok}
@@ -1440,7 +1457,10 @@ defmodule AB.Agent.Engine do
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
     tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: active_native_tools()
-    tool_names = Enum.map(tools, & &1.name())
+    base_names = Enum.map(tools, & &1.name())
+
+    tool_names =
+      if snapshot["mode"] == "freehand", do: base_names, else: Enum.uniq(["shell" | base_names])
 
     with {:ok, role} <-
            Policy.role(:worker,
