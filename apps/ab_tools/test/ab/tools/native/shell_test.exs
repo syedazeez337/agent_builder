@@ -264,20 +264,29 @@ defmodule AB.Tools.Native.ShellTest do
     refute redacted["output"] =~ "ghp_0123456789abcdef"
   end
 
-  test "leaves effect unknown when output exceeds hard process output ceiling", %{
-    reg: reg,
-    task_sup: task_sup,
-    journal: journal,
-    bound: bound,
-    context: context
-  } do
+  test "returns confirmed output_limit_exceeded error when output exceeds hard process output ceiling",
+       %{
+         reg: reg,
+         task_sup: task_sup,
+         journal: journal,
+         bound: bound,
+         context: context
+       } do
     eval = ~S"""
     Chunk = binary:copy(<<"X">>, 65536),
     lists:foreach(fun(_) -> file:write(standard_io, Chunk) end, lists:seq(1, 30)),
     init:stop().
     """
 
-    assert {:error, {:unknown_effect, _intent_id}} =
+    assert {:error,
+            {:tool_failed,
+             %Untrusted{
+               content: %{
+                 "error" => "output_limit_exceeded",
+                 "cleanup_confirmed" => true,
+                 "truncated" => true
+               }
+             }, _intent_id}} =
              Tools.dispatch(
                bound,
                "shell",
@@ -294,7 +303,7 @@ defmodule AB.Tools.Native.ShellTest do
                timeout_ms: 25_000
              )
 
-    assert {:ok, [_unresolved_intent]} = Journal.list_unresolved(journal, 0, 10, 5_000)
+    assert {:ok, []} = Journal.list_unresolved(journal, 0, 10, 5_000)
   end
 
   test "survives silence longer than a single 5s poll slice and reports confirmed exit status", %{

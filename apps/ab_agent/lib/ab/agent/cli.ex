@@ -29,6 +29,11 @@ defmodule AB.Agent.CLI do
   After each turn, a [meter: ...] line reports turn budget, context size, cache hit rate, tokens, cost, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.
   """
 
+  @doc "Returns the default system prompt for `:native` or `:freehand` mode."
+  @spec default_system_prompt(atom()) :: String.t()
+  def default_system_prompt(:freehand), do: @freehand_prompt
+  def default_system_prompt(_), do: @native_prompt
+
   @doc """
   Runs one agent session configured by the JSON file at `config_path` and writes
   the summary JSON to `config["output_path"]`.

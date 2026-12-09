@@ -208,6 +208,8 @@ defmodule AB.Agent.Engine do
           max_tokens: min(max_output, snapshot["limits"]["max_tokens"] - snapshot["tokens"])
         }
 
+        emit(runtime, {:model_started, %{turn: (snapshot["turns"] || 0) + 1, kind: kind}})
+
         outcome =
           with {:ok, adapter, options} <-
                  Options.provider(
@@ -248,6 +250,7 @@ defmodule AB.Agent.Engine do
 
     with {:ok, _, _, _} = checkpoint <- record_model(store, intent, :succeeded, updated, target) do
       emit(runtime, {:model_finished, target})
+      emit_turn_usage(runtime, updated["turns"], response)
       checkpoint
     end
   end
@@ -633,15 +636,32 @@ defmodule AB.Agent.Engine do
     with {:ok, context} <- context(store, snapshot, runtime),
          :ok <- register_tools(),
          true <- Clock.remaining(runtime.clock, deadline) > 0 do
+      started = System.monotonic_time(:millisecond)
+
       result =
         AB.Tools.dispatch({store.journal, store.run}, call["tool"], call["arguments"], context,
           deadline: deadline,
           max_output_bytes: @dispatch_max_output_bytes
         )
 
+      duration_ms = max(System.monotonic_time(:millisecond) - started, 0)
+
       case result do
-        {:ok, _} -> emit(runtime, {:tool_finished, call["tool"]})
-        _ -> :ok
+        {:ok, _} ->
+          emit(runtime, {:tool_finished, call["tool"]})
+
+          emit(
+            runtime,
+            {:tool_done,
+             %{id: call["id"], tool: call["tool"], status: "completed", duration_ms: duration_ms}}
+          )
+
+        {:error, _} ->
+          emit(
+            runtime,
+            {:tool_done,
+             %{id: call["id"], tool: call["tool"], status: "error", duration_ms: duration_ms}}
+          )
       end
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
@@ -1022,6 +1042,20 @@ defmodule AB.Agent.Engine do
     if body == "", do: header, else: header <> "\n" <> body
   end
 
+  defp format_error_value(%{
+         "error" => "output_limit_exceeded",
+         "output" => output
+       })
+       when is_binary(output) do
+    body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
+
+    header =
+      "Command output exceeded the process limit (process terminated cleanly). " <>
+        "Filter or narrow the command output (for example with grep, tail, -q, or a targeted test file)."
+
+    if body == "", do: header, else: header <> "\n" <> body
+  end
+
   defp format_error_value(value) when is_binary(value), do: value
   defp format_error_value(value) when is_atom(value), do: Atom.to_string(value)
 
@@ -1111,6 +1145,41 @@ defmodule AB.Agent.Engine do
       {kind, _} -> emit(runtime, {:provider, kind})
       {:tool_use_start, _, _, _} -> emit(runtime, {:provider, :tool_use_start})
       {:tool_use_stop, _, _} -> emit(runtime, {:provider, :tool_use_stop})
+    end
+  end
+
+  defp emit_turn_usage(runtime, turn, response) do
+    case response.usage do
+      %Usage{} = usage ->
+        uncached_in = max((usage.input_tokens || 0) - (usage.cache_read_tokens || 0), 0)
+
+        cost_nano =
+          cond do
+            is_integer(usage.cost_nano_usd) and usage.cost_nano_usd > 0 ->
+              usage.cost_nano_usd
+
+            is_number(usage.provider_reported_cost) and usage.provider_reported_cost > 0 ->
+              round(usage.provider_reported_cost * 1_000_000_000)
+
+            true ->
+              nil
+          end
+
+        emit(runtime, {
+          :turn_usage,
+          %{
+            turn: turn,
+            stop_reason: response.stop_reason,
+            input_tokens: uncached_in,
+            output_tokens: usage.output_tokens || 0,
+            cache_read_tokens: usage.cache_read_tokens || 0,
+            cache_write_tokens: usage.cache_write_tokens || 0,
+            cost_nano_usd: cost_nano
+          }
+        })
+
+      _ ->
+        :ok
     end
   end
 

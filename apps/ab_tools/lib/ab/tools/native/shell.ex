@@ -666,6 +666,32 @@ defmodule AB.Tools.Native.Shell do
             truncated?
           )
 
+        {:error, :output_limit} ->
+          {redacted_output, _} =
+            format_captured_output(
+              chunks,
+              bytes_kept,
+              max_output_bytes,
+              output_mode,
+              filter,
+              context,
+              true
+            )
+
+          {:error,
+           %{
+             "error" => "output_limit_exceeded",
+             "cleanup_confirmed" => true,
+             "output" => redacted_output,
+             "truncated" => true,
+             "bytes_read" => total_bytes,
+             "bytes_returned" => byte_size(redacted_output),
+             "cwd" => cwd
+           }}
+
+        {:error, :spawn_failed} ->
+          {:error, :spawn_failed}
+
         {:error, reason} ->
           {:error, {:unknown_effect, reason}}
       end

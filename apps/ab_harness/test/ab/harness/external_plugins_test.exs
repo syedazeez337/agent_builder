@@ -71,7 +71,7 @@ defmodule AB.Harness.ExternalPluginsTest do
     } do
       empty_dir = make_fake_bin(root, [])
       infos = Harness.discover_all(path: empty_dir)
-      assert length(infos) == 5
+      assert length(infos) == 7
       native = Enum.find(infos, &(&1.id == "native"))
       assert native.available?
 
