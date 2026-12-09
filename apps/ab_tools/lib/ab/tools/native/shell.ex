@@ -28,7 +28,7 @@ defmodule AB.Tools.Native.Shell do
   @default_max_output_bytes 64 * 1024
   @max_output_bytes_limit 256 * 1024
   @hard_process_output_bytes 1024 * 1024
-  @default_command_timeout_ms 120_000
+  @default_command_timeout_ms 45_000
   @max_timeout_ms 86_400_000
   @poll_slice_ms 5_000
   @cleanup_confirm_ms 8_000

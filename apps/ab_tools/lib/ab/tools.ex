@@ -288,8 +288,10 @@ defmodule AB.Tools do
     end
   end
 
-  defp validate_input(%Entry{input_schema: compiled_schema}, input) do
-    case Contracts.validate_tool_arguments(compiled_schema, input) do
+  defp validate_input(%Entry{input_schema: compiled_schema} = entry, input) do
+    normalized = AB.Tools.Parser.normalize(entry, input)
+
+    case Contracts.validate_tool_arguments(compiled_schema, normalized) do
       {:ok, validated} -> {:ok, validated}
       {:error, reason} -> {:error, {:invalid_input, classify_validation_error(reason)}}
     end

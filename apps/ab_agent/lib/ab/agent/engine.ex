@@ -556,8 +556,8 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  @prune_protect_tokens 40_000
-  @prune_minimum_tokens 20_000
+  @prune_protect_tokens 20_000
+  @prune_minimum_tokens 8_000
   @pruned_placeholder "[Old tool result content cleared]"
 
   defp compact?(snapshot) do
@@ -1080,6 +1080,11 @@ defmodule AB.Agent.Engine do
     middle_truncate(text, 16_000, 8_000, 6_000, nil, opts)
   end
 
+  defp format_tool_payload(%{"exit_code" => 0, "cwd" => cwd, "output" => ""}, _opts)
+       when is_binary(cwd) do
+    "exit_code: 0 (cwd: #{cwd})\nCommand exited with status 0 and produced no output."
+  end
+
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
     body = middle_truncate(output, 8_192, 3_500, 4_000, nil, opts)
@@ -1245,7 +1250,7 @@ defmodule AB.Agent.Engine do
 
     header =
       "Command timed out after #{ms}ms (process terminated cleanly). " <>
-        "Adjust the command or pass a higher timeout_ms/timeout_s."
+        "Run a targeted test file or -k filter instead of a full suite, or pass a higher timeout_ms/timeout_s."
 
     if body == "", do: header, else: header <> "\n" <> body
   end

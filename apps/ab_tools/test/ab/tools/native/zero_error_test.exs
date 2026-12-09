@@ -142,4 +142,99 @@ defmodule AB.Tools.Native.ZeroErrorTest do
                Shell.call(%{"command" => "pytest tests/ && ruff check"}, ctx, deadline)
     end
   end
+
+  describe "AB.Tools.Parser Postel normalization (#143)" do
+    test "coerces types, maps aliases, strips commentary, and splits safe shell argv" do
+      alias AB.Tools.Parser
+
+      shell_entry = %Entry{
+        name: "shell",
+        module: Shell,
+        description: "shell",
+        raw_input_schema: Shell.input_schema(),
+        input_schema: nil,
+        effect_class: :shell,
+        path_fields: ["cwd"],
+        untrusted_output?: true
+      }
+
+      parsed =
+        Parser.normalize(shell_entry, %{
+          "command" => "pytest -q tests/test_a.py",
+          "timeout_s" => "30",
+          "description" => "run targeted test"
+        })
+
+      assert parsed["command"] == "pytest"
+      assert parsed["args"] == ["-q", "tests/test_a.py"]
+      assert parsed["timeout_ms"] == 30_000
+      refute Map.has_key?(parsed, "description")
+      refute Map.has_key?(parsed, "timeout_s")
+
+      # Never splits commands containing shell operators
+      with_ops = Parser.normalize(shell_entry, %{"command" => "pytest && ruff"})
+      assert with_ops["command"] == "pytest && ruff"
+      refute Map.has_key?(with_ops, "args")
+    end
+  end
+
+  describe "Poka-Yoke EditFile, syntax rollback, and FileCache (#144)" do
+    test "resolves overlapping anchor + old_string hints without invalid_edit_mode" do
+      wt = tmp_worktree()
+      path = Path.join(wt, "overlap.txt")
+      File.write!(path, "alpha\nbeta\ngamma\n")
+      {ctx, deadline} = make_context(wt)
+      h2 = Hashline.line_hash("beta")
+
+      assert {:ok, _} =
+               EditFile.call(
+                 %{
+                   "path" => path,
+                   "start_anchor" => "2:#{h2}",
+                   "old_string" => "beta",
+                   "new_string" => "BETA"
+                 },
+                 ctx,
+                 deadline
+               )
+
+      assert File.read!(path) == "alpha\nBETA\ngamma\n"
+    end
+
+    test "rolls back broken Elixir syntax in memory without modifying disk" do
+      wt = tmp_worktree()
+      path = Path.join(wt, "valid.ex")
+      original = "defmodule Demo do\n  def ok, do: :ok\nend\n"
+      File.write!(path, original)
+      {ctx, deadline} = make_context(wt)
+
+      assert {:error, %{"error" => "syntax_error"}} =
+               EditFile.call(
+                 %{
+                   "path" => path,
+                   "old_string" => "def ok, do: :ok",
+                   "new_string" => "def ok( do: :broken"
+                 },
+                 ctx,
+                 deadline
+               )
+
+      assert File.read!(path) == original
+    end
+
+    test "FileCache serves cached binary and invalidates on edit" do
+      alias AB.Tools.FileCache
+      wt = tmp_worktree()
+      path = Path.join(wt, "cached.txt")
+      File.write!(path, "v1\n")
+      {:ok, norm} = AB.Platform.Path.normalize(path)
+
+      assert {:ok, "v1\n"} = FileCache.read_bounded(norm, 1024)
+      assert {:ok, "v1\n"} = FileCache.read_bounded(norm, 1024)
+
+      FileCache.invalidate(norm)
+      File.write!(path, "v2\n")
+      assert {:ok, "v2\n"} = FileCache.read_bounded(norm, 1024)
+    end
+  end
 end
