@@ -8,19 +8,20 @@ defmodule AB.Agent.CLI do
   alias AB.Agent.Result
 
   @native_prompt """
-  You are a fast, focused software engineering agent working inside a local directory.
-  Complete the task accurately in as few turns and tokens as possible.
+  You are a focused software engineering agent working inside a local repository.
+  Do not narrate between tool calls. Emit tool calls directly with zero preamble or filler. Keep your final reply under 4 lines.
 
-  Workflow:
-  1. Explore fast (2-4 turns): batch independent read_file, search, and list_files calls in parallel in a single turn (up to 16 per turn). Use start_line/end_line when inspecting large files.
-  2. Implement cleanly: batch independent edits and file creations in one turn (up to 16 calls per turn). Use create_file for new files and edit_file with the snapshot tag from read_file for existing files, passing multiple edits to the same file in edit_file's edits array in one call.
-  3. Verify and finish: shell runs one binary directly with explicit command and args (no shell syntax: no |, &&, redirects, or globs). Use shell's optional then array to chain dependent sequential commands (stops on first non-zero exit) in one turn, use output_mode ("tail" or "head_tail") and filter for noisy output, and pass timeout_ms for slow builds or tests. Stop immediately once checks pass.
+  Tools:
+  - read_file, search, list_files: inspect files (batch independent calls in parallel). read_file prefixes each line with a `line:hh|` anchor.
+  - edit_file: edit one or multiple files using `old_string`/`new_string`, `start_anchor`/`end_anchor` + `new_string`, or `edits` (supports per-item `path` for atomic multi-file edits). Use create_file or write_file for new files.
+  - bash: run commands in the worktree (bash -lc on Unix, PowerShell on Windows; set `timeout_s` 1-86400 as needed).
 
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
 
   @freehand_prompt """
-  You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.
+  You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. Your goal is to complete the task as efficiently and accurately as possible.
+  Do not narrate between tool calls. Emit tool calls directly with zero preamble or filler. Keep your final reply concise.
 
   Tool: bash (runs in the working directory; set timeout_s between 1 and 86400 seconds as needed). Combine independent inspection commands with && or pipes. Large outputs are middle-truncated with the full output saved to a file path shown in the notice.
 

@@ -1,0 +1,159 @@
+defmodule AB.Agent.Cascade do
+  @moduledoc """
+  Adaptive reasoning-effort router ("Reasoning Sandwich") and pre-execution
+  doom-loop detector for `AB.Agent.Engine` (#135).
+
+  Keeps the exact same model across turns so the 99% KV-cache prefix stays hot,
+  while modulating `reasoning_effort` per turn:
+  - Turn 0 (planning / root-cause): `:medium`
+  - Middle execution turns (reads, edits, routine commands): `:low`
+  - External failure triggers (consecutive errors, loop detection, post-compaction): `:medium` or `:high`
+  """
+
+  alias AB.Observe.Telemetry
+
+  @ring_size 6
+
+  @type effort :: :none | :minimal | :low | :medium | :high | nil
+  @type tool_sig :: %{
+          required(String.t()) => String.t() | boolean()
+        }
+
+  @doc """
+  Computes `{reasoning_effort, trigger_reason}` for the next model turn.
+
+  Returns `{nil, :disabled}` when adaptive reasoning is disabled or the provider
+  is `:mock`, preserving backwards compatibility with mock tests.
+  """
+  @spec route(map(), :turn | :compact) :: {effort(), atom()}
+  def route(%{} = snapshot, :compact) do
+    if adaptive_enabled?(snapshot), do: {:none, :compaction}, else: {nil, :disabled}
+  end
+
+  def route(%{} = snapshot, :turn) do
+    explicit = parse_effort(snapshot["reasoning_effort"])
+
+    cond do
+      not is_nil(explicit) ->
+        {explicit, :explicit}
+
+      not adaptive_enabled?(snapshot) ->
+        {nil, :disabled}
+
+      true ->
+        turns = snapshot["turns"] || 0
+        mode = snapshot["mode"] || "native"
+        recent = snapshot["recent_tools"] || []
+        recent_failures = Enum.count(Enum.take(recent, 3), &(&1["ok"] == false))
+        loop_hit? = loop_detected?(recent)
+
+        # Native mode has structured tools and runs fastest/cheapest with :none.
+        # Freehand mode (single bash tool) needs constant :low to avoid wandering
+        # while keeping Turn 0 == Turn 1+ for 98-99% KV-cache hits (#142).
+        base_effort = if mode == "freehand", do: :low, else: :none
+
+        {effort, trigger} =
+          cond do
+            loop_hit? -> {:medium, :doom_loop_recovery}
+            recent_failures >= 2 -> {:medium, :error_recovery}
+            true -> {base_effort, :exec_turn}
+          end
+
+        Telemetry.execute(
+          [:ab, :agent, :cascade, :route],
+          %{turn: turns},
+          %{effort: effort, trigger: trigger, mode: snapshot["mode"] || "native"}
+        )
+
+        {effort, trigger}
+    end
+  end
+
+  @doc """
+  Returns the configured `max_output_tokens` cap without artificially clamping
+  frontier models (Bitter Lesson unhobbling).
+  """
+  @spec max_output_tokens(map(), effort()) :: pos_integer()
+  def max_output_tokens(snapshot, _effort) do
+    snapshot["limits"]["max_output_tokens"] || 32_768
+  end
+
+  @doc """
+  Records a tool call signature into the bounded rolling ring (max #{@ring_size} entries).
+  """
+  @spec record_tool_call([tool_sig()], String.t(), map(), boolean()) :: [tool_sig()]
+  def record_tool_call(recent, tool_name, arguments, ok?) when is_list(recent) do
+    sig = %{
+      "tool" => to_string(tool_name),
+      "hash" => args_hash(arguments),
+      "ok" => ok? == true
+    }
+
+    [sig | recent] |> Enum.take(@ring_size)
+  end
+
+  @doc """
+  Checks if the latest tool call indicates a repeating failure loop.
+  Returns a concise strategy-change nudge string or `nil`.
+  """
+  @spec loop_nudge([tool_sig()], String.t(), map()) :: String.t() | nil
+  def loop_nudge(recent, tool_name, arguments) when is_list(recent) do
+    hash = args_hash(arguments)
+    tool = to_string(tool_name)
+
+    same_failures =
+      Enum.count(recent, fn entry ->
+        entry["tool"] == tool and entry["hash"] == hash and entry["ok"] == false
+      end)
+
+    if same_failures >= 2 do
+      Telemetry.execute(
+        [:ab, :agent, :loop_detected],
+        %{count: same_failures},
+        %{tool: tool}
+      )
+
+      "\n[loop_guard: `#{tool}` failed #{same_failures} times with identical arguments. " <>
+        "Do not repeat this exact call; inspect the error and change strategy.]"
+    else
+      nil
+    end
+  end
+
+  @doc "Computes a short deterministic SHA-256 prefix for tool arguments."
+  @spec args_hash(term()) :: String.t()
+  def args_hash(arguments) do
+    encoded =
+      try do
+        JSON.encode!(arguments)
+      rescue
+        _ -> inspect(arguments, limit: 20, printable_limit: 256)
+      end
+
+    :crypto.hash(:sha256, encoded)
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, 12)
+  end
+
+  defp loop_detected?(recent) when is_list(recent) do
+    recent
+    |> Enum.filter(&(&1["ok"] == false))
+    |> Enum.frequencies_by(&{&1["tool"], &1["hash"]})
+    |> Enum.any?(fn {_k, count} -> count >= 2 end)
+  end
+
+  defp adaptive_enabled?(%{"adaptive_reasoning" => false}), do: false
+  defp adaptive_enabled?(%{"provider" => "mock"}), do: false
+  defp adaptive_enabled?(%{"provider" => "failover"}), do: true
+  defp adaptive_enabled?(%{"adaptive_reasoning" => true}), do: true
+  defp adaptive_enabled?(_), do: false
+
+  defp parse_effort(nil), do: nil
+  defp parse_effort("none"), do: :none
+  defp parse_effort("minimal"), do: :minimal
+  defp parse_effort("low"), do: :low
+  defp parse_effort("medium"), do: :medium
+  defp parse_effort("high"), do: :high
+  defp parse_effort(e) when e in [:none, :minimal, :low, :medium, :high], do: e
+  defp parse_effort(_), do: nil
+end

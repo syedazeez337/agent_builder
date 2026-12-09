@@ -23,7 +23,7 @@ defmodule AB.Provider do
           | {:assistant, [content()]}
           | {:tool_result, String.t(), String.t()}
 
-  @type reasoning_effort :: :minimal | :low | :medium | :high | :xhigh | :max
+  @type reasoning_effort :: :none | :minimal | :low | :medium | :high | :xhigh | :max
   @type stop_reason ::
           :end_turn | :tool_use | :max_tokens | :stop_sequence | :refusal | :pause_turn | :unknown
   @type index :: non_neg_integer()

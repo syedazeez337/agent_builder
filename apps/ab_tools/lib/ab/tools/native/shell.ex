@@ -28,9 +28,30 @@ defmodule AB.Tools.Native.Shell do
   @default_max_output_bytes 64 * 1024
   @max_output_bytes_limit 256 * 1024
   @hard_process_output_bytes 1024 * 1024
+  @default_command_timeout_ms 120_000
   @max_timeout_ms 86_400_000
   @poll_slice_ms 5_000
   @cleanup_confirm_ms 8_000
+
+  @harness_default_env [
+    {"CI", "true"},
+    {"NO_COLOR", "1"},
+    {"TERM", "dumb"},
+    {"GIT_TERMINAL_PROMPT", "0"},
+    {"PIP_NO_INPUT", "1"},
+    {"NPM_CONFIG_YES", "true"},
+    {"PYTHONUNBUFFERED", "1"},
+    {"PYTHONUTF8", "1"},
+    {"PYTHONIOENCODING", "utf-8"}
+  ]
+
+  @local_bin_subdirs [
+    [".venv", "bin"],
+    [".venv", "Scripts"],
+    ["venv", "bin"],
+    ["venv", "Scripts"],
+    ["node_modules", ".bin"]
+  ]
 
   @valid_env_key ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
 
@@ -87,7 +108,7 @@ defmodule AB.Tools.Native.Shell do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["command", "cwd"],
+      "required" => ["command"],
       "additionalProperties" => false,
       "properties" => %{
         "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 512},
@@ -169,12 +190,12 @@ defmodule AB.Tools.Native.Shell do
       when is_map(input) and is_integer(deadline) do
     command = Map.fetch!(input, "command")
     args = Map.get(input, "args", [])
-    raw_cwd = Map.fetch!(input, "cwd")
+    raw_cwd = Map.get(input, "cwd") || context.worktree
     stdin = Map.get(input, "stdin", "")
     raw_env = Map.get(input, "env", %{})
     requested_timeout = Map.get(input, "timeout_ms")
     max_output_bytes = Map.get(input, "max_output_bytes", @default_max_output_bytes)
-    output_mode = Map.get(input, "output_mode", "head")
+    output_mode = Map.get(input, "output_mode", "head_tail")
     filter = Map.get(input, "filter")
     follow_ups = Map.get(input, "then", [])
 
@@ -217,6 +238,10 @@ defmodule AB.Tools.Native.Shell do
   end
 
   defp prepare_steps(steps, env_list, filter, context) do
+    local_bins = existing_local_bin_dirs(context.worktree)
+    path_env = build_local_path_env(local_bins)
+    base_env = @harness_default_env ++ path_env ++ env_list
+
     Enum.reduce_while(steps, {:ok, []}, fn step, {:ok, acc} ->
       cmd = Map.fetch!(step, "command")
       step_args = Map.get(step, "args", [])
@@ -224,9 +249,9 @@ defmodule AB.Tools.Native.Shell do
 
       with :ok <- validate_no_nul(cmd, step_args),
            :ok <- validate_no_credentials(cmd, step_args, step_stdin, filter, context),
-           {:ok, executable} <- Executable.resolve(cmd),
+           {:ok, executable} <- resolve_command(cmd, local_bins),
            {:ok, launch} <- Executable.prepare(executable, step_args, step_stdin) do
-        {:cont, {:ok, [{cmd, %{launch | env: launch.env ++ env_list}} | acc]}}
+        {:cont, {:ok, [{cmd, %{launch | env: launch.env ++ base_env}} | acc]}}
       else
         error -> {:halt, error}
       end
@@ -234,6 +259,61 @@ defmodule AB.Tools.Native.Shell do
     |> case do
       {:ok, prepared} -> {:ok, Enum.reverse(prepared)}
       error -> error
+    end
+  end
+
+  defp existing_local_bin_dirs(worktree) when is_binary(worktree) and worktree != "" do
+    @local_bin_subdirs
+    |> Enum.map(&Path.join([worktree | &1]))
+    |> Enum.filter(&File.dir?/1)
+  end
+
+  defp existing_local_bin_dirs(_), do: []
+
+  defp build_local_path_env([]), do: []
+
+  defp build_local_path_env(local_bins) do
+    sep = if match?({:win32, _}, :os.type()), do: ";", else: ":"
+    current = System.get_env("PATH") || ""
+    combined = Enum.join(local_bins ++ [current], sep)
+    [{"PATH", combined}]
+  end
+
+  defp resolve_command(cmd, local_bins) do
+    case resolve_in_local_bins(cmd, local_bins) do
+      {:ok, executable} ->
+        {:ok, executable}
+
+      :not_found ->
+        case Executable.resolve(cmd) do
+          {:ok, executable} ->
+            {:ok, executable}
+
+          {:error, :enoent} ->
+            if String.contains?(cmd, [" ", "&&", "||", "|", ";"]) do
+              {:error, :command_must_be_executable_name}
+            else
+              {:error, :enoent}
+            end
+
+          other ->
+            other
+        end
+    end
+  end
+
+  defp resolve_in_local_bins(cmd, local_bins) do
+    if String.contains?(cmd, ["/", "\\"]) do
+      :not_found
+    else
+      Enum.find_value(local_bins, :not_found, fn dir ->
+        candidate = Path.join(dir, cmd)
+
+        case Executable.resolve(candidate) do
+          {:ok, executable} -> {:ok, executable}
+          _ -> nil
+        end
+      end)
     end
   end
 
@@ -479,7 +559,11 @@ defmodule AB.Tools.Native.Shell do
         {:ok, min(remaining, requested_timeout), false}
 
       true ->
-        {:ok, min(remaining, @max_timeout_ms), false}
+        if remaining > 5_000 do
+          {:ok, min(@default_command_timeout_ms, remaining - 5_000), true}
+        else
+          {:ok, min(remaining, @max_timeout_ms), false}
+        end
     end
   end
 

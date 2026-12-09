@@ -357,18 +357,33 @@ defmodule AB.Tools.Policy do
   defp resolve_and_check_paths(%Role{path_scopes: scopes}, path_fields, input, worktree) do
     Enum.reduce_while(path_fields, {:ok, input}, fn field, {:ok, acc_input} ->
       case Map.fetch(acc_input, field) do
-        :error ->
-          {:halt, {:error, {:forbidden, {:missing_path, field}}}}
+        missing when missing in [:error, {:ok, nil}, {:ok, ""}] ->
+          cond do
+            field == "cwd" and is_binary(worktree) and worktree != "" ->
+              case resolve_single_path(scopes, field, worktree, worktree) do
+                {:ok, resolved} -> {:cont, {:ok, Map.put(acc_input, field, resolved)}}
+                {:error, _reason} = error -> {:halt, error}
+              end
 
-        {:ok, nil} ->
-          {:halt, {:error, {:forbidden, {:missing_path, field}}}}
+            field == "path" and is_list(acc_input["edits"]) and acc_input["edits"] != [] ->
+              case resolve_edits_paths(scopes, acc_input["edits"], worktree) do
+                {:ok, resolved_edits} ->
+                  {:cont, {:ok, Map.put(acc_input, "edits", resolved_edits)}}
 
-        {:ok, ""} ->
-          {:halt, {:error, {:forbidden, {:missing_path, field}}}}
+                {:error, _reason} = error ->
+                  {:halt, error}
+              end
+
+            true ->
+              {:halt, {:error, {:forbidden, {:missing_path, field}}}}
+          end
 
         {:ok, path} when is_binary(path) ->
-          case resolve_single_path(scopes, field, path, worktree) do
-            {:ok, resolved} -> {:cont, {:ok, Map.put(acc_input, field, resolved)}}
+          with {:ok, resolved} <- resolve_single_path(scopes, field, path, worktree),
+               {:ok, acc_with_edits} <-
+                 maybe_resolve_optional_edits_paths(scopes, field, acc_input, worktree) do
+            {:cont, {:ok, Map.put(acc_with_edits, field, resolved)}}
+          else
             {:error, _reason} = error -> {:halt, error}
           end
 
@@ -377,6 +392,43 @@ defmodule AB.Tools.Policy do
       end
     end)
   end
+
+  defp resolve_edits_paths(scopes, edits, worktree) do
+    Enum.reduce_while(edits, {:ok, []}, fn
+      %{"path" => p} = item, {:ok, acc} when is_binary(p) and p != "" ->
+        case resolve_single_path(scopes, "path", p, worktree) do
+          {:ok, resolved} -> {:cont, {:ok, [Map.put(item, "path", resolved) | acc]}}
+          {:error, _} = err -> {:halt, err}
+        end
+
+      _other, _acc ->
+        {:halt, {:error, {:forbidden, {:missing_path, "path"}}}}
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      err -> err
+    end
+  end
+
+  defp maybe_resolve_optional_edits_paths(scopes, "path", %{"edits" => edits} = input, worktree)
+       when is_list(edits) do
+    Enum.reduce_while(edits, {:ok, []}, fn
+      %{"path" => p} = item, {:ok, acc} when is_binary(p) and p != "" ->
+        case resolve_single_path(scopes, "path", p, worktree) do
+          {:ok, resolved} -> {:cont, {:ok, [Map.put(item, "path", resolved) | acc]}}
+          {:error, _} = err -> {:halt, err}
+        end
+
+      item, {:ok, acc} ->
+        {:cont, {:ok, [item | acc]}}
+    end)
+    |> case do
+      {:ok, list} -> {:ok, Map.put(input, "edits", Enum.reverse(list))}
+      err -> err
+    end
+  end
+
+  defp maybe_resolve_optional_edits_paths(_scopes, _field, input, _worktree), do: {:ok, input}
 
   defp resolve_single_path([], field, _path, _worktree) do
     {:error, {:forbidden, {:path_outside_scope, field}}}

@@ -886,7 +886,16 @@ $script:cleanEnvAllowList = @(
     'PATH', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP',
     'HOME', 'USERPROFILE', 'LANG', 'LC_ALL',
     'SystemDrive', 'windir', 'ProgramData', 'ProgramFiles',
-    'APPDATA', 'LOCALAPPDATA'
+    'ProgramFiles(x86)', 'CommonProgramFiles', 'CommonProgramFiles(x86)',
+    'APPDATA', 'LOCALAPPDATA',
+    'USERDOMAIN', 'USERNAME', 'HOMEDRIVE', 'HOMEPATH', 'OS',
+    'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+    'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'GOMODCACHE', 'GOCACHE', 'GOROOT',
+    'VIRTUAL_ENV', 'CONDA_PREFIX', 'UV_CACHE_DIR',
+    'NODE_PATH', 'NPM_CONFIG_CACHE', 'PNPM_HOME',
+    'MIX_HOME', 'HEX_HOME', 'JAVA_HOME', 'MAVEN_HOME', 'GRADLE_USER_HOME',
+    'DOTNET_ROOT',
+    'VCINSTALLDIR', 'VCToolsInstallDir', 'WindowsSdkDir', 'INCLUDE', 'LIB', 'LIBPATH'
 )
 
 function Apply-TargetEnvironment($start, [string]$envMode, $overrides) {

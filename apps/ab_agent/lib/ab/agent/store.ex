@@ -68,9 +68,11 @@ defmodule AB.Agent.Store do
     end
   end
 
-  def outcome(store, intent, status, snapshot, target \\ nil) do
+  def outcome(store, intent, status, snapshot, target \\ nil, extra_details \\ %{}) do
     with {:ok, details} <- outcome_details(store, snapshot),
          details = if(target, do: Map.put(details, "target", target), else: details),
+         details =
+           if(map_size(extra_details) > 0, do: Map.merge(details, extra_details), else: details),
          outcome = %EffectOutcome{intent_id: intent.id, status: status, details: details},
          {:ok, record} <- Journal.record_outcome(store.journal, outcome, @timeout),
          {:ok, _} <- Journal.sync(store.journal, @timeout) do

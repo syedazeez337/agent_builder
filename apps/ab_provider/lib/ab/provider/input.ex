@@ -4,7 +4,7 @@ defmodule AB.Provider.Input do
   alias AB.Data.JSON
   alias AB.Provider.Request
 
-  @efforts [:minimal, :low, :medium, :high, :xhigh, :max]
+  @efforts [:none, :minimal, :low, :medium, :high, :xhigh, :max]
   @max_messages 10_000
   @max_tools 1_024
   @max_bytes 10 * 1024 * 1024

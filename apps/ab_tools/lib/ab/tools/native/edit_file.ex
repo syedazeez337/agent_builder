@@ -20,8 +20,8 @@ defmodule AB.Tools.Native.EditFile do
 
   alias AB.Observe.Clock
   alias AB.Platform.Files
-  alias AB.Tools.{Context, Tool}
-  alias AB.Tools.Native.{Lines, PathGuard, PathLock}
+  alias AB.Tools.{Context, FileCache, Tool}
+  alias AB.Tools.Native.{Hashline, Lines, PathGuard, PathLock}
 
   @default_max_file_bytes 2 * 1024 * 1024
 
@@ -34,8 +34,8 @@ defmodule AB.Tools.Native.EditFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Edit an existing UTF-8 file by exact string match, 1-based line range, or an atomic list of " <>
-      "string edits (`edits`). Requires the current snapshot tag from read_file and preserves line endings."
+    "Edit an existing UTF-8 file by exact string match, 1-based line range, hashline anchors " <>
+      "(start_anchor/end_anchor), or an atomic list of string edits (edits). Preserves line endings."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `edit_file`."
@@ -44,7 +44,6 @@ defmodule AB.Tools.Native.EditFile do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["path", "snapshot"],
       "additionalProperties" => false,
       "properties" => %{
         "path" => %{"type" => "string", "minLength" => 1},
@@ -53,6 +52,8 @@ defmodule AB.Tools.Native.EditFile do
         "new_string" => %{"type" => "string"},
         "start_line" => %{"type" => "integer", "minimum" => 1},
         "end_line" => %{"type" => "integer", "minimum" => 1},
+        "start_anchor" => %{"type" => "string", "minLength" => 4},
+        "end_anchor" => %{"type" => "string", "minLength" => 4},
         "replace_all" => %{"type" => "boolean"},
         "edits" => %{
           "type" => "array",
@@ -63,6 +64,7 @@ defmodule AB.Tools.Native.EditFile do
             "required" => ["old_string", "new_string"],
             "additionalProperties" => false,
             "properties" => %{
+              "path" => %{"type" => "string", "minLength" => 1},
               "old_string" => %{"type" => "string", "minLength" => 1},
               "new_string" => %{"type" => "string"},
               "replace_all" => %{"type" => "boolean"}
@@ -96,39 +98,177 @@ defmodule AB.Tools.Native.EditFile do
   @spec call(map(), Context.t(), Tool.deadline_ms()) :: Tool.call_result()
   @impl AB.Tools.Tool
   def call(input, %Context{} = context, deadline) do
-    path = Map.fetch!(input, "path")
-    snapshot = Map.fetch!(input, "snapshot")
+    path = Map.get(input, "path")
+    snapshot = Map.get(input, "snapshot")
     max_bytes = max_file_bytes(context)
 
     with :ok <- check_deadline(context.clock, deadline),
-         {:ok, mode} <- parse_edit_mode(input),
-         {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
-         :ok <- check_size(stat.size, max_bytes) do
-      PathLock.with_lock(canonical, deadline, context.clock, fn ->
-        perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline)
+         {:ok, mode} <- parse_edit_mode(input) do
+      case mode do
+        {:multi, edits} ->
+          if multi_file_edits?(edits, path) do
+            perform_multi_file_edit(edits, path, max_bytes, context, deadline)
+          else
+            if is_binary(path) and path != "" do
+              with {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
+                   :ok <- check_size(stat.size, max_bytes) do
+                PathLock.with_lock(canonical, deadline, context.clock, fn ->
+                  perform_locked_edit(
+                    path,
+                    canonical,
+                    snapshot,
+                    mode,
+                    max_bytes,
+                    context,
+                    deadline
+                  )
+                end)
+              end
+            else
+              {:error, :invalid_edit_mode}
+            end
+          end
+
+        _other ->
+          if is_binary(path) and path != "" do
+            with {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
+                 :ok <- check_size(stat.size, max_bytes) do
+              PathLock.with_lock(canonical, deadline, context.clock, fn ->
+                perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline)
+              end)
+            end
+          else
+            {:error, :invalid_edit_mode}
+          end
+      end
+    end
+  end
+
+  defp multi_file_edits?(edits, default_path) do
+    paths =
+      edits
+      |> Enum.map(fn e -> Map.get(e, "path") || default_path end)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    length(paths) > 1 or (is_nil(default_path) and paths != [])
+  end
+
+  defp perform_multi_file_edit(edits, default_path, max_bytes, context, deadline) do
+    grouped =
+      Enum.reduce_while(edits, {:ok, %{}}, fn edit, {:ok, acc} ->
+        case Map.get(edit, "path") || default_path do
+          p when is_binary(p) and p != "" ->
+            {:cont, {:ok, Map.update(acc, p, [edit], &(&1 ++ [edit]))}}
+
+          _ ->
+            {:halt, {:error, :invalid_edit_mode}}
+        end
       end)
+
+    with {:ok, by_path} <- grouped,
+         {:ok, verified} <- verify_all_targets(by_path, max_bytes, context) do
+      # Acquire locks in lexicographical canonical-path order (deadlock-free, #147).
+      sorted = Enum.sort_by(verified, fn {canonical, _p, _edits} -> canonical end)
+
+      with_sorted_locks(sorted, deadline, context.clock, fn ->
+        stage_and_commit_multi(sorted, max_bytes, context, deadline)
+      end)
+    end
+  end
+
+  defp verify_all_targets(by_path, max_bytes, context) do
+    Enum.reduce_while(by_path, {:ok, []}, fn {raw_path, file_edits}, {:ok, acc} ->
+      with {:ok, canonical, stat} <- PathGuard.verify_existing_file(raw_path, context),
+           :ok <- check_size(stat.size, max_bytes) do
+        {:cont, {:ok, [{canonical, raw_path, file_edits} | acc]}}
+      else
+        err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp with_sorted_locks([], _deadline, _clock, fun), do: fun.()
+
+  defp with_sorted_locks([{canonical, _, _} | rest], deadline, clock, fun) do
+    PathLock.with_lock(canonical, deadline, clock, fn ->
+      with_sorted_locks(rest, deadline, clock, fun)
+    end)
+  end
+
+  defp stage_and_commit_multi(sorted, max_bytes, context, deadline) do
+    staged =
+      Enum.reduce_while(sorted, {:ok, []}, fn {canonical, raw_path, file_edits}, {:ok, acc} ->
+        with :ok <- check_deadline(context.clock, deadline),
+             :ok <- reverify_canonical(raw_path, canonical, context),
+             {:ok, current_bytes} <- FileCache.read_bounded(canonical, max_bytes),
+             :ok <- ensure_text(current_bytes),
+             {:ok, updated_bytes, count} <-
+               apply_edit(current_bytes, {:multi, file_edits}, max_bytes),
+             :ok <- check_size(byte_size(updated_bytes), max_bytes),
+             :ok <- check_syntax_gate(canonical, current_bytes, updated_bytes, context.worktree) do
+          {:cont, {:ok, [{canonical, updated_bytes, count} | acc]}}
+        else
+          err -> {:halt, err}
+        end
+      end)
+
+    with {:ok, ready_rev} <- staged do
+      ready = Enum.reverse(ready_rev)
+
+      Enum.reduce_while(ready, {:ok, []}, fn {canonical, updated_bytes, count}, {:ok, acc} ->
+        case Files.write(canonical, updated_bytes) do
+          {:ok, _} ->
+            FileCache.invalidate(canonical)
+
+            entry = %{
+              "path" => PathGuard.display_path(canonical, context.worktree),
+              "snapshot" => Lines.snapshot_tag(updated_bytes),
+              "bytes_written" => byte_size(updated_bytes),
+              "replacements" => count
+            }
+
+            {:cont, {:ok, [maybe_attach_diagnostics(entry, canonical) | acc]}}
+
+          err ->
+            {:halt, err}
+        end
+      end)
+      |> case do
+        {:ok, results} ->
+          files = Enum.reverse(results)
+          total_rep = Enum.reduce(files, 0, &(&1["replacements"] + &2))
+          {:ok, %{"files" => files, "replacements" => total_rep}}
+
+        err ->
+          err
+      end
     end
   end
 
   defp perform_locked_edit(path, canonical, snapshot, mode, max_bytes, context, deadline) do
     with :ok <- check_deadline(context.clock, deadline),
          :ok <- reverify_canonical(path, canonical, context),
-         {:ok, current_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
-         :ok <- Lines.verify_snapshot(current_bytes, snapshot),
+         {:ok, current_bytes} <- FileCache.read_bounded(canonical, max_bytes),
+         {:ok, effective_snapshot} <- verify_optional_snapshot(current_bytes, snapshot),
          :ok <- ensure_text(current_bytes),
          {:ok, updated_bytes, replacements} <- apply_edit(current_bytes, mode, max_bytes),
          :ok <- check_size(byte_size(updated_bytes), max_bytes),
+         :ok <- check_syntax_gate(canonical, current_bytes, updated_bytes, context.worktree),
          {:ok, recheck_bytes} <- PathGuard.read_bounded(canonical, max_bytes),
-         :ok <- Lines.verify_snapshot(recheck_bytes, snapshot),
+         :ok <- Lines.verify_snapshot(recheck_bytes, effective_snapshot),
          {:ok, _written_path} <- Files.write(canonical, updated_bytes) do
-      {:ok,
-       %{
-         "path" => PathGuard.display_path(canonical, context.worktree),
-         "snapshot" => Lines.snapshot_tag(updated_bytes),
-         "bytes_written" => byte_size(updated_bytes),
-         "replacements" => replacements,
-         "line_ending" => Atom.to_string(Lines.detect_line_ending(updated_bytes))
-       }}
+      FileCache.invalidate(canonical)
+
+      base_result = %{
+        "path" => PathGuard.display_path(canonical, context.worktree),
+        "snapshot" => Lines.snapshot_tag(updated_bytes),
+        "bytes_written" => byte_size(updated_bytes),
+        "replacements" => replacements,
+        "line_ending" => Atom.to_string(Lines.detect_line_ending(updated_bytes))
+      }
+
+      {:ok, maybe_attach_diagnostics(base_result, canonical)}
     end
   end
 
@@ -164,33 +304,63 @@ defmodule AB.Tools.Native.EditFile do
     end
   end
 
+  # Poka-Yoke priority resolution (#144): accept overlapping disambiguation hints
+  # instead of rejecting with :invalid_edit_mode whenever a valid edit intent exists.
   defp parse_edit_mode(input) do
     has_old? = Map.has_key?(input, "old_string")
     has_new? = Map.has_key?(input, "new_string")
     has_start? = Map.has_key?(input, "start_line")
-    has_end? = Map.has_key?(input, "end_line")
+    has_sa? = Map.has_key?(input, "start_anchor")
     has_edits? = Map.has_key?(input, "edits")
 
     cond do
-      has_edits? and not has_old? and not has_new? and not has_start? and not has_end? ->
+      has_edits? ->
         case Map.fetch!(input, "edits") do
           edits when is_list(edits) and edits != [] -> {:ok, {:multi, edits}}
           _ -> {:error, :invalid_edit_mode}
         end
 
-      has_old? and has_new? and not has_start? and not has_end? and not has_edits? ->
+      has_sa? and has_new? ->
+        start_a = Map.fetch!(input, "start_anchor")
+        end_a = Map.get(input, "end_anchor") || start_a
+        {:ok, {:anchors, start_a, end_a, Map.fetch!(input, "new_string")}}
+
+      has_old? and has_new? ->
         replace_all? = Map.get(input, "replace_all", false)
 
         {:ok,
          {:string, Map.fetch!(input, "old_string"), Map.fetch!(input, "new_string"), replace_all?}}
 
-      not has_old? and has_new? and has_start? and has_end? and not has_edits? ->
-        {:ok,
-         {:lines, Map.fetch!(input, "start_line"), Map.fetch!(input, "end_line"),
-          Map.fetch!(input, "new_string")}}
+      has_start? and has_new? ->
+        start_l = Map.fetch!(input, "start_line")
+        end_l = Map.get(input, "end_line") || start_l
+        {:ok, {:lines, start_l, end_l, Map.fetch!(input, "new_string")}}
 
       true ->
         {:error, :invalid_edit_mode}
+    end
+  end
+
+  defp apply_edit(bytes, {:anchors, start_anchor, end_anchor, new_string}, max_bytes) do
+    ending = if Lines.detect_line_ending(bytes) == :crlf, do: "\r\n", else: "\n"
+    trailing_nl? = String.ends_with?(bytes, "\n")
+    normalized = String.replace(bytes, "\r\n", "\n")
+    trimmed = if trailing_nl?, do: String.replace_suffix(normalized, "\n", ""), else: normalized
+    lines = if trimmed == "", do: [], else: String.split(trimmed, "\n")
+
+    rep_lines =
+      case String.replace(new_string, "\r\n", "\n") do
+        "" -> []
+        s -> String.split(s, "\n")
+      end
+
+    with {:ok, updated_lines} <- Hashline.apply_edit(lines, start_anchor, end_anchor, rep_lines) do
+      joined = Enum.join(updated_lines, ending)
+      out = if trailing_nl? and joined != "", do: joined <> ending, else: joined
+
+      if byte_size(out) <= max_bytes,
+        do: {:ok, out, 1},
+        else: {:error, :file_too_large}
     end
   end
 
@@ -220,5 +390,89 @@ defmodule AB.Tools.Native.EditFile do
 
   defp ensure_text(bytes) do
     if Lines.text_file?(bytes), do: :ok, else: {:error, :binary_file}
+  end
+
+  defp verify_optional_snapshot(bytes, nil), do: {:ok, Lines.snapshot_tag(bytes)}
+
+  defp verify_optional_snapshot(bytes, snapshot) do
+    with :ok <- Lines.verify_snapshot(bytes, snapshot), do: {:ok, snapshot}
+  end
+
+  # SWE-agent syntax-gated atomic edit guardrail (#144): reject newly introduced
+  # syntax errors in memory before touching disk.
+  defp check_syntax_gate(canonical_path, old_bytes, new_bytes, worktree) do
+    case Path.extname(canonical_path) do
+      ext when ext in [".ex", ".exs"] ->
+        case Code.string_to_quoted(new_bytes, file: canonical_path) do
+          {:ok, _ast} ->
+            :ok
+
+          {:error, {meta, msg, token}} ->
+            if match?({:ok, _}, Code.string_to_quoted(old_bytes, file: canonical_path)) do
+              line = Keyword.get(meta, :line, 1)
+
+              {:error,
+               %{
+                 "error" => "syntax_error",
+                 "path" => PathGuard.display_path(canonical_path, worktree),
+                 "line" => line,
+                 "detail" => "#{format_syntax_msg(msg)}#{token}",
+                 "hint" =>
+                   "Edit was rolled back (file unchanged). Fix the syntax error and retry."
+               }}
+            else
+              :ok
+            end
+        end
+
+      ".json" ->
+        case JSON.decode(new_bytes) do
+          {:ok, _} ->
+            :ok
+
+          {:error, reason} ->
+            if match?({:ok, _}, JSON.decode(old_bytes)) do
+              {:error,
+               %{
+                 "error" => "syntax_error",
+                 "path" => PathGuard.display_path(canonical_path, worktree),
+                 "detail" => inspect(reason),
+                 "hint" =>
+                   "Edit was rolled back (file unchanged). Fix the JSON syntax error and retry."
+               }}
+            else
+              :ok
+            end
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp format_syntax_msg({before_msg, after_msg}), do: "#{before_msg}#{after_msg}"
+  defp format_syntax_msg(msg) when is_binary(msg), do: msg
+  defp format_syntax_msg(msg), do: inspect(msg)
+
+  defp maybe_attach_diagnostics(result, canonical_path) do
+    if Code.ensure_loaded?(AB.LSP.Diagnostics) and
+         function_exported?(AB.LSP.Diagnostics, :check_file, 1) do
+      case apply(AB.LSP.Diagnostics, :check_file, [canonical_path]) do
+        {:ok, [_ | _] = diags} ->
+          formatted =
+            Enum.map_join(diags, "\n", fn d ->
+              "line #{d.line}: #{d.message}"
+            end)
+
+          Map.put(result, "diagnostics", formatted)
+
+        _ ->
+          result
+      end
+    else
+      result
+    end
+  rescue
+    _ -> result
   end
 end
