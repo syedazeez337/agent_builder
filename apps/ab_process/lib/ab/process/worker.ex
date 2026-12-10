@@ -3,7 +3,7 @@ defmodule AB.Process.Worker do
   @behaviour :gen_statem
   require Logger
 
-  alias AB.Process.{Admissions, Framer, Guardian, Transport}
+  alias AB.Process.{Admissions, Framer, Guardian, Transport, WarmPool}
 
   @setup_timeout 14_000
   @cleanup_timeout 8_000
@@ -439,17 +439,28 @@ defmodule AB.Process.Worker do
       {"AB_PROCESS_LEASE", data.lease}
     ]
 
-    case Transport.helper(data.helper, "worker", data.id, env) do
+    {helper_result, expected_cmd_id} =
+      case WarmPool.checkout(self(), number, token, data.lease) do
+        {:ok, %{id: pool_id, port: port}} ->
+          {{:ok, port}, pool_id}
+
+        :empty ->
+          {Transport.helper(data.helper, "worker", data.id, env), data.id}
+      end
+
+    case helper_result do
       {:ok, port} ->
         monitor = Port.monitor(port)
 
         case Port.info(port, :os_pid) do
           {:os_pid, pid} ->
             owner = self()
-            %{listener: listener, lease: path, id: id} = data
+            %{listener: listener, lease: path} = data
             data = %{data | port: port, port_monitor: monitor}
 
-            case task(fn -> Transport.register(listener, owner, token, path, pid, id) end) do
+            case task(fn ->
+                   Transport.register(listener, owner, token, path, pid, expected_cmd_id)
+                 end) do
               {:ok, ref} -> {:keep_state, %{data | task: {ref, :register}}}
               {:error, reason} -> stop(data, reason)
             end

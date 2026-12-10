@@ -26,8 +26,49 @@ defmodule AB.Tools.Native.Search do
   alias AB.Observe.Clock
   alias AB.Platform.Executable
   alias AB.Platform.Path, as: ABPath
-  alias AB.Tools.{Context, Redact, Tool}
-  alias AB.Tools.Native.{Lines, PathGuard}
+  alias AB.Tools.{Context, FileCache, Redact, Tool}
+  alias AB.Tools.Native.{Gitignore, Lines, PathGuard}
+
+  @binary_extensions MapSet.new([
+                       ".png",
+                       ".jpg",
+                       ".jpeg",
+                       ".gif",
+                       ".webp",
+                       ".ico",
+                       ".bmp",
+                       ".pdf",
+                       ".zip",
+                       ".gz",
+                       ".tar",
+                       ".7z",
+                       ".rar",
+                       ".exe",
+                       ".dll",
+                       ".so",
+                       ".dylib",
+                       ".beam",
+                       ".o",
+                       ".obj",
+                       ".a",
+                       ".lib",
+                       ".pyc",
+                       ".pyo",
+                       ".class",
+                       ".jar",
+                       ".wasm",
+                       ".ttf",
+                       ".otf",
+                       ".woff",
+                       ".woff2",
+                       ".mp3",
+                       ".mp4",
+                       ".wav",
+                       ".avi",
+                       ".mov",
+                       ".sqlite",
+                       ".db"
+                     ])
 
   @default_max_results 100
   @max_results_limit 500
@@ -37,6 +78,9 @@ defmodule AB.Tools.Native.Search do
   @max_walk_file_bytes 512 * 1024
   @max_gitfile_bytes 4_096
   @poll_slice_ms 5_000
+  @dir_cache_table :ab_tools_dir_cache
+  @dir_cache_ttl_ms 1_000
+  @dir_cache_max_entries 128
 
   @valid_env_key ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
 
@@ -180,19 +224,27 @@ defmodule AB.Tools.Native.Search do
   end
 
   defp run_search(dir, opts, context, deadline) do
-    case resolve_git_repo(dir) do
-      {:ok, repo_info} ->
-        case Executable.resolve("git") do
-          {:ok, git_exe} ->
-            run_git_with_fallback(git_exe, dir, repo_info, opts, context, deadline)
+    backend = Application.get_env(:ab_tools, :search_backend, :beam)
 
-          {:error, reason} ->
-            log_git_fallback(:resolve_failed, reason, context)
-            run_walker(dir, opts, context, deadline)
-        end
+    if backend == :git do
+      case resolve_git_repo(dir) do
+        {:ok, repo_info} ->
+          case Executable.resolve("git") do
+            {:ok, git_exe} ->
+              run_git_with_fallback(git_exe, dir, repo_info, opts, context, deadline)
 
-      :none ->
-        run_walker(dir, opts, context, deadline)
+            {:error, reason} ->
+              log_git_fallback(:resolve_failed, reason, context)
+              run_walker(dir, opts, context, deadline)
+          end
+
+        :none ->
+          run_walker(dir, opts, context, deadline)
+      end
+    else
+      # Pure-BEAM fast path (#154): ETS-cached .gitignore + FileCache + parallel :re/:binary
+      # avoids spawning a git subprocess (saves ~600 ms/call on Windows).
+      run_walker(dir, opts, context, deadline)
     end
   end
 
@@ -647,26 +699,15 @@ defmodule AB.Tools.Native.Search do
   end
 
   defp run_walker(dir, %{query: nil} = opts, context, deadline) do
-    state = %{
-      clock: context.clock,
-      deadline: deadline,
-      max_results: opts.max_results,
-      max_walk_entries: opts.max_walk_entries,
-      visited: 0,
-      results: [],
-      result_count: 0,
-      truncated?: false
-    }
-
-    case walk_files(dir, "", 0, state) do
-      {:ok, final_state} ->
+    case cached_walk_files(dir, opts, context, deadline) do
+      {:ok, files, truncated?} ->
         {:ok,
          %{
            "backend" => "walker",
            "mode" => "files",
            "path" => PathGuard.display_path(dir, context.worktree),
-           "files" => Enum.reverse(final_state.results),
-           "truncated" => final_state.truncated?
+           "files" => Enum.take(files, opts.max_results),
+           "truncated" => truncated? or length(files) > opts.max_results
          }}
 
       {:error, _reason} = error ->
@@ -675,34 +716,345 @@ defmodule AB.Tools.Native.Search do
   end
 
   defp run_walker(dir, %{query: query} = opts, context, deadline) do
-    with {:ok, matcher} <- compile_matcher(query, opts.fixed_strings?, opts.case_insensitive?) do
-      state = %{
-        clock: context.clock,
-        deadline: deadline,
-        context: context,
-        max_results: opts.max_results,
-        max_walk_entries: opts.max_walk_entries,
-        visited: 0,
-        results: [],
-        result_count: 0,
-        truncated?: false,
-        matcher: matcher
-      }
+    with {:ok, matcher, pre_matcher} <-
+           compile_matchers(query, opts.fixed_strings?, opts.case_insensitive?),
+         {:ok, files, walk_truncated?} <-
+           cached_walk_searchable(dir, opts, context, deadline) do
+      {matches, search_truncated?} =
+        grep_files_fast(
+          files,
+          matcher,
+          pre_matcher,
+          opts.max_results,
+          context,
+          deadline
+        )
 
-      case walk_grep(dir, "", 0, state) do
-        {:ok, final_state} ->
-          {:ok,
-           %{
-             "backend" => "walker",
-             "mode" => "grep",
-             "path" => PathGuard.display_path(dir, context.worktree),
-             "matches" => Enum.reverse(final_state.results),
-             "truncated" => final_state.truncated?
-           }}
+      {:ok,
+       %{
+         "backend" => "walker",
+         "mode" => "grep",
+         "path" => PathGuard.display_path(dir, context.worktree),
+         "matches" => matches,
+         "truncated" => walk_truncated? or search_truncated?
+       }}
+    end
+  end
 
-        {:error, _reason} = error ->
-          error
+  defp cached_walk_files(dir, opts, context, deadline) do
+    ensure_dir_cache()
+    key = {:files, dir, opts.max_walk_entries}
+    now = System.monotonic_time(:millisecond)
+
+    case :ets.lookup(@dir_cache_table, key) do
+      [{^key, files, truncated?, expires_at}] when expires_at > now ->
+        {:ok, files, truncated?}
+
+      _ ->
+        ignore_rules = load_ignore_rules(dir)
+
+        state = %{
+          clock: context.clock,
+          deadline: deadline,
+          max_results: opts.max_walk_entries,
+          max_walk_entries: opts.max_walk_entries,
+          ignore_rules: ignore_rules,
+          visited: 0,
+          results: [],
+          result_count: 0,
+          truncated?: false
+        }
+
+        with {:ok, final_state} <- walk_files(dir, "", 0, state) do
+          files = Enum.reverse(final_state.results)
+          put_dir_cache(key, files, final_state.truncated?, now + @dir_cache_ttl_ms)
+          {:ok, files, final_state.truncated?}
+        end
+    end
+  end
+
+  defp cached_walk_searchable(dir, opts, context, deadline) do
+    ensure_dir_cache()
+    key = {:searchable, dir, opts.max_walk_entries}
+    now = System.monotonic_time(:millisecond)
+
+    case :ets.lookup(@dir_cache_table, key) do
+      [{^key, files, truncated?, expires_at}] when expires_at > now ->
+        {:ok, files, truncated?}
+
+      _ ->
+        ignore_rules = load_ignore_rules(dir)
+
+        collect_state = %{
+          clock: context.clock,
+          deadline: deadline,
+          max_results: opts.max_walk_entries,
+          max_walk_entries: opts.max_walk_entries,
+          ignore_rules: ignore_rules,
+          visited: 0,
+          results: [],
+          result_count: 0,
+          truncated?: false
+        }
+
+        with {:ok, %{results: files_rev, truncated?: walk_truncated?}} <-
+               walk_searchable_files(dir, "", 0, collect_state) do
+          files = Enum.reverse(files_rev)
+          put_dir_cache(key, files, walk_truncated?, now + @dir_cache_ttl_ms)
+          {:ok, files, walk_truncated?}
+        end
+    end
+  end
+
+  defp ensure_dir_cache do
+    if :ets.whereis(@dir_cache_table) == :undefined do
+      try do
+        :ets.new(@dir_cache_table, [:named_table, :public, :set, {:read_concurrency, true}])
+      rescue
+        ArgumentError -> :ok
       end
+    end
+
+    :ok
+  end
+
+  defp put_dir_cache(key, files, truncated?, expires_at) do
+    if :ets.info(@dir_cache_table, :size) >= @dir_cache_max_entries do
+      :ets.delete_all_objects(@dir_cache_table)
+    end
+
+    :ets.insert(@dir_cache_table, {key, files, truncated?, expires_at})
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp load_ignore_rules(dir) do
+    case resolve_git_repo(dir) do
+      {:ok, %{repo_root: root}} when root != dir ->
+        Gitignore.load(root) ++ Gitignore.load(dir)
+
+      {:ok, %{repo_root: root}} ->
+        Gitignore.load(root)
+
+      :none ->
+        Gitignore.load(dir)
+    end
+  end
+
+  defp compile_matchers(query, true, false) do
+    pattern = :binary.compile_pattern(query)
+    pre = fn bytes -> :binary.match(bytes, pattern) != :nomatch end
+    line_matcher = fn line -> :binary.match(line, pattern) != :nomatch end
+    {:ok, line_matcher, pre}
+  end
+
+  defp compile_matchers(query, true, true) do
+    case :re.compile(Regex.escape(query), [:caseless, :unicode]) do
+      {:ok, mp} ->
+        pre = fn bytes -> :re.run(bytes, mp, [{:capture, :none}]) == :match end
+        line_matcher = fn line -> :re.run(line, mp, [{:capture, :none}]) == :match end
+        {:ok, line_matcher, pre}
+
+      {:error, _} ->
+        needle = String.downcase(query)
+        pre = fn bytes -> String.contains?(String.downcase(bytes), needle) end
+        line_matcher = pre
+        {:ok, line_matcher, pre}
+    end
+  end
+
+  defp compile_matchers(query, false, case_insensitive?) do
+    opts = if case_insensitive?, do: [:caseless, :unicode], else: [:unicode]
+
+    case :re.compile(query, opts) do
+      {:ok, mp} ->
+        pre = fn bytes -> :re.run(bytes, mp, [{:capture, :none}]) == :match end
+        line_matcher = fn line -> :re.run(line, mp, [{:capture, :none}]) == :match end
+        {:ok, line_matcher, pre}
+
+      {:error, _reason} ->
+        {:error, :invalid_pattern}
+    end
+  end
+
+  defp walk_searchable_files(_dir, _rel, depth, state) when depth > @max_walk_depth do
+    {:ok, %{state | truncated?: true}}
+  end
+
+  defp walk_searchable_files(dir, rel_prefix, depth, state) do
+    cond do
+      Clock.remaining(state.clock, state.deadline) == 0 ->
+        {:error, :timeout}
+
+      state.visited >= state.max_walk_entries ->
+        {:ok, %{state | truncated?: true}}
+
+      true ->
+        case bounded_ls(dir, state.max_walk_entries - state.visited) do
+          {:ok, entries, dir_truncated?} ->
+            state = if dir_truncated?, do: %{state | truncated?: true}, else: state
+
+            Enum.reduce_while(entries, {:ok, state}, fn entry, {:ok, acc} ->
+              walk_searchable_entry(dir, rel_prefix, entry, depth, acc)
+            end)
+
+          {:error, _reason} ->
+            {:ok, state}
+        end
+    end
+  end
+
+  defp walk_searchable_entry(_dir, _rel_prefix, ".git", _depth, state), do: {:cont, {:ok, state}}
+
+  defp walk_searchable_entry(dir, rel_prefix, entry, depth, state) do
+    cond do
+      Clock.remaining(state.clock, state.deadline) == 0 ->
+        {:halt, {:error, :timeout}}
+
+      state.visited >= state.max_walk_entries ->
+        {:halt, {:ok, %{state | truncated?: true}}}
+
+      true ->
+        full_path = Path.join(dir, entry)
+        rel_path = if rel_prefix == "", do: entry, else: rel_prefix <> "/" <> entry
+        next_state = %{state | visited: state.visited + 1}
+
+        case fast_lstat(full_path) do
+          {:ok, %File.Stat{type: :symlink}} ->
+            {:cont, {:ok, next_state}}
+
+          {:ok, %File.Stat{type: :directory}} ->
+            if Gitignore.ignored?(state.ignore_rules, rel_path, true) do
+              {:cont, {:ok, next_state}}
+            else
+              case walk_searchable_files(full_path, rel_path, depth + 1, next_state) do
+                {:ok, sub_state} -> {:cont, {:ok, sub_state}}
+                {:error, _reason} = error -> {:halt, error}
+              end
+            end
+
+          {:ok, %File.Stat{type: :regular, size: size}}
+          when size > 0 and size <= @max_walk_file_bytes ->
+            ext = entry |> Path.extname() |> String.downcase()
+
+            if MapSet.member?(@binary_extensions, ext) or
+                 Gitignore.ignored?(state.ignore_rules, rel_path, false) do
+              {:cont, {:ok, next_state}}
+            else
+              updated = %{
+                next_state
+                | results: [{full_path, rel_path} | next_state.results],
+                  result_count: next_state.result_count + 1
+              }
+
+              {:cont, {:ok, updated}}
+            end
+
+          _other ->
+            {:cont, {:ok, next_state}}
+        end
+    end
+  end
+
+  defp grep_files_fast(files, matcher, pre_matcher, max_results, context, deadline)
+       when length(files) <= 16 do
+    {matches_rev, _count, truncated?} =
+      Enum.reduce_while(files, {[], 0, false}, fn {full_path, rel_path}, {acc, count, _trunc} ->
+        if Clock.remaining(context.clock, deadline) == 0 or count >= max_results do
+          {:halt, {acc, count, true}}
+        else
+          file_matches =
+            grep_single_cached(
+              full_path,
+              rel_path,
+              matcher,
+              pre_matcher,
+              max_results - count,
+              context
+            )
+
+          new_count = count + length(file_matches)
+
+          if new_count >= max_results do
+            {:halt, {Enum.reverse(file_matches) ++ acc, new_count, true}}
+          else
+            {:cont, {Enum.reverse(file_matches) ++ acc, new_count, false}}
+          end
+        end
+      end)
+
+    {Enum.reverse(matches_rev), truncated?}
+  end
+
+  defp grep_files_fast(files, matcher, pre_matcher, max_results, context, deadline) do
+    remaining = max(Clock.remaining(context.clock, deadline), 1)
+    concurrency = max(System.schedulers_online(), 2)
+
+    files
+    |> Task.async_stream(
+      fn {full_path, rel_path} ->
+        grep_single_cached(full_path, rel_path, matcher, pre_matcher, max_results, context)
+      end,
+      max_concurrency: concurrency,
+      ordered: true,
+      timeout: remaining,
+      on_timeout: :kill_task
+    )
+    |> Enum.reduce_while({[], 0, false}, fn
+      {:ok, []}, acc ->
+        {:cont, acc}
+
+      {:ok, file_matches}, {acc, count, _trunc} ->
+        room = max_results - count
+
+        if length(file_matches) >= room do
+          taken = Enum.take(file_matches, room)
+          {:halt, {Enum.reverse(taken) ++ acc, max_results, true}}
+        else
+          {:cont, {Enum.reverse(file_matches) ++ acc, count + length(file_matches), false}}
+        end
+
+      {:exit, _reason}, {acc, count, _trunc} ->
+        {:halt, {acc, count, true}}
+    end)
+    |> then(fn {matches_rev, _count, truncated?} -> {Enum.reverse(matches_rev), truncated?} end)
+  end
+
+  defp grep_single_cached(full_path, rel_path, matcher, pre_matcher, limit, context) do
+    case FileCache.read_bounded(full_path, @max_walk_file_bytes) do
+      {:ok, bytes} ->
+        if Lines.text_file?(bytes) and pre_matcher.(bytes) do
+          redacted =
+            case FileCache.read_redacted_text(full_path, @max_walk_file_bytes, context) do
+              {:ok, text} -> text
+              _ -> Lines.redact_preserving_lines(bytes, context)
+            end
+
+          redacted
+          |> :binary.split("\n", [:global])
+          |> Enum.with_index(1)
+          |> Enum.reduce_while({[], 0}, fn {raw_line, line_num}, {acc, count} ->
+            cond do
+              count >= limit ->
+                {:halt, {acc, count}}
+
+              matcher.(raw_line) ->
+                body = String.trim_trailing(raw_line, "\r")
+                match = %{"path" => rel_path, "line" => line_num, "text" => body}
+                {:cont, {[match | acc], count + 1}}
+
+              true ->
+                {:cont, {acc, count}}
+            end
+          end)
+          |> elem(0)
+          |> Enum.reverse()
+        else
+          []
+        end
+
+      {:error, _reason} ->
+        []
     end
   end
 
@@ -804,88 +1156,32 @@ defmodule AB.Tools.Native.Search do
         rel_path = if rel_prefix == "", do: entry, else: rel_prefix <> "/" <> entry
         next_state = %{state | visited: state.visited + 1}
 
-        case PathGuard.safe_lstat(full_path) do
+        case fast_lstat(full_path) do
           {:ok, %File.Stat{type: :symlink}} ->
             {:cont, {:ok, next_state}}
 
           {:ok, %File.Stat{type: :directory}} ->
-            case walk_files(full_path, rel_path, depth + 1, next_state) do
-              {:ok, sub_state} -> {:cont, {:ok, sub_state}}
-              {:error, _reason} = error -> {:halt, error}
+            if Gitignore.ignored?(Map.get(state, :ignore_rules, []), rel_path, true) do
+              {:cont, {:ok, next_state}}
+            else
+              case walk_files(full_path, rel_path, depth + 1, next_state) do
+                {:ok, sub_state} -> {:cont, {:ok, sub_state}}
+                {:error, _reason} = error -> {:halt, error}
+              end
             end
 
           {:ok, %File.Stat{type: :regular}} ->
-            updated = %{
-              next_state
-              | results: [rel_path | next_state.results],
-                result_count: next_state.result_count + 1
-            }
+            if Gitignore.ignored?(Map.get(state, :ignore_rules, []), rel_path, false) do
+              {:cont, {:ok, next_state}}
+            else
+              updated = %{
+                next_state
+                | results: [rel_path | next_state.results],
+                  result_count: next_state.result_count + 1
+              }
 
-            {:cont, {:ok, updated}}
-
-          _other ->
-            {:cont, {:ok, next_state}}
-        end
-    end
-  end
-
-  defp walk_grep(_dir, _rel, depth, state) when depth > @max_walk_depth do
-    {:ok, %{state | truncated?: true}}
-  end
-
-  defp walk_grep(dir, rel_prefix, depth, state) do
-    cond do
-      Clock.remaining(state.clock, state.deadline) == 0 ->
-        {:error, :timeout}
-
-      state.result_count >= state.max_results or state.visited >= state.max_walk_entries ->
-        {:ok, %{state | truncated?: true}}
-
-      true ->
-        case bounded_ls(dir, state.max_walk_entries - state.visited) do
-          {:ok, entries, dir_truncated?} ->
-            state = if dir_truncated?, do: %{state | truncated?: true}, else: state
-
-            Enum.reduce_while(entries, {:ok, state}, fn entry, {:ok, acc} ->
-              walk_grep_entry(dir, rel_prefix, entry, depth, acc)
-            end)
-
-          {:error, _reason} ->
-            {:ok, state}
-        end
-    end
-  end
-
-  defp walk_grep_entry(_dir, _rel_prefix, ".git", _depth, state), do: {:cont, {:ok, state}}
-
-  defp walk_grep_entry(dir, rel_prefix, entry, depth, state) do
-    cond do
-      Clock.remaining(state.clock, state.deadline) == 0 ->
-        {:halt, {:error, :timeout}}
-
-      state.visited >= state.max_walk_entries ->
-        {:halt, {:ok, %{state | truncated?: true}}}
-
-      state.result_count >= state.max_results ->
-        {:halt, {:ok, %{state | truncated?: true}}}
-
-      true ->
-        full_path = Path.join(dir, entry)
-        rel_path = if rel_prefix == "", do: entry, else: rel_prefix <> "/" <> entry
-        next_state = %{state | visited: state.visited + 1}
-
-        case PathGuard.safe_lstat(full_path) do
-          {:ok, %File.Stat{type: :symlink}} ->
-            {:cont, {:ok, next_state}}
-
-          {:ok, %File.Stat{type: :directory}} ->
-            case walk_grep(full_path, rel_path, depth + 1, next_state) do
-              {:ok, sub_state} -> {:cont, {:ok, sub_state}}
-              {:error, _reason} = error -> {:halt, error}
+              {:cont, {:ok, updated}}
             end
-
-          {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_walk_file_bytes ->
-            {:cont, {:ok, grep_file(full_path, rel_path, next_state)}}
 
           _other ->
             {:cont, {:ok, next_state}}
@@ -914,7 +1210,7 @@ defmodule AB.Tools.Native.Search do
   end
 
   defp grep_file(full_path, rel_path, state) do
-    case PathGuard.read_bounded(full_path, @max_walk_file_bytes, retries: 0) do
+    case FileCache.read_bounded(full_path, @max_walk_file_bytes) do
       {:ok, bytes} ->
         if Lines.text_file?(bytes) do
           bytes
@@ -946,6 +1242,13 @@ defmodule AB.Tools.Native.Search do
 
       {:error, _reason} ->
         state
+    end
+  end
+
+  defp fast_lstat(path) do
+    case File.lstat(path) do
+      {:error, reason} when reason in [:eacces, :ebusy] -> PathGuard.safe_lstat(path)
+      other -> other
     end
   end
 

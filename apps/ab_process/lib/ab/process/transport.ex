@@ -101,8 +101,6 @@ defmodule AB.Process.Transport do
 
     case AB.Platform.os_family() do
       :windows ->
-        system = System.get_env("SystemRoot", "C:\\Windows")
-        exe = Path.join(system, "System32/WindowsPowerShell/v1.0/powershell.exe")
         script = Path.join(script_dir, "process.ps1")
 
         args = [
@@ -115,7 +113,15 @@ defmodule AB.Process.Transport do
           script
         ]
 
-        resolve_helper(exe, args, [])
+        case resolve_helper("pwsh", args, []) do
+          {:ok, _} = helper ->
+            helper
+
+          {:error, _} ->
+            system = System.get_env("SystemRoot", "C:\\Windows")
+            exe = Path.join(system, "System32/WindowsPowerShell/v1.0/powershell.exe")
+            resolve_helper(exe, args, [])
+        end
 
       _ ->
         args = ["--noprofile", "--norc", Path.join(script_dir, "process.sh")]

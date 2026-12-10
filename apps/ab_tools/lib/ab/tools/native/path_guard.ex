@@ -20,6 +20,9 @@ defmodule AB.Tools.Native.PathGuard do
   @read_chunk_bytes 65_536
   @windows_retries 4
   @windows_delay_ms 10
+  @path_cache_table :ab_tools_path_cache
+  @path_cache_ttl_ms 1_000
+  @path_cache_max_entries 1_024
 
   @typedoc "Tagged errors returned by path verification and bounded read helpers."
   @type guard_error ::
@@ -41,15 +44,54 @@ defmodule AB.Tools.Native.PathGuard do
           {:ok, String.t(), File.Stat.t()} | {:error, guard_error()}
   def verify_existing_file(path, %Context{} = context) when is_binary(path) do
     with {:ok, normalized} <- normalize_input_path(path),
-         {:ok, canonical} <- canonicalize(normalized),
-         :ok <- verify_within_context(canonical, context),
-         {:ok, stat} <- safe_stat(canonical) do
+         {:ok, canonical, stat} <- fast_canonicalize_existing_file(normalized),
+         :ok <- verify_within_context(canonical, context) do
       case stat.type do
         :regular -> {:ok, canonical, stat}
         :directory -> {:error, :eisdir}
         _other -> {:error, :einval}
       end
     end
+  end
+
+  defp fast_canonicalize_existing_file(normalized) do
+    ensure_path_cache()
+    now = System.monotonic_time(:millisecond)
+    file_key = {:file, normalized}
+
+    case :ets.lookup(@path_cache_table, file_key) do
+      [{^file_key, canonical, stat, expires_at}] when expires_at > now ->
+        {:ok, canonical, stat}
+
+      _ ->
+        parent = Path.dirname(normalized)
+
+        with {:ok, canon_parent} <- canonicalize_dir_cached(parent),
+             candidate = Path.join(canon_parent, Path.basename(normalized)),
+             {:ok, %File.Stat{type: :regular} = stat} <- fast_lstat(candidate) do
+          put_file_cache(file_key, candidate, stat, now + 500)
+          {:ok, candidate, stat}
+        else
+          _ ->
+            with {:ok, canonical} <- canonicalize(normalized),
+                 {:ok, stat} <- safe_stat(canonical) do
+              {:ok, canonical, stat}
+            end
+        end
+    end
+  end
+
+  @doc "Invalidates any cached path/stat entry for `path`."
+  @spec invalidate_cache(String.t()) :: :ok
+  def invalidate_cache(path) when is_binary(path) do
+    if :ets.whereis(@path_cache_table) != :undefined do
+      :ets.delete(@path_cache_table, {:file, path})
+      :ets.delete(@path_cache_table, path)
+    end
+
+    :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc """
@@ -59,9 +101,9 @@ defmodule AB.Tools.Native.PathGuard do
   @spec verify_directory(String.t(), Context.t()) :: {:ok, String.t()} | {:error, guard_error()}
   def verify_directory(path, %Context{} = context) when is_binary(path) do
     with {:ok, normalized} <- normalize_input_path(path),
-         {:ok, canonical} <- canonicalize(normalized),
+         {:ok, canonical} <- canonicalize_dir_cached(normalized),
          :ok <- verify_within_context(canonical, context),
-         {:ok, stat} <- safe_stat(canonical) do
+         {:ok, stat} <- fast_stat(canonical) do
       if stat.type == :directory do
         {:ok, canonical}
       else
@@ -150,8 +192,8 @@ defmodule AB.Tools.Native.PathGuard do
   def display_path(path, nil), do: path
 
   def display_path(path, worktree) when is_binary(path) and is_binary(worktree) do
-    with {:ok, canon_wt} <- canonicalize(worktree),
-         {:ok, canon_path} <- canonicalize(path),
+    with {:ok, canon_wt} <- canonicalize_dir_cached(worktree),
+         {:ok, canon_path} <- canonicalize_dir_cached(path),
          {:ok, true} <- ABPath.within?(canon_wt, canon_path) do
       if ABPath.equal?(canon_wt, canon_path) == {:ok, true} do
         "."
@@ -251,7 +293,7 @@ defmodule AB.Tools.Native.PathGuard do
   defp verify_within_worktree(_canonical, nil), do: :ok
 
   defp verify_within_worktree(canonical, worktree) do
-    with {:ok, canon_wt} <- canonicalize(worktree),
+    with {:ok, canon_wt} <- canonicalize_dir_cached(worktree),
          {:ok, true} <- ABPath.within?(canon_wt, canonical) do
       :ok
     else
@@ -261,13 +303,75 @@ defmodule AB.Tools.Native.PathGuard do
 
   defp within_any_canonical_scope?(canonical, scopes) do
     Enum.any?(scopes, fn scope ->
-      with {:ok, canon_scope} <- canonicalize(scope),
+      with {:ok, canon_scope} <- canonicalize_dir_cached(scope),
            {:ok, true} <- ABPath.within?(canon_scope, canonical) do
         true
       else
         _other -> false
       end
     end)
+  end
+
+  defp canonicalize_dir_cached(path) do
+    ensure_path_cache()
+    now = System.monotonic_time(:millisecond)
+
+    case :ets.lookup(@path_cache_table, path) do
+      [{^path, canonical, expires_at}] when expires_at > now ->
+        {:ok, canonical}
+
+      _ ->
+        with {:ok, canonical} <- canonicalize(path) do
+          put_path_cache(path, canonical, now + @path_cache_ttl_ms)
+          {:ok, canonical}
+        end
+    end
+  end
+
+  defp ensure_path_cache do
+    if :ets.whereis(@path_cache_table) == :undefined do
+      try do
+        :ets.new(@path_cache_table, [:named_table, :public, :set, {:read_concurrency, true}])
+      rescue
+        ArgumentError -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp put_path_cache(path, canonical, expires_at) do
+    if :ets.info(@path_cache_table, :size) >= @path_cache_max_entries do
+      :ets.delete_all_objects(@path_cache_table)
+    end
+
+    :ets.insert(@path_cache_table, {path, canonical, expires_at})
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp put_file_cache(key, canonical, stat, expires_at) do
+    if :ets.info(@path_cache_table, :size) >= @path_cache_max_entries do
+      :ets.delete_all_objects(@path_cache_table)
+    end
+
+    :ets.insert(@path_cache_table, {key, canonical, stat, expires_at})
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp fast_lstat(path) do
+    case File.lstat(path) do
+      {:error, reason} when reason in [:eacces, :ebusy] -> safe_lstat(path)
+      other -> other
+    end
+  end
+
+  defp fast_stat(path) do
+    case File.stat(path) do
+      {:error, reason} when reason in [:eacces, :ebusy] -> safe_stat(path)
+      other -> other
+    end
   end
 
   defp walk(current, [], _hops), do: {:ok, current}

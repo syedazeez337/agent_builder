@@ -7,10 +7,10 @@ defmodule AB.Tools.Native do
   effect classes, and path scope security checks.
   """
 
-  alias AB.Tools.Native.{CreateFile, EditFile, ReadFile, Search, Shell}
+  alias AB.Tools.Native.{CreateFile, Diff, EditFile, Outline, ReadFile, Search, Shell}
   alias AB.Tools.Registry
 
-  @modules [ReadFile, Search, EditFile, CreateFile, Shell]
+  @modules [ReadFile, Search, EditFile, CreateFile, Shell, Outline, Diff]
 
   @doc "Returns the list of all built-in native tool modules."
   @spec modules() :: [module()]
