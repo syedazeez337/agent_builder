@@ -18,7 +18,13 @@ defmodule AB.Tools.Native.Gitignore do
           regex: Regex.t()
         }
 
-  @type t :: [rule()]
+  @type t :: %{
+          rules: [rule()],
+          fast_dir_regex: Regex.t() | nil,
+          fast_file_regex: Regex.t() | nil
+        }
+
+  @empty %{rules: [], fast_dir_regex: nil, fast_file_regex: nil}
 
   @doc "Loads and compiles `.gitignore` rules for `root_dir` (cached by mtime and size)."
   @spec load(String.t()) :: t()
@@ -30,23 +36,42 @@ defmodule AB.Tools.Native.Gitignore do
       {:ok, %File.Stat{type: :regular, mtime: mtime, size: size}}
       when size > 0 and size <= @max_gitignore_bytes ->
         case :ets.lookup(@table, gitignore_path) do
-          [{^gitignore_path, ^mtime, ^size, rules}] ->
-            rules
+          [{^gitignore_path, ^mtime, ^size, compiled}] ->
+            compiled
 
           _ ->
-            rules = parse_file(gitignore_path)
-            put_cache(gitignore_path, mtime, size, rules)
-            rules
+            compiled = parse_file(gitignore_path)
+            put_cache(gitignore_path, mtime, size, compiled)
+            compiled
         end
 
       _ ->
-        []
+        @empty
     end
   end
 
+  @doc "Merges two compiled `.gitignore` rule sets."
+  @spec merge(t(), t()) :: t()
+  def merge(%{rules: []}, b), do: b
+  def merge(a, %{rules: []}), do: a
+  def merge(%{rules: a}, %{rules: b}), do: compile_rules(a ++ b)
+
   @doc "Returns `true` if `rel_path` (slash-separated, relative to repo root) is ignored."
-  @spec ignored?(t(), String.t(), boolean()) :: boolean()
+  @spec ignored?(t() | [rule()], String.t(), boolean()) :: boolean()
+  def ignored?(%{rules: []}, _rel_path, _is_dir?), do: false
   def ignored?([], _rel_path, _is_dir?), do: false
+
+  def ignored?(%{fast_dir_regex: %Regex{} = re}, rel_path, true) when is_binary(rel_path) do
+    Regex.match?(re, rel_path)
+  end
+
+  def ignored?(%{fast_file_regex: %Regex{} = re}, rel_path, false) when is_binary(rel_path) do
+    Regex.match?(re, rel_path)
+  end
+
+  def ignored?(%{rules: rules}, rel_path, is_dir?) do
+    ignored?(rules, rel_path, is_dir?)
+  end
 
   def ignored?(rules, rel_path, is_dir?)
       when is_list(rules) and is_binary(rel_path) and is_boolean(is_dir?) do
@@ -67,19 +92,56 @@ defmodule AB.Tools.Native.Gitignore do
     end)
   end
 
-  @doc "Parses raw `.gitignore` text into a list of compiled rules."
+  @doc "Parses raw `.gitignore` text into a compiled rule set."
   @spec parse(String.t()) :: t()
   def parse(content) when is_binary(content) do
-    content
-    |> String.split("\n")
-    |> Enum.map(&String.trim_trailing(&1, "\r"))
-    |> Enum.flat_map(&parse_line/1)
+    rules =
+      content
+      |> String.split("\n")
+      |> Enum.map(&String.trim_trailing(&1, "\r"))
+      |> Enum.flat_map(&parse_line/1)
+
+    compile_rules(rules)
+  end
+
+  defp compile_rules([]), do: @empty
+
+  defp compile_rules(rules) do
+    has_negation? = Enum.any?(rules, & &1.negated?)
+
+    if has_negation? do
+      %{rules: rules, fast_dir_regex: nil, fast_file_regex: nil}
+    else
+      dir_sources = Enum.map(rules, &Regex.source(&1.regex))
+
+      file_sources =
+        rules
+        |> Enum.reject(& &1.dir_only?)
+        |> Enum.map(&Regex.source(&1.regex))
+
+      %{
+        rules: rules,
+        fast_dir_regex: combine_sources(dir_sources),
+        fast_file_regex: combine_sources(file_sources)
+      }
+    end
+  end
+
+  defp combine_sources([]), do: nil
+
+  defp combine_sources(sources) do
+    combined = "(?:" <> Enum.join(sources, "|") <> ")"
+
+    case Regex.compile(combined) do
+      {:ok, re} -> re
+      {:error, _} -> nil
+    end
   end
 
   defp parse_file(path) do
     case File.read(path) do
       {:ok, content} -> parse(content)
-      {:error, _} -> []
+      {:error, _} -> @empty
     end
   end
 

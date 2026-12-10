@@ -70,6 +70,21 @@ defmodule AB.Tools.Native.Search do
                        ".db"
                      ])
 
+  @always_skip_dirs MapSet.new([
+                      ".git",
+                      ".venv",
+                      "venv",
+                      "node_modules",
+                      "_build",
+                      "deps",
+                      "__pycache__",
+                      ".pytest_cache",
+                      ".mypy_cache",
+                      ".ruff_cache",
+                      ".elixir_ls",
+                      "target"
+                    ])
+
   @default_max_results 100
   @max_results_limit 500
   @max_git_output_bytes 256 * 1024
@@ -831,7 +846,7 @@ defmodule AB.Tools.Native.Search do
   defp load_ignore_rules(dir) do
     case resolve_git_repo(dir) do
       {:ok, %{repo_root: root}} when root != dir ->
-        Gitignore.load(root) ++ Gitignore.load(dir)
+        Gitignore.merge(Gitignore.load(root), Gitignore.load(dir))
 
       {:ok, %{repo_root: root}} ->
         Gitignore.load(root)
@@ -893,10 +908,7 @@ defmodule AB.Tools.Native.Search do
         case bounded_ls(dir, state.max_walk_entries - state.visited) do
           {:ok, entries, dir_truncated?} ->
             state = if dir_truncated?, do: %{state | truncated?: true}, else: state
-
-            Enum.reduce_while(entries, {:ok, state}, fn entry, {:ok, acc} ->
-              walk_searchable_entry(dir, rel_prefix, entry, depth, acc)
-            end)
+            walk_searchable_entries(dir, rel_prefix, entries, depth, state)
 
           {:error, _reason} ->
             {:ok, state}
@@ -904,10 +916,77 @@ defmodule AB.Tools.Native.Search do
     end
   end
 
-  defp walk_searchable_entry(_dir, _rel_prefix, ".git", _depth, state), do: {:cont, {:ok, state}}
+  defp walk_searchable_entries(dir, rel_prefix, entries, depth, state)
+       when depth <= 5 and length(entries) >= 8 do
+    remaining = max(Clock.remaining(state.clock, state.deadline), 1)
+    concurrency = max(System.schedulers_online() * 2, 8)
+    per_branch_budget = max(div(state.max_walk_entries - state.visited, 2), 64)
+
+    entries
+    |> Task.async_stream(
+      fn entry ->
+        branch_state = %{
+          state
+          | visited: 0,
+            results: [],
+            result_count: 0,
+            truncated?: false,
+            max_walk_entries: per_branch_budget
+        }
+
+        walk_searchable_entry(dir, rel_prefix, entry, depth, branch_state)
+      end,
+      max_concurrency: concurrency,
+      ordered: true,
+      timeout: remaining,
+      on_timeout: :kill_task
+    )
+    |> Enum.reduce_while({:ok, state}, fn
+      {:ok, {:cont, {:ok, sub}}}, {:ok, acc} ->
+        merged = %{
+          acc
+          | visited: acc.visited + sub.visited,
+            results: sub.results ++ acc.results,
+            result_count: acc.result_count + sub.result_count,
+            truncated?: acc.truncated? or sub.truncated?
+        }
+
+        if merged.visited >= merged.max_walk_entries do
+          {:halt, {:ok, %{merged | truncated?: true}}}
+        else
+          {:cont, {:ok, merged}}
+        end
+
+      {:ok, {:halt, {:ok, sub}}}, {:ok, acc} ->
+        {:halt,
+         {:ok,
+          %{
+            acc
+            | visited: acc.visited + sub.visited,
+              results: sub.results ++ acc.results,
+              result_count: acc.result_count + sub.result_count,
+              truncated?: true
+          }}}
+
+      {:ok, {:halt, {:error, reason}}}, _acc ->
+        {:halt, {:error, reason}}
+
+      {:exit, _reason}, {:ok, acc} ->
+        {:halt, {:ok, %{acc | truncated?: true}}}
+    end)
+  end
+
+  defp walk_searchable_entries(dir, rel_prefix, entries, depth, state) do
+    Enum.reduce_while(entries, {:ok, state}, fn entry, {:ok, acc} ->
+      walk_searchable_entry(dir, rel_prefix, entry, depth, acc)
+    end)
+  end
 
   defp walk_searchable_entry(dir, rel_prefix, entry, depth, state) do
     cond do
+      MapSet.member?(@always_skip_dirs, entry) ->
+        {:cont, {:ok, state}}
+
       Clock.remaining(state.clock, state.deadline) == 0 ->
         {:halt, {:error, :timeout}}
 
@@ -1127,10 +1206,7 @@ defmodule AB.Tools.Native.Search do
         case bounded_ls(dir, state.max_walk_entries - state.visited) do
           {:ok, entries, dir_truncated?} ->
             state = if dir_truncated?, do: %{state | truncated?: true}, else: state
-
-            Enum.reduce_while(entries, {:ok, state}, fn entry, {:ok, acc} ->
-              walk_file_entry(dir, rel_prefix, entry, depth, acc)
-            end)
+            walk_file_entries(dir, rel_prefix, entries, depth, state)
 
           {:error, _reason} ->
             {:ok, state}
@@ -1138,10 +1214,78 @@ defmodule AB.Tools.Native.Search do
     end
   end
 
-  defp walk_file_entry(_dir, _rel_prefix, ".git", _depth, state), do: {:cont, {:ok, state}}
+  defp walk_file_entries(dir, rel_prefix, entries, depth, state)
+       when depth <= 5 and length(entries) >= 8 do
+    remaining = max(Clock.remaining(state.clock, state.deadline), 1)
+    concurrency = max(System.schedulers_online() * 2, 8)
+    per_branch_budget = max(div(state.max_walk_entries - state.visited, 2), 64)
+
+    entries
+    |> Task.async_stream(
+      fn entry ->
+        branch_state = %{
+          state
+          | visited: 0,
+            results: [],
+            result_count: 0,
+            truncated?: false,
+            max_walk_entries: per_branch_budget
+        }
+
+        walk_file_entry(dir, rel_prefix, entry, depth, branch_state)
+      end,
+      max_concurrency: concurrency,
+      ordered: true,
+      timeout: remaining,
+      on_timeout: :kill_task
+    )
+    |> Enum.reduce_while({:ok, state}, fn
+      {:ok, {:cont, {:ok, sub}}}, {:ok, acc} ->
+        merged = %{
+          acc
+          | visited: acc.visited + sub.visited,
+            results: sub.results ++ acc.results,
+            result_count: acc.result_count + sub.result_count,
+            truncated?: acc.truncated? or sub.truncated?
+        }
+
+        if merged.result_count >= merged.max_results or
+             merged.visited >= merged.max_walk_entries do
+          {:halt, {:ok, %{merged | truncated?: true}}}
+        else
+          {:cont, {:ok, merged}}
+        end
+
+      {:ok, {:halt, {:ok, sub}}}, {:ok, acc} ->
+        {:halt,
+         {:ok,
+          %{
+            acc
+            | visited: acc.visited + sub.visited,
+              results: sub.results ++ acc.results,
+              result_count: acc.result_count + sub.result_count,
+              truncated?: true
+          }}}
+
+      {:ok, {:halt, {:error, reason}}}, _acc ->
+        {:halt, {:error, reason}}
+
+      {:exit, _reason}, {:ok, acc} ->
+        {:halt, {:ok, %{acc | truncated?: true}}}
+    end)
+  end
+
+  defp walk_file_entries(dir, rel_prefix, entries, depth, state) do
+    Enum.reduce_while(entries, {:ok, state}, fn entry, {:ok, acc} ->
+      walk_file_entry(dir, rel_prefix, entry, depth, acc)
+    end)
+  end
 
   defp walk_file_entry(dir, rel_prefix, entry, depth, state) do
     cond do
+      MapSet.member?(@always_skip_dirs, entry) ->
+        {:cont, {:ok, state}}
+
       Clock.remaining(state.clock, state.deadline) == 0 ->
         {:halt, {:error, :timeout}}
 
