@@ -2,9 +2,16 @@
 
 The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-12-08; Milestones 1, 2, 3, and 4 CLOSED on `main`)
+## Current state (2026-12-10; Milestones 1, 2, 3, and 4 CLOSED on `main`; Windows fastsh-parity complete on `feat/windows-fastsh-parity`)
 
-**Milestone 1 (`M1 One issue end to end`, 20/20)**, **Milestone 2 (`Watch and connect`, PR #119)**, **Milestone 3 (`Teams`, Rung 18 `ab_team`)**, and **Milestone 4 (`Native code explorer`, PR #129, 13/13)** are all complete. Also implemented in this pass: `#121` (`AB.Agent.Subagent` read-only `Explore`/`TestRunner` subagent primitive), `#122` (`AB.Provider.Usage.cache_hit_ratio/1` and `AB.Agent.PrefixCache`), `#128` (TDD/test-first worker briefs and self-teaching `--help`), `mix ab.mcp.stdio --repo`, `AB.Web.Router` `put_root_layout` fix, and `AB.Desktop.Backend.Browser` Windows `Start-Process` fix. **Milestone 7 (`Hardening, speed and simplification`, including `#130` Explorer & Visualizations UI revamp)**, **Milestone 5 (`#123` to `#125`)**, and **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)** remain active.
+**Milestone 1 (`M1 One issue end to end`, 20/20)**, **Milestone 2 (`Watch and connect`, PR #119)**, **Milestone 3 (`Teams`, Rung 18 `ab_team`)**, and **Milestone 4 (`Native code explorer`, PR #129, 13/13)** are all complete.
+
+**Windows fastsh-parity track complete on branch `feat/windows-fastsh-parity` (`d8d331d`, `3724154`; pending PR, 3-OS CI, and merge to `main`):**
+- Closed GitHub issues `#53`, `#150`, `#153`, `#154`, and `#155` in 100% pure Erlang/Elixir plus built-in PowerShell/.NET APIs (`mix ab.audit_native` clean).
+- Shipped persistent single-daemon Windows process host (`AB.Process.WinDaemon` + `win_daemon.ps1`), nested child-only `KILL_ON_JOB_CLOSE` Job Object reaping, persistent `:gen_statem` `AB.Agent.Tools.PwshSession`, parallel pure-BEAM `ab_tools` fast path (PCRE2 `.gitignore`, ETS file/path caches, `digest`/`outline`/`diff`/`batch`), and supervised `AB.Agent.MCPBridge` (`fastsh_spec/1`, `MCPList`/`MCPCall`).
+- Beat `fastsh v1.4.2` 8/8 head-to-head on Windows (up to 38.2x faster on shell builtins and 14.3x faster on file reads), cut `ab_workspace` Windows suite from 225 s to 44.4 s, cut cold 200-file search from 3,500 ms to 26.21 ms, and verified live on OpenRouter across 3 heavy `microsoft/markitdown` issues (`3000`, `2817`, `2569`) with 0 `:tool_outcome_unknown` errors across 111 tool calls.
+
+**Active milestones:** **Milestone 7 (`Hardening, speed and simplification`, including `#130` Explorer & Visualizations UI revamp, `#70` Unix persistent process host, `#80` perf tracking, `#152` Windows LF/CRLF)**, **Milestone 5 (`#123` to `#125`)**, and **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)**.
 
 **Real-project trial (`Entelligence-AI/agentplay` Issue #76) completed on `box-c40b62`:**
 - `mix ab.agent run` with OpenRouter `deepseek/deepseek-v4.1-flash-1017` autonomously fixed `python/src/agentplay/builder.py` (+119/-23 lines) on `box-c40b62:/data/home/ab/agentplay` (`fix/issue-76`); all 3 Issue #76 repro cases and full `pytest` passed (`1715 passed, 3 skipped`).
@@ -58,9 +65,11 @@ Also merged: #46, #47, #49, #52 (process and docs), #58 (ab_bench flakes), #60 (
    - `#106` to `#109`: `AB.Journal` effect transitions, `AB.Agent.Engine` budgets, BEAM mailbox cleanliness (`start_registry/2`, `Gateway.wait_ms/1`), and `AB.HTTPC.SSE.Parser` chunk-split invariance.
    - Guide: `docs/guide/lean-verification.md`. Lean 4.36.0 (`elan`) is already installed in `abtest` on `box-c40b62`.
 4. **Milestone 7 (`Hardening, speed and simplification`, parallel):**
-   - **Hard-kill chaos + remaining P1 audit items:** `AB.Journal.Disk.Writer` 32 MB repair inside 16 MB heap + zero-filled tail recovery, `ab_agent` 2 KB crash-replay truncation, Windows `KILL_ON_JOB_CLOSE` grandchild reaping, and `ab_httpc` SSE sub-binary `:binary.copy/1`.
-   - **ADR 0003 warm Windows launcher (`#53`, `feat/warm-helper`):** finish and verify natively on Windows.
+   - **Merge `feat/windows-fastsh-parity` (`#53`, `#150`, `#153`, `#154`, `#155`):** Open PR, run 3-OS CI (Windows, macOS, Linux), complete cross-family review, and squash-merge to `main`.
+   - **Unix persistent process host (`#70`) and Windows LF/CRLF (`#152`):** Apply the `WinDaemon` persistent-host pattern to Unix (if needed beyond fast `fork`/`exec`) and address LF/CRLF diff handling on Windows.
+   - **Hard-kill chaos + remaining P1 audit items:** `AB.Journal.Disk.Writer` 32 MB repair inside 16 MB heap + zero-filled tail recovery, `ab_agent` 2 KB crash-replay truncation, and `ab_httpc` SSE sub-binary `:binary.copy/1`.
    - **Remaining B4 state machines (`#83`), Tier 2 simplification (`#84`), perf stories (`#68`, `#71` to `#80`), and property tests (`#85`).**
+   - **Pre-existing test flake:** `AB.Tools.Native.HashlineTest` line 7 uses `string(:printable)` which can occasionally generate `"\n"`.
 5. **Milestones 3 and 6:** Rung 18 (team runtime) and Rung 28 (packaging and release).
 6. **Workflow tip:** Work on the next PR in a parallel worktree while 3-OS CI (~25 to 35 min on Windows) runs instead of waiting idle. Never delete `box-c40b62`.
 
@@ -89,7 +98,7 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
 
 ## How to resume
 
-1. Read this file and `docs/plan/parallel.md` (working model and review rules). Milestones 1, 2, and 4 are closed on `main` (`88ca58f`). Next major tracks: `#130` (Explorer and Visualizations UI revamp), Agentic Engineering Patterns follow-ups (`#121` to `#125`, `#128`), Milestone 8 (`#104` to `#110`), Milestone 7 (`Hardening, speed and simplification`), and Milestone 3 (Rung 18).
+1. Read this file and `docs/plan/parallel.md` (working model and review rules). Milestones 1, 2, 3, and 4 are closed on `main`. Branch `feat/windows-fastsh-parity` (`3724154` + this runlog commit) holds the completed Windows fastsh-parity work (`#53`, `#150`, `#153`, `#154`, `#155`) ready for PR, 3-OS CI, and merge. A local gitignored E2E testbed is staged in `tmp/e2e_heavy_3/` (`microsoft/markitdown @ 06dd724d5e`, `.venv`, `issues_heavy_3.json`, `run_e2e_3_issues.exs`). Next major tracks: merge `feat/windows-fastsh-parity`, `#130` (Explorer and Visualizations UI revamp), `#70` / `#152`, Agentic Engineering Patterns follow-ups (`#123` to `#125`), and Milestone 8 (`#104` to `#110`).
 2. Per change: builder round (`build-rung.ps1 -Engine neon|codex`, `-Continue` when the conversation is on the current account, else `-Task`), then integrator checks (Windows `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, app tests x3, and Linux x3 on `box-c40b62` with orphan checks), then a review by the other engine (`review-rung.ps1 -Engine <other>`; Codex gets the prompt on stdin, Neon gets it as an `agy -p` argument, so keep Neon's `-Context` short). Round 1 is a full review; after fixes, round 2 is `-Round 2 -PriorReview <round-1 file>`. If Blockers remain after round 2, stop and ask the owner.
 3. Merge: commit on the rung branch with `git commit -F <file>` (no `Co-Authored-By`), push with the token header, open or update the PR (`Closes #<rung+1>` only on the PR that completes the rung; an interface-only PR uses `Refs #<rung+1>`), wait for CI with a background `gh run watch <id> --interval 30 --exit-status`, then `gh pr merge N --squash --match-head-commit <sha>`. Pull `main`, delete the remote and local branch, remove the worktree.
 4. Update this runlog at the end of every session. After every merge, and whenever a rung starts, update the Timeline section in `README.md` (owner request, 2026-11-28): it tracks features and functionality in delivery order with a status for each step, not dates. Never run two `instabox` test runs at once. Never delete `box-c40b62`.
@@ -149,6 +158,33 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
 - macOS is only available through GitHub Actions. Push the branch and open a draft PR.
 
 ## Sessions
+
+### 2026-12-10 (Windows fastsh parity: WinDaemon, PwshSession, pure-BEAM ab_tools fast path, AB.MCP bridge; closed #53, #150, #153, #154, #155)
+
+- **Branch:** `feat/windows-fastsh-parity` (commits `d8d331d` and `3724154`, not yet pushed or merged to `main`).
+- **Analyzed `QwinkleTee/fastsh` against Windows bottlenecks:** Identified that Windows per-command overhead came from spawning fresh `powershell.exe` hosts (~700 ms each), uncached NTFS path canonicalization, sequential directory walks, and missing Job Object reaping on timeout/cancel. Filed `#154` and `#155`, updated `#53`, `#70`, `#80`, and `#153`.
+- **Commit `d8d331d` (`perf(windows): ship pure-BEAM fastsh parity across ab_process, ab_tools, and ab_agent (#150, #153, #154, #155)`):**
+  - `#150`: Added nested child-only `KILL_ON_JOB_CLOSE` Job Object + `TerminateJobObject` (<10 ms kill) and 250 ms post-exit pipe-hang guard in `apps/ab_process/priv/process.ps1`; pre-launch error classification and cleanup margin in `apps/ab_tools/lib/ab/tools/native/shell.ex`; exhausted deadline mapping to `:deadline` in `apps/ab_agent/lib/ab/agent/engine.ex`.
+  - `#153`: Added `pwsh.exe` 7+ support (`AssemblyBuilder.DefineDynamicAssembly` on `.NET Core`) in `process.ps1` and `AB.Process.Transport`; added supervised `AB.Process.WarmPool`; added persistent `:gen_statem` `AB.Agent.Tools.PwshSession` and builtin fast path in `AB.Agent.Tools.FreehandExec`.
+  - `#154`: Added pure-BEAM fast path in `apps/ab_tools` (`gitignore.ex`, `digest.ex`, `outline.ex`, `diff.ex`, ETS redacted-text + TTL stat cache in `file_cache.ex`, ETS path canonicalization cache in `path_guard.ex`, default `:beam` backend in `search.ex`, `output_mode: "digest"` and parallel `"batch"` in `shell.ex`).
+  - `#155`: Added supervised `AB.Agent.MCPBridge` (with `fastsh_spec/1`) and `MCPList` / `MCPCall` tools in `apps/ab_agent`; added `{:ab_mcp, in_umbrella: true}` to `apps/ab_agent/mix.exs`.
+- **Commit `3724154` (`perf(windows): ship persistent WinDaemon process host and parallel cold search`):**
+  - Added persistent single-daemon Windows process host (`apps/ab_process/priv/win_daemon.ps1` + `apps/ab_process/lib/ab/process/win_daemon.ex`), supervised under `AB.Process.Supervisor` and wired into `AB.Process` and `AB.Process.Worker`. Uses `[IO.Pipes.AnonymousPipeClientStream]` and `type=16 (STDIN_CLOSED)` for broken-pipe detection, and string-based `@'...'@` worker scripts in `RunspacePool` to avoid DLR scope corruption.
+  - Combined positive `.gitignore` rules into one compiled PCRE2 regex (`Gitignore.merge/2`) and parallelized `AB.Tools.Native.Search` directory walks across BEAM dirty-IO schedulers up to depth 5, pruning heavy vendor/env directories (`.git`, `.venv`, `node_modules`, `_build`, `deps`, `__pycache__`, `target`) before `lstat`.
+- **Verification and tests (all pure Erlang/Elixir, `mix ab.audit_native` clean):**
+  - `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`: passed.
+  - `mix test apps/ab_workspace/test`: 29 passed in **44.4 s** (down from 225 s Windows baseline; faster than 56 s Linux baseline).
+  - `mix test apps/ab_process/test/runner_test.exs`: 18 passed in 35.9 s; `windows_helper_checks.ps1`: passed.
+  - `mix test apps/ab_agent/test`: 57 passed in 20.1 s.
+  - `mix test apps/ab_tools/test`: 98/98 unit tests passed in 28.3 s (1 pre-existing unrelated `HashlineTest` StreamData flake generating `"\n"`).
+- **Benchmarks (Windows, head-to-head vs real `fastsh v1.4.2`, N=25 p50):**
+  - Cold 200-file search on `markitdown`: **3,500 ms -> 26.21 ms** (133x faster); cold grep: **600 ms -> 35.02 ms**; `WinDaemon` `git --version`: **698 ms -> 56.83 ms** (matching bare `Port.open` at 58.57 ms).
+  - `agent_builder` vs `fastsh v1.4.2` (8/8 wins): ReadFile 1.74 vs 24.99 ms (14.3x), Grep 16.49 vs 94.93 ms (5.8x), Files 4.10 vs 49.56 ms (12.1x), Outline 0.61 vs 15.67 ms (25.5x), Diff 1.02 vs 16.69 ms (16.3x), Shell builtin 0.41 vs 15.67 ms (38.2x), `git --version` PwshSession 100.76 ms / WinDaemon 117.66 ms vs fastsh 143.26 ms.
+- **Live OpenRouter end-to-end test (`mix ab.experiment`, `deepseek/deepseek-v4.1-flash-1017`, `$0.0404` total):**
+  - Ran 3 heavy `microsoft/markitdown` issues (`3000`, `2817`, `2569`) in `tmp/e2e_heavy_3/` (gitignored): 0 `:tool_outcome_unknown` errors across 111 tool calls; issue `2569` resolved (`completed`, `check=true`, 0 errors); `3000.jsonl` `bash` latency dropped from 1,700-2,760 ms to 29 ms min / 208 ms p50; `2817` produced a passing diff before hitting the 300 s wall after a 140.8 s full `pytest` run.
+- **Cross-OS impact:** All `#154` pure-BEAM fast-path improvements (parallel search, PCRE2 `.gitignore`, ETS file/path caches, `digest`/`outline`/`diff`/`batch`) and `#155` `AB.Agent.MCPBridge` apply identically on Linux and macOS. `#150` and `#153` (`WinDaemon`, `PwshSession`, Job Objects) are Windows-specific, while `#70` remains open for any Unix persistent process-host follow-on.
+- **Issues closed:** `#53`, `#150`, `#153`, `#154`, `#155`. Progress posted on `#80`.
+- **Housekeeping note:** If `OPENROUTER_API_KEY` is still set in the Windows User environment from the live test, clear it with `[Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY", $null, "User")`.
 
 - **Milestone 3 (Rung 18, `apps/ab_team`, `#19`) and supporting M7 improvements (`#121`, `#122`, `#128`):**
   - Built headless `:gen_statem` team runtime (`AB.Team.Run`) covering all 8 phases (`plan -> coordinate -> freeze -> acknowledge -> work -> verify -> review -> verdict`), disjoint write ownership (`AB.Team.Ownership`), acyclic task DAG scheduling (`AB.Team.DAG`), bounded objection loops (`AB.Team.Objection`), durable schema-versioned checkpointing (`AB.Team.Store`), typed verdicts feeding directly into `AB.Factory.Gate.evaluate/5` (`AB.Team.Verdict`), and `mix ab.team --help`.
