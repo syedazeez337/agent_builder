@@ -8,6 +8,17 @@ defmodule AB.Process.FaultTest do
   @moduletag :native_process
   @moduletag timeout: 100_000
 
+  setup do
+    prev = Application.get_env(:ab_process, :win_daemon_enabled, true)
+    Application.put_env(:ab_process, :win_daemon_enabled, false)
+
+    on_exit(fn ->
+      Application.put_env(:ab_process, :win_daemon_enabled, prev)
+    end)
+
+    :ok
+  end
+
   @tag :tmp_dir
   test "a hard kill of a separate BEAM reaps its child and grandchild", %{tmp_dir: root} do
     {listener, number} = TestFixture.listen()

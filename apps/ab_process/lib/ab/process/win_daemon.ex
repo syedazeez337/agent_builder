@@ -139,13 +139,29 @@ defmodule AB.Process.WinDaemon do
           socket: socket
         } = state
       ) do
+    env_mode = Map.get(opts, :env_mode, :inherit)
+
+    {wire_env_mode, wire_env} =
+      case env_mode do
+        :inherit ->
+          merged =
+            System.get_env()
+            |> Map.merge(Map.new(launch.env))
+            |> Enum.map(fn {k, v} -> [k, v] end)
+
+          {"clean", merged}
+
+        other ->
+          {Atom.to_string(other), Enum.map(launch.env, fn {k, v} -> [k, v] end)}
+      end
+
     payload =
       JSON.encode!(%{
         "exe" => launch.executable,
         "args" => launch.args,
-        "env" => Enum.map(launch.env, fn {k, v} -> [k, v] end),
+        "env" => wire_env,
         "cwd" => Map.get(opts, :cwd) || "",
-        "env_mode" => Atom.to_string(Map.get(opts, :env_mode, :inherit)),
+        "env_mode" => wire_env_mode,
         "stdin_close" => Map.get(opts, :stdin_close, false)
       })
 

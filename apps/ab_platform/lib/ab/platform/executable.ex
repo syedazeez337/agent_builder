@@ -104,7 +104,8 @@ defmodule AB.Platform.Executable do
   end
 
   defp resolve_cached_or_live(program, opts) when is_binary(program) and is_list(opts) do
-    if Keyword.has_key?(opts, :adapter) do
+    if Keyword.has_key?(opts, :adapter) or Keyword.has_key?(opts, :path) or
+         Keyword.has_key?(opts, :pathext) do
       resolve_program(program, opts)
     else
       path_env = Keyword.get_lazy(opts, :path, fn -> System.get_env("PATH") || "" end)
