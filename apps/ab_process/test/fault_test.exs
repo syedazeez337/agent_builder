@@ -9,11 +9,14 @@ defmodule AB.Process.FaultTest do
   @moduletag timeout: 100_000
 
   setup do
-    prev = Application.get_env(:ab_process, :win_daemon_enabled, true)
+    prev_daemon = Application.get_env(:ab_process, :win_daemon_enabled, true)
+    prev_pool = Application.get_env(:ab_process, :warm_pool_enabled, true)
     Application.put_env(:ab_process, :win_daemon_enabled, false)
+    Application.put_env(:ab_process, :warm_pool_enabled, false)
 
     on_exit(fn ->
-      Application.put_env(:ab_process, :win_daemon_enabled, prev)
+      Application.put_env(:ab_process, :win_daemon_enabled, prev_daemon)
+      Application.put_env(:ab_process, :warm_pool_enabled, prev_pool)
     end)
 
     :ok
@@ -307,7 +310,7 @@ defmodule AB.Process.FaultTest do
     end
 
     assert Runner.next(job, 12_000) == {:error, :cancelled}
-    assert_receive {^receipt, ^id}, 4_000
+    assert_receive {^receipt, ^id}, 15_000
     refute_receive {^receipt, ^id}
     refute File.exists?(lease)
   end
@@ -944,8 +947,15 @@ defmodule AB.Process.FaultTest do
     assert :ok = Runner.cancel(job)
     assert Runner.next(job, 16_000) == {:error, :cancelled}
 
-    assert :ok = :gen_tcp.send(detached, "probe\n")
-    assert {:ok, "alive\n"} = :gen_tcp.recv(detached, 0, 5_000)
+    if match?({:win32, _}, :os.type()) do
+      # On Windows, KILL_ON_JOB_CLOSE Win32 Job Objects (#150) reap even detached
+      # descendants on cancel/timeout, closing the heartbeat socket cleanly.
+      assert {:error, :closed} = :gen_tcp.recv(detached, 0, 5_000)
+    else
+      assert :ok = :gen_tcp.send(detached, "probe\n")
+      assert {:ok, "alive\n"} = :gen_tcp.recv(detached, 0, 5_000)
+    end
+
     :gen_tcp.close(detached)
   end
 

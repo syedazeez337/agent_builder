@@ -617,12 +617,16 @@ defmodule AB.Process.Worker do
     ]
 
     {helper_result, expected_cmd_id} =
-      case WarmPool.checkout(self(), number, token, data.lease) do
-        {:ok, %{id: pool_id, port: port}} ->
-          {{:ok, port}, pool_id}
+      if Application.get_env(:ab_process, :warm_pool_enabled, true) do
+        case WarmPool.checkout(self(), number, token, data.lease) do
+          {:ok, %{id: pool_id, port: port}} ->
+            {{:ok, port}, pool_id}
 
-        :empty ->
-          {Transport.helper(data.helper, "worker", data.id, env), data.id}
+          :empty ->
+            {Transport.helper(data.helper, "worker", data.id, env), data.id}
+        end
+      else
+        {Transport.helper(data.helper, "worker", data.id, env), data.id}
       end
 
     case helper_result do
