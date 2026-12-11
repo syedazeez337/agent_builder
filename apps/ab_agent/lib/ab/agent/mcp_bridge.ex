@@ -38,6 +38,40 @@ defmodule AB.Agent.MCPBridge do
         }
 
   @doc """
+  Builds a stdio MCP server spec for the built-in pure-Elixir `elish` MCP
+  server (`mix ab.elish.mcp`), usable as an optional MCP shell backend across
+  Windows, macOS, and Linux.
+  """
+  @spec elish_spec(keyword()) :: {:ok, server_spec()} | {:error, term()}
+  def elish_spec(opts \\ []) do
+    root = opts |> Keyword.get(:root, Keyword.get(opts, :cwd, File.cwd!())) |> Path.expand()
+    extra_allows = opts |> Keyword.get(:allow, []) |> Enum.map(&Path.expand/1)
+    cwd = Keyword.get(opts, :cwd, File.cwd!())
+
+    with {:ok, %Executable{path: elixir_path}} <- Executable.resolve("elixir") do
+      mix_script = Path.join(Path.dirname(elixir_path), "mix")
+
+      allow_args =
+        Enum.flat_map(extra_allows, fn path -> ["--allow", path] end)
+
+      args = [mix_script, "ab.elish.mcp", "--root", root] ++ allow_args
+
+      {:ok,
+       %{
+         name: Keyword.get(opts, :name, "elish"),
+         transport: :stdio,
+         command: elixir_path,
+         args: args,
+         cwd: cwd,
+         env_mode: Keyword.get(opts, :env_mode, :inherit),
+         allow_tools: Keyword.get(opts, :allow_tools, :all),
+         deny_tools: Keyword.get(opts, :deny_tools, []),
+         timeout_ms: Keyword.get(opts, :timeout_ms, @default_call_timeout_ms)
+       }}
+    end
+  end
+
+  @doc """
   Builds an optional external `fastsh` stdio MCP server spec if `fastsh` is
   installed on PATH (or at `path`). Returns `{:ok, spec}` or `{:error, :enoent}`.
   """

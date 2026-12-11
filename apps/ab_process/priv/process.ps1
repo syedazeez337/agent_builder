@@ -1317,8 +1317,8 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
         }
         # Pipe-hang guard (#153): once the target and all job descendants have exited,
         # break if an escaped/detached process holds stdout/stderr open with no data
-        # for 250ms, preventing multi-minute hangs while draining all buffered output.
-        if ($swept -and !$write -and $postExitClock -and $postExitClock.ElapsedMilliseconds -ge 250 -and ($reads[0] -or $reads[1])) {
+        # for 100ms, preventing multi-minute hangs while draining all buffered output.
+        if ($swept -and !$write -and $postExitClock -and $postExitClock.ElapsedMilliseconds -ge 100 -and ($reads[0] -or $reads[1])) {
             $reads[0] = $null
             $reads[1] = $null
         }

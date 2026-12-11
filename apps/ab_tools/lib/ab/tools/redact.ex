@@ -166,8 +166,44 @@ defmodule AB.Tools.Redact do
     end)
   end
 
+  @token_prefix_key {__MODULE__, :token_prefix_pattern}
+
   defp replace_token_patterns(text) do
-    Regex.replace(@combined_token_regex, text, @replacement)
+    if byte_size(text) < 12 or :binary.match(text, token_prefix_pattern()) == :nomatch do
+      text
+    else
+      Regex.replace(@combined_token_regex, text, @replacement)
+    end
+  end
+
+  defp token_prefix_pattern do
+    case :persistent_term.get(@token_prefix_key, nil) do
+      nil ->
+        compiled =
+          :binary.compile_pattern([
+            "-----BEGIN ",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "sk-",
+            "AKIA",
+            "Bearer",
+            "bearer",
+            "BEARER",
+            "Basic",
+            "basic",
+            "BASIC"
+          ])
+
+        :persistent_term.put(@token_prefix_key, compiled)
+        compiled
+
+      compiled ->
+        compiled
+    end
   end
 
   defp sensitive_key?(key) when is_binary(key) do

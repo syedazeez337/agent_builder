@@ -1483,7 +1483,10 @@ defmodule AB.Agent.Engine do
              actor: actor,
              worktree: path,
              clock: runtime.clock,
-             metadata: %{agent_owner: self()}
+             metadata: %{
+               agent_owner: self(),
+               shell_backend: snapshot["shell_backend"] || "elish"
+             }
            ) do
       {:ok, context}
     end

@@ -1,24 +1,32 @@
 defmodule AB.Agent.Tools.FreehandExec do
   @moduledoc """
-  Cross-platform single-command shell tool for `mode: :freehand`.
+  Cross-platform first-class shell tool (`bash`) powered by `AB.Tools.Elish`.
 
-  Resolves `bash` (or `sh`) on Unix and `pwsh` (or `powershell`) on Windows, then
-  delegates execution to `AB.Tools.Native.Shell` so every command inherits
-  `AB.Process` supervision, `env_mode: :clean`, credential rejection, secret
-  redaction, bounded output, and guaranteed process-group reaping.
+  Supports three selectable backends via `context.metadata[:shell_backend]` (or
+  application env `:ab_agent, :shell_backend`):
+
+    * `:elish` (default, first-class across Windows, macOS, and Linux): runs
+      directly in-process through `AB.Tools.Elish.run/4` (pure-BEAM builtins and
+      pipelines -> direct OTP `Port.open` -> persistent `AB.Tools.PwshSession`
+      on Windows or `bash`/`sh` on Unix).
+    * `:elish_mcp` (MCP option): routes commands over stdio MCP to the `"elish"`
+      server attached to `context.metadata[:mcp_bridge]` (falling back cleanly to
+      in-process `:elish` if no bridge is attached).
+    * `:fastsh` (optional external binary when requested): routes commands over
+      stdio MCP to the `"fastsh"` server attached to `context.metadata[:mcp_bridge]`
+      (falling back cleanly to in-process `:elish` if `fastsh` is unavailable).
   """
 
   @behaviour AB.Tools.Tool
 
-  alias AB.Agent.Tools.PwshSession
-  alias AB.Observe.Clock
-  alias AB.Platform.Executable
-  alias AB.Tools.{Context, Redact}
-  alias AB.Tools.Native.{PathGuard, Shell}
+  alias AB.Agent.MCPBridge
+  alias AB.Tools.{Context, Elish, Redact}
 
   @default_timeout_s 120
   @max_timeout_s 86_400
   @max_output_bytes 65_536
+
+  @type backend :: :elish | :elish_mcp | :fastsh
 
   @doc "Returns the registered tool name (`\"bash\"`)."
   @spec name() :: String.t()
@@ -29,7 +37,7 @@ defmodule AB.Agent.Tools.FreehandExec do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Run a command in the worktree (bash -lc on Unix, PowerShell on Windows). " <>
+    "Run a command in the worktree (powered by elish across Windows, macOS, and Linux). " <>
       "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default."
   end
 
@@ -64,50 +72,55 @@ defmodule AB.Agent.Tools.FreehandExec do
   @impl AB.Tools.Tool
   def untrusted_output?, do: true
 
-  @doc "Executes `command` in `context.worktree` via persistent `PwshSession` on Windows or `AB.Tools.Native.Shell`."
+  @doc "Returns the active shell backend for `context` (`:elish`, `:elish_mcp`, or `:fastsh`)."
+  @spec backend(Context.t()) :: backend()
+  def backend(%Context{metadata: metadata}) when is_map(metadata) do
+    case Map.get(metadata, :shell_backend) || Map.get(metadata, "shell_backend") ||
+           Application.get_env(:ab_agent, :shell_backend, :elish) do
+      b when b in [:elish, :elish_mcp, :fastsh] -> b
+      "elish" -> :elish
+      "elish_mcp" -> :elish_mcp
+      "fastsh" -> :fastsh
+      _ -> :elish
+    end
+  end
+
+  @doc "Executes `command` in `context.worktree` using the selected backend (first-class `:elish` by default)."
   @spec call(map(), Context.t(), AB.Tools.Tool.deadline_ms()) :: AB.Tools.Tool.call_result()
   @impl AB.Tools.Tool
   def call(input, %Context{} = context, deadline) do
     command = Map.fetch!(input, "command")
     timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
 
-    if use_pwsh_session?() do
-      call_pwsh_session(command, timeout_ms, context, deadline)
-    else
-      with {:ok, program, args} <- resolve_shell(command) do
-        Shell.call(
-          %{
-            "command" => program,
-            "args" => args,
-            "cwd" => context.worktree,
-            "timeout_ms" => timeout_ms,
-            "max_output_bytes" => @max_output_bytes,
-            "output_mode" => "head_tail"
-          },
-          context,
-          deadline
-        )
-      end
+    case {backend(context), mcp_bridge(context)} do
+      {:elish_mcp, bridge} when not is_nil(bridge) ->
+        call_via_mcp(bridge, "elish", command, timeout_ms, context, deadline)
+
+      {:fastsh, bridge} when not is_nil(bridge) ->
+        call_via_mcp(bridge, "fastsh", command, timeout_ms, context, deadline)
+
+      _ ->
+        call_in_process_elish(command, timeout_ms, context, deadline)
     end
   end
 
-  defp use_pwsh_session? do
-    match?({:win32, _}, :os.type()) and
-      not is_binary_nonempty?(System.get_env("AB_DOCKER_CONTAINER")) and
-      Application.get_env(:ab_agent, :pwsh_session_enabled, true) and
-      Process.whereis(AB.Agent.Sessions) != nil
+  defp call_in_process_elish(command, timeout_ms, %Context{} = context, deadline) do
+    case Elish.run(command, context.worktree, context,
+           timeout_ms: timeout_ms,
+           deadline: deadline,
+           max_output_bytes: @max_output_bytes,
+           session_key: {context.worktree, context.actor}
+         ) do
+      {:ok, res} ->
+        {:ok, Map.delete(res, "tier")}
+
+      {:error, _} = err ->
+        err
+    end
   end
 
-  defp is_binary_nonempty?(v) when is_binary(v) and v != "", do: true
-  defp is_binary_nonempty?(_), do: false
-
-  defp call_pwsh_session(command, requested_timeout_ms, %Context{} = context, deadline) do
-    remaining = Clock.remaining(context.clock, deadline)
-
+  defp call_via_mcp(bridge, server_name, command, timeout_ms, %Context{} = context, deadline) do
     cond do
-      remaining <= 0 ->
-        {:error, :timeout}
-
       String.contains?(command, <<0>>) ->
         {:error, :invalid_argv}
 
@@ -115,219 +128,54 @@ defmodule AB.Agent.Tools.FreehandExec do
         {:error, :credential_in_input}
 
       true ->
-        with {:ok, canonical_cwd} <- PathGuard.verify_directory(context.worktree, context) do
-          case try_builtin_fast_path(command, canonical_cwd, context) do
-            {:ok, res} ->
-              {:ok, res}
+        args = %{
+          "cmd" => command,
+          "cwd" => context.worktree,
+          "timeout_ms" => timeout_ms,
+          "max_output_bytes" => @max_output_bytes
+        }
 
-            :fallback ->
-              effective_timeout = min(requested_timeout_ms, max(remaining - 2_000, 100))
-              session_key = {canonical_cwd, context.actor}
+        case MCPBridge.call_tool(bridge, server_name, "run", args, context, deadline) do
+          {:ok, %{"is_error" => true, "content" => text}} ->
+            {:ok,
+             %{
+               "exit_code" => 1,
+               "output" => text,
+               "truncated" => false,
+               "bytes_read" => byte_size(text),
+               "bytes_returned" => byte_size(text),
+               "cwd" => context.worktree
+             }}
 
-              case PwshSession.exec(
-                     session_key,
-                     command,
-                     canonical_cwd,
-                     effective_timeout,
-                     @max_output_bytes
-                   ) do
-                {:ok, res} ->
-                  {output, truncated?} =
-                    redact_and_slice(res["output"], @max_output_bytes, res["truncated"], context)
+          {:ok, %{"content" => text}} ->
+            {exit_code, cleaned} = extract_mcp_exit_code(text)
 
-                  {:ok,
-                   %{
-                     "exit_code" => res["exit_code"],
-                     "output" => output,
-                     "truncated" => truncated?,
-                     "bytes_read" => res["bytes_read"],
-                     "bytes_returned" => byte_size(output),
-                     "cwd" => canonical_cwd
-                   }}
+            {:ok,
+             %{
+               "exit_code" => exit_code,
+               "output" => cleaned,
+               "truncated" => false,
+               "bytes_read" => byte_size(cleaned),
+               "bytes_returned" => byte_size(cleaned),
+               "cwd" => context.worktree
+             }}
 
-                {:error, %{"error" => _} = structured_err} ->
-                  {output, truncated?} =
-                    redact_and_slice(
-                      structured_err["output"] || "",
-                      @max_output_bytes,
-                      structured_err["truncated"] || false,
-                      context
-                    )
-
-                  {:error,
-                   Map.merge(structured_err, %{
-                     "output" => output,
-                     "truncated" => truncated?,
-                     "bytes_returned" => byte_size(output)
-                   })}
-
-                {:error, reason} ->
-                  {:error, {:process_start_failed, reason}}
-              end
-          end
+          {:error, _} = err ->
+            err
         end
     end
   end
 
-  # In-process pure-BEAM fast path for trivial side-effect-free shell builtins
-  # (no pipes, redirections, subshells, variables, or metacharacters) (#153, #154).
-  @shell_meta ~r/[|&;<>`$()\\*?\r\n]/
-
-  defp try_builtin_fast_path(command, canonical_cwd, context) do
-    trimmed = String.trim(command)
-
-    if Regex.match?(@shell_meta, trimmed) do
-      :fallback
-    else
-      case trimmed do
-        cmd when cmd in ["pwd", "Get-Location"] ->
-          builtin_ok(canonical_cwd <> "\n", canonical_cwd, context)
-
-        "true" ->
-          builtin_ok("", canonical_cwd, context)
-
-        "false" ->
-          {:ok,
-           %{
-             "exit_code" => 1,
-             "output" => "",
-             "truncated" => false,
-             "bytes_read" => 0,
-             "bytes_returned" => 0,
-             "cwd" => canonical_cwd
-           }}
-
-        "Write-Output " <> rest ->
-          builtin_echo(rest, canonical_cwd, context)
-
-        "echo " <> rest ->
-          builtin_echo(rest, canonical_cwd, context)
-
-        _ ->
-          :fallback
-      end
+  defp extract_mcp_exit_code(text) when is_binary(text) do
+    case Regex.run(~r/\A(.*)\n\[exit (\d+)\]\z/s, text) do
+      [_, body, code] -> {String.to_integer(code), body}
+      _ -> {0, text}
     end
   end
 
-  defp builtin_echo(raw, canonical_cwd, context) do
-    arg = String.trim(raw)
+  defp extract_mcp_exit_code(other), do: {0, inspect(other)}
 
-    text =
-      cond do
-        String.starts_with?(arg, "'") and String.ends_with?(arg, "'") and byte_size(arg) >= 2 ->
-          binary_part(arg, 1, byte_size(arg) - 2)
-
-        String.starts_with?(arg, "\"") and String.ends_with?(arg, "\"") and byte_size(arg) >= 2 ->
-          binary_part(arg, 1, byte_size(arg) - 2)
-
-        not String.contains?(arg, ["'", "\""]) ->
-          arg
-
-        true ->
-          :fallback
-      end
-
-    case text do
-      :fallback -> :fallback
-      val -> builtin_ok(val <> "\n", canonical_cwd, context)
-    end
-  end
-
-  defp builtin_ok(raw_output, canonical_cwd, context) do
-    {output, truncated?} = redact_and_slice(raw_output, @max_output_bytes, false, context)
-
-    {:ok,
-     %{
-       "exit_code" => 0,
-       "output" => output,
-       "truncated" => truncated?,
-       "bytes_read" => byte_size(raw_output),
-       "bytes_returned" => byte_size(output),
-       "cwd" => canonical_cwd
-     }}
-  end
-
-  defp redact_and_slice(raw, max_bytes, truncated?, context) do
-    redacted = Redact.redact_string(raw, context)
-
-    if byte_size(redacted) <= max_bytes do
-      {redacted, truncated?}
-    else
-      marker = "\n...[truncated]...\n"
-      usable = max(max_bytes - byte_size(marker), 0)
-      head_len = div(usable, 2)
-      tail_len = usable - head_len
-
-      head = binary_part(redacted, 0, head_len) |> trim_invalid_utf8_tail()
-
-      tail =
-        binary_part(redacted, byte_size(redacted) - tail_len, tail_len)
-        |> trim_invalid_utf8_head()
-
-      {head <> marker <> tail, true}
-    end
-  end
-
-  defp trim_invalid_utf8_tail(bin) do
-    if String.valid?(bin),
-      do: bin,
-      else:
-        if(byte_size(bin) <= 1,
-          do: "",
-          else: trim_invalid_utf8_tail(binary_part(bin, 0, byte_size(bin) - 1))
-        )
-  end
-
-  defp trim_invalid_utf8_head(bin) do
-    if String.valid?(bin),
-      do: bin,
-      else:
-        if(byte_size(bin) <= 1,
-          do: "",
-          else: trim_invalid_utf8_head(binary_part(bin, 1, byte_size(bin) - 1))
-        )
-  end
-
-  defp resolve_shell(command) do
-    case System.get_env("AB_DOCKER_CONTAINER") do
-      container when is_binary(container) and container != "" ->
-        workdir = System.get_env("AB_DOCKER_WORKDIR") || "/app"
-
-        with {:ok, exe} <- resolve_first(["docker"]) do
-          {:ok, exe, ["exec", "-w", workdir, container, "bash", "-lc", command]}
-        end
-
-      _ ->
-        resolve_local_shell(command)
-    end
-  end
-
-  defp resolve_local_shell(command) do
-    case :os.type() do
-      {:win32, _} ->
-        case resolve_first(["pwsh", "powershell"]) do
-          {:ok, exe} -> {:ok, exe, ["-NoProfile", "-NonInteractive", "-Command", command]}
-          error -> error
-        end
-
-      _ ->
-        case resolve_first(["bash", "sh"]) do
-          {:ok, exe} ->
-            flag = if exe == "bash", do: "-lc", else: "-c"
-            {:ok, exe, [flag, command]}
-
-          error ->
-            error
-        end
-    end
-  end
-
-  defp resolve_first([]), do: {:error, :shell_not_found}
-
-  defp resolve_first([name | rest]) do
-    case Executable.resolve(name) do
-      {:ok, _resolved} -> {:ok, name}
-      {:error, _} -> resolve_first(rest)
-    end
+  defp mcp_bridge(%Context{metadata: metadata}) when is_map(metadata) do
+    Map.get(metadata, :mcp_bridge) || Map.get(metadata, "mcp_bridge")
   end
 end

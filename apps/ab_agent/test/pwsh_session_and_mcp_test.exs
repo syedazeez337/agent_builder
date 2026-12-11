@@ -2,7 +2,7 @@ defmodule AB.Agent.PwshSessionAndMCPTest do
   use ExUnit.Case, async: false
 
   alias AB.Agent.MCPBridge
-  alias AB.Agent.Tools.{FreehandExec, MCPCall, MCPList, PwshSession}
+  alias AB.Agent.Tools.{FreehandExec, MCPCall, MCPList}
   alias AB.Data.ID
   alias AB.Observe.Clock
   alias AB.Tools.Context
@@ -78,7 +78,7 @@ defmodule AB.Agent.PwshSessionAndMCPTest do
 
         assert String.trim(out3) == "recovered"
 
-        PwshSession.stop({dir, ctx.actor})
+        AB.Agent.Tools.PwshSession.stop({dir, ctx.actor})
       end
     end
   end
@@ -165,6 +165,44 @@ defmodule AB.Agent.PwshSessionAndMCPTest do
                  ctx,
                  deadline
                )
+    end
+  end
+
+  describe "FreehandExec first-class elish and 3-way shell backends" do
+    @tag :tmp_dir
+    test "defaults to first-class :elish cross-OS and supports :elish_mcp and :fastsh fallback",
+         %{
+           tmp_dir: dir
+         } do
+      File.write!(Path.join(dir, "nums.txt"), "b\na\nb\n")
+      deadline = System.monotonic_time(:millisecond) + 15_000
+
+      ctx_default = make_context(dir)
+      assert FreehandExec.backend(ctx_default) == :elish
+
+      assert {:ok, %{"exit_code" => 0, "output" => out}} =
+               FreehandExec.call(
+                 %{"command" => "cat nums.txt | sort | uniq -c | sort -rn"},
+                 ctx_default,
+                 deadline
+               )
+
+      assert out =~ "2 b"
+
+      # When :elish_mcp or :fastsh is selected without a bridge, falls back cleanly to :elish
+      ctx_mcp_fallback = make_context(dir, %{shell_backend: :elish_mcp})
+      assert FreehandExec.backend(ctx_mcp_fallback) == :elish_mcp
+
+      assert {:ok, %{"exit_code" => 0, "output" => out2}} =
+               FreehandExec.call(%{"command" => "echo fallback-ok"}, ctx_mcp_fallback, deadline)
+
+      assert String.trim(out2) == "fallback-ok"
+
+      # MCPBridge.elish_spec builds a valid stdio spec
+      assert {:ok, %{name: "elish", transport: :stdio, args: args}} =
+               MCPBridge.elish_spec(root: dir)
+
+      assert "ab.elish.mcp" in args
     end
   end
 end

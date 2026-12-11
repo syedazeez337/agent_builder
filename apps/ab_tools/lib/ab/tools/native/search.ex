@@ -88,14 +88,11 @@ defmodule AB.Tools.Native.Search do
   @default_max_results 100
   @max_results_limit 500
   @max_git_output_bytes 256 * 1024
-  @max_walk_entries 5_000
+  @max_walk_entries 25_000
   @max_walk_depth 32
   @max_walk_file_bytes 512 * 1024
   @max_gitfile_bytes 4_096
   @poll_slice_ms 5_000
-  @dir_cache_table :ab_tools_dir_cache
-  @dir_cache_ttl_ms 1_000
-  @dir_cache_max_entries 128
 
   @valid_env_key ~r/\A[A-Za-z_][A-Za-z0-9_]*\z/
 
@@ -757,90 +754,52 @@ defmodule AB.Tools.Native.Search do
   end
 
   defp cached_walk_files(dir, opts, context, deadline) do
-    ensure_dir_cache()
     key = {:files, dir, opts.max_walk_entries}
-    now = System.monotonic_time(:millisecond)
 
-    case :ets.lookup(@dir_cache_table, key) do
-      [{^key, files, truncated?, expires_at}] when expires_at > now ->
-        {:ok, files, truncated?}
+    FileCache.fetch_dir(key, fn ->
+      ignore_rules = load_ignore_rules(dir)
 
-      _ ->
-        ignore_rules = load_ignore_rules(dir)
+      state = %{
+        clock: context.clock,
+        deadline: deadline,
+        max_results: opts.max_walk_entries,
+        max_walk_entries: opts.max_walk_entries,
+        ignore_rules: ignore_rules,
+        visited: 0,
+        results: [],
+        result_count: 0,
+        truncated?: false
+      }
 
-        state = %{
-          clock: context.clock,
-          deadline: deadline,
-          max_results: opts.max_walk_entries,
-          max_walk_entries: opts.max_walk_entries,
-          ignore_rules: ignore_rules,
-          visited: 0,
-          results: [],
-          result_count: 0,
-          truncated?: false
-        }
-
-        with {:ok, final_state} <- walk_files(dir, "", 0, state) do
-          files = Enum.reverse(final_state.results)
-          put_dir_cache(key, files, final_state.truncated?, now + @dir_cache_ttl_ms)
-          {:ok, files, final_state.truncated?}
-        end
-    end
+      with {:ok, final_state} <- walk_files(dir, "", 0, state) do
+        {:ok, Enum.reverse(final_state.results), final_state.truncated?}
+      end
+    end)
   end
 
   defp cached_walk_searchable(dir, opts, context, deadline) do
-    ensure_dir_cache()
     key = {:searchable, dir, opts.max_walk_entries}
-    now = System.monotonic_time(:millisecond)
 
-    case :ets.lookup(@dir_cache_table, key) do
-      [{^key, files, truncated?, expires_at}] when expires_at > now ->
-        {:ok, files, truncated?}
+    FileCache.fetch_dir(key, fn ->
+      ignore_rules = load_ignore_rules(dir)
 
-      _ ->
-        ignore_rules = load_ignore_rules(dir)
+      collect_state = %{
+        clock: context.clock,
+        deadline: deadline,
+        max_results: opts.max_walk_entries,
+        max_walk_entries: opts.max_walk_entries,
+        ignore_rules: ignore_rules,
+        visited: 0,
+        results: [],
+        result_count: 0,
+        truncated?: false
+      }
 
-        collect_state = %{
-          clock: context.clock,
-          deadline: deadline,
-          max_results: opts.max_walk_entries,
-          max_walk_entries: opts.max_walk_entries,
-          ignore_rules: ignore_rules,
-          visited: 0,
-          results: [],
-          result_count: 0,
-          truncated?: false
-        }
-
-        with {:ok, %{results: files_rev, truncated?: walk_truncated?}} <-
-               walk_searchable_files(dir, "", 0, collect_state) do
-          files = Enum.reverse(files_rev)
-          put_dir_cache(key, files, walk_truncated?, now + @dir_cache_ttl_ms)
-          {:ok, files, walk_truncated?}
-        end
-    end
-  end
-
-  defp ensure_dir_cache do
-    if :ets.whereis(@dir_cache_table) == :undefined do
-      try do
-        :ets.new(@dir_cache_table, [:named_table, :public, :set, {:read_concurrency, true}])
-      rescue
-        ArgumentError -> :ok
+      with {:ok, %{results: files_rev, truncated?: walk_truncated?}} <-
+             walk_searchable_files(dir, "", 0, collect_state) do
+        {:ok, Enum.reverse(files_rev), walk_truncated?}
       end
-    end
-
-    :ok
-  end
-
-  defp put_dir_cache(key, files, truncated?, expires_at) do
-    if :ets.info(@dir_cache_table, :size) >= @dir_cache_max_entries do
-      :ets.delete_all_objects(@dir_cache_table)
-    end
-
-    :ets.insert(@dir_cache_table, {key, files, truncated?, expires_at})
-  rescue
-    ArgumentError -> :ok
+    end)
   end
 
   defp load_ignore_rules(dir) do
@@ -883,12 +842,42 @@ defmodule AB.Tools.Native.Search do
 
     case :re.compile(query, opts) do
       {:ok, mp} ->
-        pre = fn bytes -> :re.run(bytes, mp, [{:capture, :none}]) == :match end
+        pre =
+          case (not case_insensitive? && extract_literal_anchor(query)) || nil do
+            nil ->
+              fn bytes -> :re.run(bytes, mp, [{:capture, :none}]) == :match end
+
+            anchor ->
+              pat = :binary.compile_pattern(anchor)
+
+              fn bytes ->
+                :binary.match(bytes, pat) != :nomatch and
+                  :re.run(bytes, mp, [{:capture, :none}]) == :match
+              end
+          end
+
         line_matcher = fn line -> :re.run(line, mp, [{:capture, :none}]) == :match end
         {:ok, line_matcher, pre}
 
       {:error, _reason} ->
         {:error, :invalid_pattern}
+    end
+  end
+
+  # Extracts a mandatory literal substring (>= 3 bytes) from simple regexes without
+  # alternation or optional quantifiers so `:binary.match/2` can fast-reject files
+  # in ERTS C code before invoking PCRE2.
+  defp extract_literal_anchor(query) when is_binary(query) do
+    if String.contains?(query, ["|", "?", "*", "{", "[", "(", "\\"]) do
+      nil
+    else
+      query
+      |> String.split(~r/[\^\$\.\+]/, trim: true)
+      |> Enum.max_by(&byte_size/1, fn -> "" end)
+      |> case do
+        s when byte_size(s) >= 3 -> s
+        _ -> nil
+      end
     end
   end
 

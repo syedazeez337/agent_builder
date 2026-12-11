@@ -2,14 +2,18 @@
 
 The working log for agent_builder. Read this first in every new session, then the Timeline in `README.md` for the short status (`docs/status/2026-11-23-checklist.md` is a historical snapshot). Add a dated entry at the top of "Sessions" at the end of every session. Keep the "Current state" and "How to resume" sections true; replace them rather than append.
 
-## Current state (2026-12-10; Milestones 1, 2, 3, and 4 CLOSED on `main`; Windows fastsh-parity complete on `feat/windows-fastsh-parity`)
+## Current state (2026-12-11; Milestones 1, 2, 3, and 4 CLOSED on `main`; `elish` first-class cross-OS shell and Windows fastsh-parity complete on `feat/windows-fastsh-parity`)
 
 **Milestone 1 (`M1 One issue end to end`, 20/20)**, **Milestone 2 (`Watch and connect`, PR #119)**, **Milestone 3 (`Teams`, Rung 18 `ab_team`)**, and **Milestone 4 (`Native code explorer`, PR #129, 13/13)** are all complete.
 
-**Windows fastsh-parity track complete on branch `feat/windows-fastsh-parity` (`d8d331d`, `3724154`; pending PR, 3-OS CI, and merge to `main`):**
-- Closed GitHub issues `#53`, `#150`, `#153`, `#154`, and `#155` in 100% pure Erlang/Elixir plus built-in PowerShell/.NET APIs (`mix ab.audit_native` clean).
-- Shipped persistent single-daemon Windows process host (`AB.Process.WinDaemon` + `win_daemon.ps1`), nested child-only `KILL_ON_JOB_CLOSE` Job Object reaping, persistent `:gen_statem` `AB.Agent.Tools.PwshSession`, parallel pure-BEAM `ab_tools` fast path (PCRE2 `.gitignore`, ETS file/path caches, `digest`/`outline`/`diff`/`batch`), and supervised `AB.Agent.MCPBridge` (`fastsh_spec/1`, `MCPList`/`MCPCall`).
-- Beat `fastsh v1.4.2` 8/8 head-to-head on Windows (up to 38.2x faster on shell builtins and 14.3x faster on file reads), cut `ab_workspace` Windows suite from 225 s to 44.4 s, cut cold 200-file search from 3,500 ms to 26.21 ms, and verified live on OpenRouter across 3 heavy `microsoft/markitdown` issues (`3000`, `2817`, `2569`) with 0 `:tool_outcome_unknown` errors across 111 tool calls.
+**`elish` first-class cross-OS shell & Windows fastsh-parity track complete on branch `feat/windows-fastsh-parity` (pending PR, 3-OS CI, and merge to `main`):**
+- Closed GitHub issues `#53`, `#70`, `#150`, `#153`, `#154`, `#155`, `#156`, `#157`, and `#158` in 100% pure Erlang/Elixir plus built-in PowerShell/.NET APIs (`mix ab.audit_native` clean).
+- Shipped unified zero-duplication `AB.Tools.Elish` (`Parser`, 38+ pure-BEAM `Builtins` and streaming pipelines, 3-tier execution: in-process BEAM -> direct OTP `Port.open` with 80 ms orphan-pipe cutoff -> persistent `AB.Tools.PwshSession` / Unix shell, plus parallel/DAG `run_batch`), upgraded `AB.Tools.FileCache` (64 MiB `:atomics` byte budget, singleflight dir walks, zero-copy `:persistent_term` tree/blob indexes), centralized `AB.Tools.Redact` `:binary.match/2` prefix fast-reject, and standalone 3-tool `AB.MCP.Elish` server (`mix ab.elish.mcp`, `Fetch` distiller, `SessionManager`).
+- Wired `:elish` as the first-class default in `AB.Agent.Tools.FreehandExec` across Windows, macOS, and Linux, with `:elish_mcp` (`AB.Agent.MCPBridge.elish_spec/1`) as the built-in MCP option and `:fastsh` (`AB.Agent.MCPBridge.fastsh_spec/1`) as an optional external backend.
+- **Verified gains (`docs/benchmarks/elish_vs_fastsh_report.md`):**
+  - **Windows same-wire MCP duel vs `fastsh 1.4.3`:** `elish` won **14/14** cases (1.27x to 7.17x faster, including `fd` 2,500 files at 0.61 ms vs 4.40 ms and `rg -c` 2,500 files at 0.92 ms vs 4.20 ms).
+  - **3-way hard-issue shootout (`microsoft/markitdown` `#3000`, `#2817`, `#2569`, 36 real commands/backend, 0 errors):** `:elish` 544.46 ms (tools 126.57 ms) vs `:elish_mcp` 973.62 ms vs `fastsh 1.4.3` 1,195.11 ms (`:elish` 2.20x faster end-to-end / 3.09x faster on tools).
+  - **Linux (`box-c40b62` Ubuntu 24.04 `abtest`, 8 cases):** `:elish` 2.60 ms vs `:elish_mcp` 16.74 ms vs stock Linux `bash -lc` 758.87 ms (**292.0x faster** native, **45.3x faster** over MCP; `run_batch` 12 ops incl. `git --version` in 1.71 ms).
 
 **Active milestones:** **Milestone 7 (`Hardening, speed and simplification`, including `#130` Explorer & Visualizations UI revamp, `#70` Unix persistent process host, `#80` perf tracking, `#152` Windows LF/CRLF)**, **Milestone 5 (`#123` to `#125`)**, and **Milestone 8 (`Formal verification (Lean 4 / Lynx)`, `#104` to `#110`)**.
 
@@ -158,6 +162,21 @@ Keys live in the owner's local PowerShell SecretStore (`LocalStore`: `NUMES_API_
 - macOS is only available through GitHub Actions. Push the branch and open a draft PR.
 
 ## Sessions
+
+### 2026-12-11 (`elish` first-class cross-OS shell, 3-tool MCP server, 14/14 bakeoff sweep vs `fastsh 1.4.3`, and 292x Linux speedup; closed #70, #156, #157, #158)
+
+- **Branch:** `feat/windows-fastsh-parity` (ready for PR, 3-OS CI, and merge to `main`).
+- **Zero-duplication `elish` architecture:**
+  - Upgraded `AB.Tools.FileCache` to a 64 MiB byte-budgeted ETS cache (16,384 entries, `:atomics` tracking), singleflight directory-walk coalescing (`fetch_dir/3`), and zero-copy `:persistent_term` tree and blob indexes invalidated atomically on every write.
+  - Built `AB.Tools.Elish` (`Parser`, 38+ pure-BEAM `Builtins` and streaming pipelines, 3-tier execution with direct OTP `Port.open` + 80 ms orphan-pipe cutoff + tree reaping, and parallel/DAG `run_batch`), moved `PwshSession` into `ab_tools` (`AB.Tools.PwshSession`, keeping `AB.Agent.Tools.PwshSession` as a delegate), centralized `:binary.match/2` token-prefix fast-reject in `AB.Tools.Redact`, and tightened Windows helper pipe-hang cutoff from 250 ms to 100 ms.
+  - Built standalone 3-tool `AB.MCP.Elish` (`run`, `run_batch`, `session`), `AB.MCP.Elish.Fetch` (HTML distiller over `AB.HTTPC` + ETS cache), `AB.MCP.Elish.SessionManager` (over `AB.Process` with `wait_for` regex and `port:<N>` checks), and `mix ab.elish.mcp`; switched `AB.MCP.Server.Stdio` to `IO.binread(:stdio, :line)`.
+  - Wired `:elish` as the first-class cross-OS default in `AB.Agent.Tools.FreehandExec` and `AB.Agent.Options` / `AB.Agent.Engine`, with `:elish_mcp` (`AB.Agent.MCPBridge.elish_spec/1`) as the MCP option and `:fastsh` (`AB.Agent.MCPBridge.fastsh_spec/1`) as an optional external backend.
+- **Verification & benchmarks (`docs/benchmarks/elish_vs_fastsh_report.md`):**
+  - Windows: `mix format --check-formatted`, `mix compile --warnings-as-errors`, `mix ab.audit_native`, `elish_test.exs` (6/6), `shell_test.exs` (11/11), `ab_mcp` (10/10), `ab_agent` (57/57) passed.
+  - Windows same-wire MCP duel (`scripts/bakeoff_elish_vs_fastsh.exs`): `elish` won **14/14** vs `fastsh 1.4.3` (1.27x to 7.17x faster).
+  - Windows 3-way hard-issue shootout (`scripts/bakeoff_3way_hard_issues.exs` on `microsoft/markitdown` `#3000`, `#2817`, `#2569`, 36 commands/backend, 0 errors): `:elish` 544.46 ms (tools 126.57 ms) vs `:elish_mcp` 973.62 ms vs `fastsh 1.4.3` 1,195.11 ms (**2.20x faster end-to-end / 3.09x faster on tools**).
+  - Linux (`box-c40b62` Ubuntu 24.04 `abtest`, `scripts/bakeoff_linux_elish_vs_bash.exs`): all 26 apps compiled cleanly with `--warnings-as-errors`, `mix ab.audit_native` and all `elish` tests passed, and `:elish` achieved **292.0x** speedup over stock Linux `bash -lc` (2.60 ms vs 758.87 ms; `:elish_mcp` 45.3x faster at 16.74 ms; `run_batch` 12 ops in 1.71 ms). `box-c40b62` paused cleanly.
+- **Issues closed:** `#70`, `#156`, `#157`, `#158`. Progress posted on `#80`.
 
 ### 2026-12-10 (Windows fastsh parity: WinDaemon, PwshSession, pure-BEAM ab_tools fast path, AB.MCP bridge; closed #53, #150, #153, #154, #155)
 

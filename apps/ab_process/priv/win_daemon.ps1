@@ -258,7 +258,7 @@ $workerScript = @'
 
             if ($child.HasExited) {
                 if (!$postExitClock) { $postExitClock = [Diagnostics.Stopwatch]::StartNew() }
-                if ($postExitClock.ElapsedMilliseconds -ge 250 -and ($reads[0] -or $reads[1])) {
+                if ($postExitClock.ElapsedMilliseconds -ge 100 -and ($reads[0] -or $reads[1])) {
                     $reads[0] = $null
                     $reads[1] = $null
                 }

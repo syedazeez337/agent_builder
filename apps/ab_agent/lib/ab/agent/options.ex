@@ -32,7 +32,7 @@ defmodule AB.Agent.Options do
     max_model_retries: {0, 4, 15}
   ]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model mode editable_context adaptive_reasoning
+          ~w(root worktree task provider model mode shell_backend editable_context adaptive_reasoning
              reasoning_effort repo_map_context instruction_files skill_files
              system_prompt max_cost_nano_usd clock notify on_event adapter provider_options)a
 
@@ -104,6 +104,7 @@ defmodule AB.Agent.Options do
     task = Keyword.get(opts, :task)
     provider = Keyword.get(opts, :provider, :mock)
     mode = Keyword.get(opts, :mode, :native)
+    shell_backend = Keyword.get(opts, :shell_backend, :elish)
     editable_context = Keyword.get(opts, :editable_context, mode == :freehand)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
@@ -112,6 +113,7 @@ defmodule AB.Agent.Options do
 
     with true <- text?(task, 16_384),
          true <- mode in [:native, :freehand],
+         true <- shell_backend in [:elish, :elish_mcp, :fastsh],
          true <- is_boolean(editable_context),
          true <- is_nil(system_prompt) or text?(system_prompt, 8_192),
          {:ok, model, failover_models} <- models(provider, opts),
@@ -159,6 +161,7 @@ defmodule AB.Agent.Options do
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
          "mode" => Atom.to_string(mode),
+         "shell_backend" => Atom.to_string(shell_backend),
          "editable_context" => editable_context,
          "adaptive_reasoning" => adaptive_reasoning,
          "reasoning_effort" => reasoning_effort,
