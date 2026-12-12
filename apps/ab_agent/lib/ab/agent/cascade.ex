@@ -13,6 +13,14 @@ defmodule AB.Agent.Cascade do
   alias AB.Observe.Telemetry
 
   @ring_size 6
+  @infra_error_classes MapSet.new([
+                         "guardian_unavailable",
+                         "process_unavailable",
+                         "spawn_failed",
+                         "port_closed",
+                         "shell_unavailable",
+                         "helper_unavailable"
+                       ])
 
   @type effort :: :none | :minimal | :low | :medium | :high | nil
   @type tool_sig :: %{
@@ -85,15 +93,79 @@ defmodule AB.Agent.Cascade do
   @doc """
   Records a tool call signature into the bounded rolling ring (max #{@ring_size} entries).
   """
-  @spec record_tool_call([tool_sig()], String.t(), map(), boolean()) :: [tool_sig()]
-  def record_tool_call(recent, tool_name, arguments, ok?) when is_list(recent) do
-    sig = %{
-      "tool" => to_string(tool_name),
-      "hash" => args_hash(arguments),
-      "ok" => ok? == true
-    }
+  @spec record_tool_call([tool_sig()], String.t(), map(), boolean(), String.t() | nil) :: [
+          tool_sig()
+        ]
+  def record_tool_call(recent, tool_name, arguments, ok?, error_class \\ nil)
+      when is_list(recent) do
+    sig =
+      %{
+        "tool" => to_string(tool_name),
+        "hash" => args_hash(arguments),
+        "ok" => ok? == true
+      }
+      |> then(fn map ->
+        if is_binary(error_class) and error_class != "" do
+          Map.put(map, "error_class", error_class)
+        else
+          map
+        end
+      end)
 
     [sig | recent] |> Enum.take(@ring_size)
+  end
+
+  @doc """
+  Checks whether recent tool calls hit a repeating infrastructure error class
+  (regardless of differing command arguments). Returns `{:tripped, error_class, count}`
+  when 3 or more recent consecutive calls failed with the same infrastructure error class,
+  or `:ok` otherwise.
+  """
+  @spec infra_circuit_state([tool_sig()]) :: :ok | {:tripped, String.t(), pos_integer()}
+  def infra_circuit_state(recent) when is_list(recent) do
+    case recent do
+      [%{"ok" => false, "error_class" => ec} | _] when is_binary(ec) ->
+        if MapSet.member?(@infra_error_classes, ec) do
+          streak =
+            recent
+            |> Enum.take_while(&(&1["ok"] == false and &1["error_class"] == ec))
+            |> length()
+
+          if streak >= 3 do
+            Telemetry.execute(
+              [:ab, :agent, :infra_circuit_tripped],
+              %{streak: streak},
+              %{error_class: ec}
+            )
+
+            {:tripped, ec, streak}
+          else
+            :ok
+          end
+        else
+          :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  @doc """
+  Formats a concise infrastructure circuit-breaker diagnostic nudge when
+  `infra_circuit_state/1` is tripped, or returns `nil`.
+  """
+  @spec infra_nudge([tool_sig()]) :: String.t() | nil
+  def infra_nudge(recent) when is_list(recent) do
+    case infra_circuit_state(recent) do
+      {:tripped, ec, streak} ->
+        "\n[infra_circuit: external execution failed #{streak} consecutive times with `#{ec}`. " <>
+          "The underlying process runner is degraded; do not keep retrying external commands blindly. " <>
+          "Use built-in file tools or report the environment failure honestly.]"
+
+      :ok ->
+        nil
+    end
   end
 
   @doc """

@@ -16,6 +16,7 @@ defmodule AB.Agent.CLI do
   - edit_file: edit one or multiple files using `old_string`/`new_string`, `start_anchor`/`end_anchor` + `new_string`, or `edits` (supports per-item `path` for atomic multi-file edits). Use create_file or write_file for new files.
   - bash: run commands in the worktree (powered by elish across Windows, macOS, Linux; set `timeout_s` 1-86400, or pass `background: true` and poll/wait via `job_id` for long test/build runs). Run targeted tests (single file or `-k` filter) while iterating; run the full suite once at the end.
 
+  Before finishing, verify the requested outcome end-to-end from the user's perspective. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
 
@@ -27,6 +28,7 @@ defmodule AB.Agent.CLI do
 
   Your editable context is stored under {root}/transcripts/<run_id>.json; if you edit it, your version is what gets sent next. To view an image, add an {"image_url": "data:image/png;base64,..."} part to a user message.
 
+  Before finishing, verify the requested outcome end-to-end from the user's perspective. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
   After each turn, a [meter: ...] line reports turn budget, context size, cache hit rate, tokens, cost, and elapsed time. When the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.
   """
 
@@ -49,8 +51,9 @@ defmodule AB.Agent.CLI do
     task = Map.fetch!(cfg, "task")
     root = Map.get(cfg, "root", "/tmp/ab_agent_home")
     output_path = Map.fetch!(cfg, "output_path")
-    max_turns = Map.get(cfg, "max_turns", 200)
-    max_tokens = Map.get(cfg, "max_tokens", 20_000_000)
+    max_turns = parse_budget(Map.get(cfg, "max_turns", 200))
+    max_tokens = parse_budget(Map.get(cfg, "max_tokens", 20_000_000))
+    context_tokens = Map.get(cfg, "context_tokens")
     wall_ms = Map.get(cfg, "wall_ms", 1_800_000)
     max_output_tokens = Map.get(cfg, "max_output_tokens", 32_768)
     chunk_timeout_ms = Map.get(cfg, "chunk_timeout_ms", 120_000)
@@ -58,6 +61,9 @@ defmodule AB.Agent.CLI do
     turn_timeout_ms = Map.get(cfg, "turn_timeout_ms", 180_000)
     shell_backend = parse_shell_backend(Map.get(cfg, "shell_backend", "elish"))
     reasoning_effort = Map.get(cfg, "reasoning_effort")
+    adaptive_reasoning = Map.get(cfg, "adaptive_reasoning")
+    auto_compact = Map.get(cfg, "auto_compact")
+    verify_completion = Map.get(cfg, "verify_completion", true)
     trajectory_path = Map.get(cfg, "trajectory_path")
     session_label = Map.get(cfg, "session_id", "cli")
 
@@ -94,6 +100,13 @@ defmodule AB.Agent.CLI do
       on_event: ATIF.event_sink(trajectory_path, session_label),
       notify: self()
     ]
+
+    opts =
+      opts
+      |> maybe_put_kw(:context_tokens, context_tokens)
+      |> maybe_put_kw(:adaptive_reasoning, adaptive_reasoning)
+      |> maybe_put_kw(:auto_compact, auto_compact)
+      |> maybe_put_kw(:verify_completion, verify_completion)
 
     opts =
       if is_binary(reasoning_effort) and reasoning_effort != "",
@@ -208,6 +221,11 @@ defmodule AB.Agent.CLI do
       "wall_ms" => wall_ms
     }
   end
+
+  defp parse_budget("infinity"), do: :infinity
+  defp parse_budget(nil), do: :infinity
+  defp parse_budget(n) when is_integer(n), do: n
+  defp parse_budget(_), do: 200
 
   defp parse_mode("freehand"), do: :freehand
   defp parse_mode(_), do: :native

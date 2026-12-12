@@ -1,7 +1,7 @@
 defmodule AB.Agent.Engine do
   @moduledoc false
 
-  alias AB.Agent.{Cascade, Options, Result, Store}
+  alias AB.Agent.{Cascade, Completion, Options, Result, Store}
   alias AB.Observe.Clock
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
@@ -457,7 +457,8 @@ defmodule AB.Agent.Engine do
       snapshot["limits"]["max_cost_nano_usd"] && is_nil(snapshot["cost"]) ->
         finish(snapshot, :cost_unavailable)
 
-      snapshot["tokens"] > snapshot["limits"]["max_tokens"] ->
+      is_integer(snapshot["limits"]["max_tokens"]) and
+          snapshot["tokens"] > snapshot["limits"]["max_tokens"] ->
         finish(snapshot, :token_budget)
 
       snapshot["limits"]["max_cost_nano_usd"] &&
@@ -477,10 +478,25 @@ defmodule AB.Agent.Engine do
         |> Map.put("pending", calls)
 
       stop in [:end_turn, :stop_sequence] and calls == [] and non_empty_content?(content) ->
-        snapshot
-        |> Map.put("incomplete_retries", 0)
-        |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
-        |> finish(:completed)
+        remaining_ms =
+          case snapshot["expires_at"] do
+            exp when is_integer(exp) -> exp - System.system_time(:millisecond)
+            _ -> nil
+          end
+
+        case Completion.evaluate(snapshot["completion"], remaining_ms) do
+          {:verify, updated_completion, nudge} ->
+            snapshot
+            |> Map.put("incomplete_retries", 0)
+            |> Map.put("completion", updated_completion)
+            |> Map.update!("groups", &(&1 ++ [[["assistant", content], ["user", nudge]]]))
+
+          :accept ->
+            snapshot
+            |> Map.put("incomplete_retries", 0)
+            |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
+            |> finish(:completed)
+        end
 
       true ->
         recover_incomplete_turn(snapshot, stop, content, calls)
@@ -564,8 +580,8 @@ defmodule AB.Agent.Engine do
 
   defp exhaustion(%{"turns" => turns, "tokens" => tokens, "cost" => cost, "limits" => limits}) do
     cond do
-      turns >= limits["max_turns"] -> :turn_budget
-      tokens >= limits["max_tokens"] -> :token_budget
+      is_integer(limits["max_turns"]) and turns >= limits["max_turns"] -> :turn_budget
+      is_integer(limits["max_tokens"]) and tokens >= limits["max_tokens"] -> :token_budget
       limits["max_cost_nano_usd"] && is_nil(cost) -> :cost_unavailable
       limits["max_cost_nano_usd"] && cost >= limits["max_cost_nano_usd"] -> :cost_budget
       true -> nil
@@ -576,7 +592,7 @@ defmodule AB.Agent.Engine do
   @prune_minimum_tokens 20_000
   @pruned_placeholder "[Old tool result content cleared]"
 
-  defp compact?(%{"editable_context" => true}), do: false
+  defp compact?(%{"auto_compact" => false}), do: false
 
   defp compact?(snapshot) do
     length(snapshot["groups"]) >= 2 and
@@ -881,39 +897,36 @@ defmodule AB.Agent.Engine do
 
       duration_ms = max(System.monotonic_time(:millisecond) - started, 0)
 
+      {status_str, exit_code, error_class, output_preview} = extract_tool_diagnostics(result)
+
       case result do
         {:ok, _} ->
           emit(runtime, {:tool_finished, call["tool"]})
 
-          emit(
-            runtime,
-            {:tool_done,
-             %{id: call["id"], tool: call["tool"], status: "completed", duration_ms: duration_ms}}
-          )
-
         {:error, _} ->
-          emit(
-            runtime,
-            {:tool_done,
-             %{id: call["id"], tool: call["tool"], status: "error", duration_ms: duration_ms}}
-          )
+          :ok
       end
 
+      emit(
+        runtime,
+        {:tool_done,
+         %{
+           id: call["id"],
+           tool: call["tool"],
+           status: status_str,
+           duration_ms: duration_ms,
+           exit_code: exit_code,
+           error_class: error_class,
+           arguments: call["arguments"],
+           output_preview: output_preview
+         }}
+      )
+
       ok? =
-        case result do
-          {:ok, %AB.Tools.Result{output: %Untrusted{content: %{"exit_code" => code}}}}
-          when is_integer(code) and code != 0 ->
-            false
-
-          {:ok, %AB.Tools.Result{output: %{"exit_code" => code}}}
-          when is_integer(code) and code != 0 ->
-            false
-
-          {:ok, _} ->
-            true
-
-          _ ->
-            false
+        case {result, exit_code} do
+          {{:ok, _}, code} when is_integer(code) and code != 0 -> false
+          {{:ok, _}, _} -> true
+          _ -> false
         end
 
       recent =
@@ -921,11 +934,31 @@ defmodule AB.Agent.Engine do
           snapshot["recent_tools"] || [],
           call["tool"],
           call["arguments"],
-          ok?
+          ok?,
+          error_class
         )
 
-      snapshot = Map.put(snapshot, "recent_tools", recent)
-      nudge = if ok?, do: nil, else: Cascade.loop_nudge(recent, call["tool"], call["arguments"])
+      completion = Completion.record_tool(snapshot["completion"], call["tool"], ok?)
+
+      snapshot =
+        snapshot
+        |> Map.put("recent_tools", recent)
+        |> Map.put("completion", completion)
+
+      nudge =
+        if ok? do
+          nil
+        else
+          infra = Cascade.infra_nudge(recent)
+          loop = Cascade.loop_nudge(recent, call["tool"], call["arguments"])
+
+          case {infra, loop} do
+            {nil, nil} -> nil
+            {a, nil} -> a
+            {nil, b} -> b
+            {a, b} -> a <> b
+          end
+        end
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
         recover_tool(store, snapshot, projection, result, call, runtime.clock, deadline, nudge)
@@ -934,6 +967,51 @@ defmodule AB.Agent.Engine do
       false -> save(store, finish(snapshot, :deadline))
       error -> error
     end
+  end
+
+  defp extract_tool_diagnostics({:ok, %AB.Tools.Result{output: output}}) do
+    inner =
+      case output do
+        %Untrusted{content: content} -> content
+        other -> other
+      end
+
+    exit_code =
+      case inner do
+        %{"exit_code" => code} when is_integer(code) -> code
+        _ -> nil
+      end
+
+    preview =
+      case inner do
+        %{"output" => text} when is_binary(text) -> String.slice(text, 0, 512)
+        text when is_binary(text) -> String.slice(text, 0, 512)
+        other -> inspect(other, limit: 10, printable_limit: 256)
+      end
+
+    {"completed", exit_code, nil, preview}
+  end
+
+  defp extract_tool_diagnostics({:ok, other}) do
+    {"completed", nil, nil, inspect(other, limit: 10, printable_limit: 256)}
+  end
+
+  defp extract_tool_diagnostics({:error, reason}) do
+    {error_class, preview} = classify_error(reason)
+    {"error", nil, error_class, preview}
+  end
+
+  defp classify_error({:tool_failed, %Untrusted{content: inner}}), do: classify_error(inner)
+  defp classify_error({:tool_failed, inner}), do: classify_error(inner)
+  defp classify_error({:process_error, inner}), do: classify_error(inner)
+  defp classify_error(atom) when is_atom(atom), do: {Atom.to_string(atom), Atom.to_string(atom)}
+
+  defp classify_error({tag, detail}) when is_atom(tag) do
+    {Atom.to_string(tag), inspect(detail, limit: 10, printable_limit: 256)}
+  end
+
+  defp classify_error(other) do
+    {"error", inspect(other, limit: 10, printable_limit: 256)}
   end
 
   defp recover_tool(store, snapshot, %{intent: nil}, result, call, clock, _deadline, nudge) do
@@ -1101,7 +1179,12 @@ defmodule AB.Agent.Engine do
 
     wrap_up_part = wrap_up_warning(turns, max_turns, clock, snapshot)
 
-    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}#{wrap_up_part}]"
+    turns_str =
+      if is_integer(max_turns) and max_turns > 0,
+        do: "#{turns}/#{max_turns}",
+        else: "#{turns}"
+
+    "[meter: turn #{turns_str} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}#{wrap_up_part}]"
   end
 
   defp wrap_up_warning(turns, max_turns, clock, snapshot) do

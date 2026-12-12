@@ -3,8 +3,7 @@ defmodule AB.Agent.Options do
 
   require Logger
 
-  alias AB.Agent.Gateway
-  alias AB.Agent.Files
+  alias AB.Agent.{Completion, Files, Gateway}
   alias AB.Observe.Clock
   alias AB.Platform.Path, as: ScopedPath
   alias AB.Provider.{Failover, OpenAICompatible}
@@ -21,20 +20,22 @@ defmodule AB.Agent.Options do
   defstruct [:initial, :runtime]
 
   @limits [
-    max_turns: {1, 200, 10_000},
-    max_tokens: {1, 20_000_000, 200_000_000},
-    context_tokens: {1, 200_000, 1_000_000},
+    max_turns: {1, 200, 100_000},
+    max_tokens: {1, 20_000_000, 2_000_000_000},
+    context_tokens: {1, 200_000, 2_097_152},
     wall_ms: {1, 1_800_000, 86_400_000},
     turn_timeout_ms: {1, 180_000, 600_000},
-    max_output_tokens: {1, 32_768, 65_536},
+    max_output_tokens: {1, 32_768, 131_072},
     chunk_timeout_ms: {1, 120_000, 600_000},
     max_retries: {0, 2, 5},
     max_model_retries: {0, 4, 15}
   ]
+  @unlimited_allowed [:max_turns, :max_tokens]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model mode shell_backend editable_context adaptive_reasoning
-             reasoning_effort repo_map_context instruction_files skill_files
-             system_prompt max_cost_nano_usd clock notify on_event adapter provider_options)a
+          ~w(root worktree task provider model mode shell_backend editable_context auto_compact
+             verify_completion adaptive_reasoning reasoning_effort repo_map_context
+             instruction_files skill_files system_prompt max_cost_nano_usd clock notify on_event
+             adapter provider_options)a
 
   def prepare(opts) do
     with true <- Keyword.keyword?(opts),
@@ -109,6 +110,8 @@ defmodule AB.Agent.Options do
       Keyword.get(opts, :shell_backend, Application.get_env(:ab_agent, :shell_backend, :elish))
 
     editable_context = Keyword.get(opts, :editable_context, mode == :freehand)
+    auto_compact = Keyword.get(opts, :auto_compact, true)
+    verify_completion = Keyword.get(opts, :verify_completion, false)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
     system_prompt = Keyword.get(opts, :system_prompt)
@@ -118,6 +121,8 @@ defmodule AB.Agent.Options do
          true <- mode in [:native, :freehand],
          true <- shell_backend in [:elish, :elish_mcp, :fastsh],
          true <- is_boolean(editable_context),
+         true <- is_boolean(auto_compact),
+         true <- is_boolean(verify_completion),
          true <- is_nil(system_prompt) or text?(system_prompt, 32_768),
          {:ok, model, failover_models} <- models(provider, opts),
          true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
@@ -155,7 +160,10 @@ defmodule AB.Agent.Options do
       adaptive_reasoning =
         Keyword.get(opts, :adaptive_reasoning, provider == :failover) == true
 
-      env_msg = [["system", environment_context(worktree, shell_backend)]]
+      env_msg =
+        if is_nil(runtime.adapter),
+          do: [["system", environment_context(worktree, shell_backend)]],
+          else: []
 
       {:ok,
        %{
@@ -169,6 +177,8 @@ defmodule AB.Agent.Options do
          "mode" => Atom.to_string(mode),
          "shell_backend" => Atom.to_string(shell_backend),
          "editable_context" => editable_context,
+         "auto_compact" => auto_compact,
+         "completion" => Completion.initial(verify_completion),
          "adaptive_reasoning" => adaptive_reasoning,
          "reasoning_effort" => reasoning_effort,
          "recent_tools" => [],
@@ -485,10 +495,15 @@ defmodule AB.Agent.Options do
     Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {minimum, default, maximum}}, {:ok, limits} ->
       value = Keyword.get(opts, key, default)
 
-      if is_integer(value) and value in minimum..maximum do
-        {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
-      else
-        {:halt, {:error, {:invalid_budget, key}}}
+      cond do
+        key in @unlimited_allowed and value in [:infinity, "infinity", nil] ->
+          {:cont, {:ok, Map.put(limits, Atom.to_string(key), nil)}}
+
+        is_integer(value) and value in minimum..maximum ->
+          {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
+
+        true ->
+          {:halt, {:error, {:invalid_budget, key}}}
       end
     end)
   end

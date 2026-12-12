@@ -8,7 +8,10 @@ defmodule AB.Agent.ATIF do
   """
 
   alias AB.Agent.Options
+  alias AB.Observe.Telemetry
   alias AB.Tools.Redact
+
+  @max_preview_bytes 1_024
 
   @doc "Appends one redacted ATIF JSONL event record to `path`."
   @spec append(String.t() | nil, map()) :: :ok
@@ -26,10 +29,29 @@ defmodule AB.Agent.ATIF do
 
     line = JSON.encode!(record) <> "\n"
     _ = File.mkdir_p(Path.dirname(path))
-    _ = File.write(path, line, [:append])
-    :ok
+
+    case File.write(path, line, [:append]) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Telemetry.execute(
+          [:ab, :agent, :atif, :write_error],
+          %{count: 1},
+          %{reason: inspect(reason)}
+        )
+
+        :ok
+    end
   rescue
-    _ -> :ok
+    error ->
+      Telemetry.execute(
+        [:ab, :agent, :atif, :write_error],
+        %{count: 1},
+        %{reason: Exception.message(error)}
+      )
+
+      :ok
   end
 
   defp redact_values(map, secrets) when is_map(map) do
@@ -39,6 +61,10 @@ defmodule AB.Agent.ATIF do
       {k, v} when is_list(v) -> {k, Enum.map(v, &redact_values(&1, secrets))}
       other -> other
     end)
+  end
+
+  defp redact_values(list, secrets) when is_list(list) do
+    Enum.map(list, &redact_values(&1, secrets))
   end
 
   defp redact_values(v, secrets) when is_binary(v), do: Redact.redact_string(v, secrets)
@@ -73,17 +99,54 @@ defmodule AB.Agent.ATIF do
         })
 
       {:tool_done, %{} = meta} ->
-        append(path, %{
-          "type" => "tool_call",
-          "session_id" => session_id,
-          "call_id" => meta.id,
-          "tool" => meta.tool,
-          "status" => meta.status,
-          "duration_ms" => meta.duration_ms
-        })
+        record =
+          %{
+            "type" => "tool_call",
+            "session_id" => session_id,
+            "call_id" => meta.id,
+            "tool" => meta.tool,
+            "status" => meta.status,
+            "duration_ms" => meta.duration_ms
+          }
+          |> maybe_put("exit_code", Map.get(meta, :exit_code))
+          |> maybe_put("error_class", Map.get(meta, :error_class))
+          |> maybe_put("arguments", bound_value(Map.get(meta, :arguments)))
+          |> maybe_put("output_preview", bound_text(Map.get(meta, :output_preview)))
+
+        append(path, record)
 
       _ ->
         :ok
     end
   end
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, _key, ""), do: map
+  defp maybe_put(map, key, val), do: Map.put(map, key, val)
+
+  defp bound_value(nil), do: nil
+
+  defp bound_value(map) when is_map(map) do
+    Map.new(map, fn
+      {k, v} when is_binary(v) -> {k, bound_text(v)}
+      {k, v} -> {k, v}
+    end)
+  end
+
+  defp bound_value(other), do: bound_text(inspect(other, limit: 20, printable_limit: 256))
+
+  defp bound_text(nil), do: nil
+
+  defp bound_text(text) when is_binary(text) do
+    if byte_size(text) <= @max_preview_bytes do
+      text
+    else
+      # Preserve valid UTF-8 boundary when truncating.
+      text
+      |> String.slice(0, @max_preview_bytes)
+      |> then(&(&1 <> "...[truncated]"))
+    end
+  end
+
+  defp bound_text(other), do: bound_text(inspect(other, limit: 20, printable_limit: 256))
 end
