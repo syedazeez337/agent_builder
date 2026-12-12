@@ -288,5 +288,42 @@ defmodule AB.Agent.UnhobbleHardLimitsTest do
     assert Enum.any?(turn_usages, fn {:turn_usage, u} ->
              u.input_tokens == 500 and u.cache_read_tokens == 2_000
            end)
+
+    # Verify parallel reads emitted :tool_done telemetry events
+    tool_dones =
+      Elixir.Agent.get(events, & &1)
+      |> Enum.filter(&match?({:tool_done, %{tool: "list_files", status: "completed"}}, &1))
+
+    assert length(tool_dones) == 2
+  end
+
+  test "ATIF exporter writes redacted incremental JSONL events", %{tmp_dir: root} do
+    traj = Path.join(root, "traj/run.jsonl")
+    sink = AB.Agent.ATIF.event_sink(traj, "sess-1")
+
+    :ok = AB.Agent.ATIF.append(traj, %{"type" => "session_start", "session_id" => "sess-1"})
+
+    :ok =
+      sink.(
+        {:turn_usage,
+         %{
+           turn: 1,
+           stop_reason: :end_turn,
+           input_tokens: 400,
+           output_tokens: 50,
+           cache_read_tokens: 1_200,
+           cache_write_tokens: 0,
+           cost_nano_usd: 1_000_000
+         }}
+      )
+
+    :ok = sink.({:tool_done, %{id: "c1", tool: "bash", status: "completed", duration_ms: 12}})
+
+    lines = traj |> File.read!() |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+    assert length(lines) == 3
+    assert Enum.at(lines, 0)["type"] == "session_start"
+    assert Enum.at(lines, 1)["uncached_input_tokens"] == 400
+    assert Enum.at(lines, 1)["cache_read_tokens"] == 1_200
+    assert Enum.at(lines, 2)["tool"] == "bash"
   end
 end

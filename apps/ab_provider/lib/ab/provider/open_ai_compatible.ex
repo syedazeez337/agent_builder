@@ -161,7 +161,8 @@ defmodule AB.Provider.OpenAICompatible do
           request.reasoning_effort in [:minimal, :low, :medium, :high] ->
         {:ok, %{"reasoning" => %{"effort" => Atom.to_string(request.reasoning_effort)}}}
 
-      request.model in Keyword.get(opts, :reasoning_models, []) and
+      (request.model in Keyword.get(opts, :reasoning_models, []) or
+         Keyword.get(opts, :allow_reasoning_effort, false)) and
           request.reasoning_effort != :max ->
         {:ok, %{"reasoning_effort" => Atom.to_string(request.reasoning_effort)}}
 

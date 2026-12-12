@@ -282,15 +282,40 @@ defmodule AB.Agent.Options do
   defp preset("mock", _), do: {AB.Provider.Mock, []}
 
   defp preset("openai_compatible", runtime) do
+    api_key =
+      first_non_empty_env(~w(NUMES_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY))
+
+    endpoint =
+      case first_non_empty_env(~w(OPENAI_BASE_URL)) do
+        nil ->
+          runtime.numes_endpoint
+
+        base ->
+          trimmed = String.trim_trailing(base, "/")
+
+          if String.ends_with?(trimmed, "/chat/completions"),
+            do: trimmed,
+            else: trimmed <> "/chat/completions"
+      end
+
     {AB.Provider.OpenAICompatible,
      [
-       endpoint: runtime.numes_endpoint,
-       api_key: System.get_env("NUMES_API_KEY")
+       endpoint: endpoint,
+       api_key: api_key
      ]}
   end
 
   defp preset("anthropic", _),
     do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
+
+  defp first_non_empty_env(vars) do
+    Enum.find_value(vars, fn var ->
+      case System.get_env(var) do
+        val when is_binary(val) and val != "" -> val
+        _ -> nil
+      end
+    end)
+  end
 
   defp target("openrouter", model, runtime, session_id) do
     {OpenAICompatible, opts} = OpenAICompatible.openrouter_target(model)

@@ -20,7 +20,7 @@ defmodule AB.Agent.Tools.FreehandExec do
   @behaviour AB.Tools.Tool
 
   alias AB.Agent.MCPBridge
-  alias AB.Tools.{Context, Elish, Redact}
+  alias AB.Tools.{AsyncJob, Context, Elish, Redact}
 
   @default_timeout_s 120
   @max_timeout_s 86_400
@@ -38,7 +38,9 @@ defmodule AB.Agent.Tools.FreehandExec do
   @impl AB.Tools.Tool
   def description do
     "Run a command in the worktree (powered by elish across Windows, macOS, and Linux). " <>
-      "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default."
+      "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default. " <>
+      "For long test/build runs, pass background: true to receive a job_id and continue working, " <>
+      "then pass job_id with job_action (status, wait, kill) to collect results."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `bash`."
@@ -47,12 +49,15 @@ defmodule AB.Agent.Tools.FreehandExec do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["command"],
       "additionalProperties" => false,
       "properties" => %{
         "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 65_536},
         "timeout_s" => %{"type" => "integer", "minimum" => 1, "maximum" => @max_timeout_s},
-        "description" => %{"type" => "string", "maxLength" => 512}
+        "description" => %{"type" => "string", "maxLength" => 512},
+        "background" => %{"type" => "boolean"},
+        "job_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
+        "job_action" => %{"type" => "string", "enum" => ["status", "wait", "kill"]},
+        "wait_s" => %{"type" => "integer", "minimum" => 1, "maximum" => 300}
       }
     }
   end
@@ -88,8 +93,31 @@ defmodule AB.Agent.Tools.FreehandExec do
   @doc "Executes `command` in `context.worktree` using the selected backend (first-class `:elish` by default)."
   @spec call(map(), Context.t(), AB.Tools.Tool.deadline_ms()) :: AB.Tools.Tool.call_result()
   @impl AB.Tools.Tool
-  def call(input, %Context{} = context, deadline) do
-    command = Map.fetch!(input, "command")
+  def call(%{"job_id" => job_id} = input, _context, _deadline) when is_binary(job_id) do
+    case Map.get(input, "job_action", "wait") do
+      "status" -> AsyncJob.status(job_id)
+      "kill" -> AsyncJob.kill_job(job_id)
+      _ -> AsyncJob.await(job_id, Map.get(input, "wait_s", 30) * 1_000)
+    end
+  end
+
+  def call(%{"command" => command, "background" => true} = input, %Context{} = context, deadline)
+      when is_binary(command) do
+    timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
+
+    with {:ok, job_id} <-
+           AsyncJob.start_job(command, context.worktree, context,
+             timeout_ms: timeout_ms,
+             deadline: deadline,
+             max_output_bytes: @max_output_bytes,
+             session_key: {context.worktree, context.actor}
+           ) do
+      {:ok, %{"job_id" => job_id, "status" => "running", "cwd" => context.worktree}}
+    end
+  end
+
+  def call(%{"command" => command} = input, %Context{} = context, deadline)
+      when is_binary(command) do
     timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
 
     case {backend(context), mcp_bridge(context)} do
@@ -103,6 +131,8 @@ defmodule AB.Agent.Tools.FreehandExec do
         call_in_process_elish(command, timeout_ms, context, deadline)
     end
   end
+
+  def call(_input, _context, _deadline), do: {:error, :missing_command_or_job_id}
 
   defp call_in_process_elish(command, timeout_ms, %Context{} = context, deadline) do
     case Elish.run(command, context.worktree, context,

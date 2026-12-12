@@ -223,7 +223,10 @@ defmodule AB.Agent.Engine do
       turns: snapshot["turns"] || 0,
       tokens: snapshot["tokens"] || 0,
       input_tokens: snapshot["input_tokens"] || 0,
+      uncached_input_tokens: snapshot["uncached_input_tokens"] || 0,
+      output_tokens: snapshot["output_tokens"] || 0,
       cache_read_tokens: snapshot["cache_read_tokens"] || 0,
+      cache_write_tokens: snapshot["cache_write_tokens"] || 0,
       cost_nano_usd: snapshot["cost"],
       target: snapshot["target"]
     }
@@ -416,25 +419,30 @@ defmodule AB.Agent.Engine do
   end
 
   defp account(snapshot, response, request) do
-    {tokens, cost, in_tok, cache_tok} =
+    {tokens, cost, total_in, uncached_in, out_tok, cache_read, cache_write} =
       case response.usage do
         %Usage{} = usage ->
-          total =
-            usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
-              usage.cache_write_tokens
+          uncached = max(usage.input_tokens || 0, 0)
+          out = max(usage.output_tokens || 0, 0)
+          c_read = max(usage.cache_read_tokens || 0, 0)
+          c_write = max(usage.cache_write_tokens || 0, 0)
+          total = uncached + out + c_read + c_write
 
-          {total, usage_cost_nano_usd(usage), usage.input_tokens + usage.cache_read_tokens,
-           usage.cache_read_tokens}
+          {total, usage_cost_nano_usd(usage), uncached + c_read + c_write, uncached, out, c_read,
+           c_write}
 
         nil ->
-          {estimate([wire(request.messages), response.content]), nil, 0, 0}
+          {estimate([wire(request.messages), response.content]), nil, 0, 0, 0, 0, 0}
       end
 
     snapshot
     |> Map.update!("turns", &(&1 + 1))
     |> Map.update!("tokens", &(&1 + tokens))
-    |> Map.update("input_tokens", in_tok, &(&1 + in_tok))
-    |> Map.update("cache_read_tokens", cache_tok, &(&1 + cache_tok))
+    |> Map.update("input_tokens", total_in, &(&1 + total_in))
+    |> Map.update("uncached_input_tokens", uncached_in, &(&1 + uncached_in))
+    |> Map.update("output_tokens", out_tok, &(&1 + out_tok))
+    |> Map.update("cache_read_tokens", cache_read, &(&1 + cache_read))
+    |> Map.update("cache_write_tokens", cache_write, &(&1 + cache_write))
     |> Map.update!("cost", fn total ->
       if is_integer(total) and is_integer(cost), do: total + cost
     end)
@@ -535,17 +543,22 @@ defmodule AB.Agent.Engine do
     texts = Enum.filter(content, &is_binary/1)
 
     if stop in [:end_turn, :stop_sequence, :max_tokens] and texts != [] do
-      text = Enum.join(texts)
+      text = texts |> Enum.join() |> utf8_prefix(16_384)
 
-      if byte_size(text) <= 16_384 do
-        snapshot
-        |> Map.put("summary", Untrusted.wrap(text, "model summary") |> Untrusted.to_prompt_text())
-        |> Map.update!("groups", &[List.last(&1)])
-      else
-        finish(snapshot, :compaction_failed)
-      end
+      snapshot
+      |> Map.put("summary", Untrusted.wrap(text, "model summary") |> Untrusted.to_prompt_text())
+      |> Map.update!("groups", &[List.last(&1)])
     else
-      finish(snapshot, :compaction_failed)
+      # Graceful compaction fallback (PR 9): instead of bricking the session with
+      # :compaction_failed when the model returns an empty summary, drop the oldest
+      # group so the run can continue safely.
+      case snapshot["groups"] do
+        [_oldest | [_ | _] = remaining] ->
+          Map.put(snapshot, "groups", remaining)
+
+        _ ->
+          finish(snapshot, :compaction_failed)
+      end
     end
   end
 
@@ -758,7 +771,10 @@ defmodule AB.Agent.Engine do
         |> Task.Supervisor.async_stream_nolink(
           read_batch,
           fn call ->
-            {call, execute_read_only(call["tool"], call["arguments"], context, deadline)}
+            started = System.monotonic_time(:millisecond)
+            res = execute_read_only(call["tool"], call["arguments"], context, deadline)
+            dur = max(System.monotonic_time(:millisecond) - started, 0)
+            {call, res, dur}
           end,
           max_concurrency: @max_parallel_reads,
           ordered: true,
@@ -767,19 +783,44 @@ defmodule AB.Agent.Engine do
         )
         |> Enum.zip(read_batch)
         |> Enum.map(fn
-          {{:ok, {call, {:ok, output}}}, _} ->
+          {{:ok, {call, {:ok, output}, dur}}, _} ->
             emit(runtime, {:tool_finished, call["tool"]})
+
+            emit(
+              runtime,
+              {:tool_done,
+               %{id: call["id"], tool: call["tool"], status: "completed", duration_ms: dur}}
+            )
+
             format_live_output(output, spillover_opts(store, call["id"]))
 
-          {{:ok, {call, {:error, {:tool_failed, err}}}}, _} ->
+          {{:ok, {call, {:error, {:tool_failed, err}}, dur}}, _} ->
             emit(runtime, {:tool_finished, call["tool"]})
+
+            emit(
+              runtime,
+              {:tool_done,
+               %{id: call["id"], tool: call["tool"], status: "error", duration_ms: dur}}
+            )
+
             format_live_error(err, call["tool"])
 
-          {{:ok, {_call, {:error, reason}}}, _} ->
-            format_rejection(reason)
+          {{:ok, {call, {:error, reason}, dur}}, _} ->
+            emit(
+              runtime,
+              {:tool_done,
+               %{id: call["id"], tool: call["tool"], status: "error", duration_ms: dur}}
+            )
 
-          {{:exit, reason}, _call} ->
-            format_rejection({:tool_crashed, reason})
+            format_rejection(reason, call)
+
+          {{:exit, reason}, call} ->
+            emit(
+              runtime,
+              {:tool_done, %{id: call["id"], tool: call["tool"], status: "error", duration_ms: 0}}
+            )
+
+            format_rejection({:tool_crashed, reason}, call)
         end)
 
       updated =
@@ -1452,8 +1493,6 @@ defmodule AB.Agent.Engine do
   end
 
   defp maybe_nearest_edit_snippet(_, _, _), do: ""
-
-  defp format_rejection(reason, call \\ nil)
 
   defp format_rejection(
          {:invalid_input, :schema_validation_failed},

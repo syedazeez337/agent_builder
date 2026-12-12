@@ -5,7 +5,7 @@ defmodule AB.Agent.CLI do
   """
 
   alias AB.Agent
-  alias AB.Agent.Result
+  alias AB.Agent.{ATIF, Result}
 
   @native_prompt """
   You are a focused software engineering agent working inside a local repository.
@@ -14,7 +14,7 @@ defmodule AB.Agent.CLI do
   Tools:
   - read_file, search, list_files: inspect files (batch independent calls in parallel). read_file prefixes each line with a `line:hh|` anchor.
   - edit_file: edit one or multiple files using `old_string`/`new_string`, `start_anchor`/`end_anchor` + `new_string`, or `edits` (supports per-item `path` for atomic multi-file edits). Use create_file or write_file for new files.
-  - bash: run commands in the worktree (bash -lc on Unix, PowerShell on Windows; set `timeout_s` 1-86400 as needed).
+  - bash: run commands in the worktree (powered by elish across Windows, macOS, Linux; set `timeout_s` 1-86400, or pass `background: true` and poll/wait via `job_id` for long test/build runs). Run targeted tests (single file or `-k` filter) while iterating; run the full suite once at the end.
 
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
@@ -58,6 +58,16 @@ defmodule AB.Agent.CLI do
     turn_timeout_ms = Map.get(cfg, "turn_timeout_ms", 180_000)
     shell_backend = parse_shell_backend(Map.get(cfg, "shell_backend", "elish"))
     reasoning_effort = Map.get(cfg, "reasoning_effort")
+    trajectory_path = Map.get(cfg, "trajectory_path")
+    session_label = Map.get(cfg, "session_id", "cli")
+
+    ATIF.append(trajectory_path, %{
+      "type" => "session_start",
+      "session_id" => session_label,
+      "mode" => Atom.to_string(mode),
+      "shell_backend" => Atom.to_string(shell_backend),
+      "worktree" => worktree
+    })
 
     default_prompt =
       if mode == :freehand,
@@ -81,6 +91,7 @@ defmodule AB.Agent.CLI do
       max_retries: max_retries,
       turn_timeout_ms: turn_timeout_ms,
       system_prompt: system_prompt,
+      on_event: ATIF.event_sink(trajectory_path, session_label),
       notify: self()
     ]
 
@@ -89,14 +100,15 @@ defmodule AB.Agent.CLI do
         do: Keyword.put(opts, :reasoning_effort, reasoning_effort),
         else: opts
 
-    opts =
-      case Map.get(cfg, "endpoint") do
-        ep when is_binary(ep) and ep != "" ->
-          Keyword.put(opts, :provider_options, endpoint: ep)
+    provider_opts =
+      []
+      |> maybe_put_kw(:endpoint, Map.get(cfg, "endpoint"))
+      |> maybe_put_kw(:allow_reasoning_effort, Map.get(cfg, "allow_reasoning_effort", true))
 
-        _ ->
-          opts
-      end
+    opts =
+      if provider_opts != [],
+        do: Keyword.put(opts, :provider_options, provider_opts),
+        else: opts
 
     opts =
       case Map.get(cfg, "model") do
@@ -136,8 +148,27 @@ defmodule AB.Agent.CLI do
 
     File.mkdir_p!(Path.dirname(output_path))
     File.write!(output_path, JSON.encode!(payload))
+
+    ATIF.append(trajectory_path, %{
+      "type" => "session_end",
+      "session_id" => session_label,
+      "status" => payload["status"],
+      "reason" => payload["reason"],
+      "turns" => payload["turns"],
+      "cost_usd" => payload["cost_usd"],
+      "wall_ms" => payload["wall_ms"]
+    })
+
+    if Map.get(cfg, "exit_on_failure", false) and payload["status"] != "completed" do
+      System.halt(1)
+    end
+
     :ok
   end
+
+  defp maybe_put_kw(kw, _key, nil), do: kw
+  defp maybe_put_kw(kw, _key, ""), do: kw
+  defp maybe_put_kw(kw, key, val), do: Keyword.put(kw, key, val)
 
   defp format_result(id, mode, %Result{} = r, wall_ms) do
     cost_usd =
@@ -154,7 +185,10 @@ defmodule AB.Agent.CLI do
       "turns" => r.turns,
       "tokens" => r.tokens,
       "input_tokens" => r.input_tokens,
+      "uncached_input_tokens" => r.uncached_input_tokens,
+      "output_tokens" => r.output_tokens,
       "cache_read_tokens" => r.cache_read_tokens,
+      "cache_write_tokens" => r.cache_write_tokens,
       "cost_nano_usd" => r.cost_nano_usd,
       "cost_usd" => cost_usd,
       "target" => r.target,
