@@ -481,13 +481,7 @@ defmodule AB.Factory.Experiment do
 
   defp build_prompt(issue, ctx) do
     check_line =
-      case ctx.check do
-        [_ | _] = argv ->
-          "Before finishing, run `#{Enum.join(argv, " ")}` and make sure it passes."
-
-        _ ->
-          "Before finishing, run the relevant test suite and make sure it passes."
-      end
+      "Before finishing, run the relevant test suite in this repository and make sure it passes."
 
     extra =
       if is_binary(ctx.extra_prompt) and String.trim(ctx.extra_prompt) != "" do

@@ -103,12 +103,11 @@ defmodule AB.Factory.Proof do
     %{proof | entries: entries ++ [entry]}
   end
 
-  @doc "Returns `true` if every recorded `:exec` entry exited with status `0`."
+  @doc "Returns `true` if at least one `:exec` entry was recorded and every `:exec` entry exited with status `0`."
   @spec all_passed?(t()) :: boolean()
   def all_passed?(%__MODULE__{entries: entries}) do
-    entries
-    |> Enum.filter(&(&1.kind == :exec))
-    |> Enum.all?(&(&1.exit_status == 0))
+    execs = Enum.filter(entries, &(&1.kind == :exec))
+    execs != [] and Enum.all?(execs, &(&1.exit_status == 0))
   end
 
   @doc "Renders the proof-of-work document as Markdown."

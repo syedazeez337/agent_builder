@@ -487,7 +487,6 @@ defmodule AB.Agent.Engine do
   defp non_empty_content?(content) when is_list(content) do
     Enum.any?(content, fn
       text when is_binary(text) -> String.trim(text) != ""
-      %{"reasoning" => r} when is_binary(r) -> String.trim(r) != ""
       _ -> false
     end)
   end
@@ -1109,8 +1108,12 @@ defmodule AB.Agent.Engine do
   defp format_k(n) when is_integer(n), do: Integer.to_string(n)
   defp format_k(_), do: "0"
 
+  defp spillover_dir(store) do
+    Path.join([Path.dirname(Path.dirname(store.log_path)), "outputs", store.run.id])
+  end
+
   defp spillover_opts(store, call_id) do
-    dir = Path.join([Path.dirname(Path.dirname(store.log_path)), "outputs", store.run.id])
+    dir = spillover_dir(store)
     safe_id = String.replace(to_string(call_id || "call"), ~r/[^A-Za-z0-9._-]/, "_")
     %{spillover_path: Path.join(dir, safe_id <> ".txt")}
   end
@@ -1439,8 +1442,10 @@ defmodule AB.Agent.Engine do
     with {:ok, resolved} <- AB.Platform.Path.resolve_within(worktree, raw_path),
          {:ok, bytes} <- AB.Tools.FileCache.read_bounded(resolved, 2 * 1024 * 1024),
          snippet when is_binary(snippet) <- AB.Tools.Native.Lines.nearest_region(bytes, old_str) do
+      safe_snippet = Redact.redact_string(snippet, Options.secrets())
+
       "\nClosest matching lines in #{raw_path} (use these exact lines or start_anchor/end_anchor):\n" <>
-        snippet
+        safe_snippet
     else
       _ -> ""
     end
@@ -1527,11 +1532,14 @@ defmodule AB.Agent.Engine do
     tool_names =
       if snapshot["mode"] == "freehand", do: base_names, else: Enum.uniq(["shell" | base_names])
 
+    spill_dir = spillover_dir(store)
+    _ = File.mkdir_p(spill_dir)
+
     with {:ok, role} <-
            Policy.role(:worker,
              allowed_tools: tool_names,
              allowed_effects: [:read, :write, :shell],
-             path_scopes: [path]
+             path_scopes: [path, spill_dir]
            ),
          {:ok, actor} <- Policy.new_actor(store.run.id, role),
          {:ok, context} <-
@@ -1564,7 +1572,9 @@ defmodule AB.Agent.Engine do
   defp emit_turn_usage(runtime, turn, response) do
     case response.usage do
       %Usage{} = usage ->
-        uncached_in = max((usage.input_tokens || 0) - (usage.cache_read_tokens || 0), 0)
+        # Provider adapters (OpenAICompatible, Anthropic) already normalize
+        # usage.input_tokens as uncached input tokens; do not subtract cache_read_tokens again.
+        uncached_in = max(usage.input_tokens || 0, 0)
 
         cost_nano =
           cond do

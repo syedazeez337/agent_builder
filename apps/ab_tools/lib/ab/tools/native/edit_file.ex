@@ -207,7 +207,7 @@ defmodule AB.Tools.Native.EditFile do
                apply_edit(current_bytes, {:multi, file_edits}, max_bytes),
              :ok <- check_size(byte_size(updated_bytes), max_bytes),
              :ok <- check_syntax_gate(canonical, current_bytes, updated_bytes, context.worktree) do
-          {:cont, {:ok, [{canonical, updated_bytes, count} | acc]}}
+          {:cont, {:ok, [{canonical, current_bytes, updated_bytes, count} | acc]}}
         else
           err -> {:halt, err}
         end
@@ -216,7 +216,8 @@ defmodule AB.Tools.Native.EditFile do
     with {:ok, ready_rev} <- staged do
       ready = Enum.reverse(ready_rev)
 
-      Enum.reduce_while(ready, {:ok, []}, fn {canonical, updated_bytes, count}, {:ok, acc} ->
+      Enum.reduce_while(ready, {:ok, [], []}, fn {canonical, orig_bytes, updated_bytes, count},
+                                                 {:ok, acc, written} ->
         case Files.write(canonical, updated_bytes) do
           {:ok, _} ->
             FileCache.invalidate(canonical)
@@ -228,14 +229,22 @@ defmodule AB.Tools.Native.EditFile do
               "replacements" => count
             }
 
-            {:cont, {:ok, [maybe_attach_diagnostics(entry, canonical) | acc]}}
+            {:cont,
+             {:ok, [maybe_attach_diagnostics(entry, canonical) | acc],
+              [{canonical, orig_bytes} | written]}}
 
           err ->
+            # Best-effort transactional rollback of any files already committed in this batch.
+            Enum.each(written, fn {prev_path, prev_bytes} ->
+              _ = Files.write(prev_path, prev_bytes)
+              FileCache.invalidate(prev_path)
+            end)
+
             {:halt, err}
         end
       end)
       |> case do
-        {:ok, results} ->
+        {:ok, results, _written} ->
           files = Enum.reverse(results)
           total_rep = Enum.reduce(files, 0, &(&1["replacements"] + &2))
           {:ok, %{"files" => files, "replacements" => total_rep}}

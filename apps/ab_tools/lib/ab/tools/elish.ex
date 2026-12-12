@@ -293,151 +293,6 @@ defmodule AB.Tools.Elish do
     ArgumentError -> PathGuard.verify_directory(path, context)
   end
 
-  defp direct_port_safe?(resolved_path) do
-    ext = resolved_path |> Path.extname() |> String.downcase()
-    not (match?({:win32, _}, :os.type()) and ext in [".bat", ".cmd"])
-  end
-
-  defp run_direct_port(
-         resolved_path,
-         args,
-         canonical_cwd,
-         context,
-         timeout_ms,
-         max_output_bytes,
-         compact?,
-         deadline
-       ) do
-    remaining = Clock.remaining(context.clock, deadline)
-    eff_timeout = min(timeout_ms, max(remaining, 1))
-
-    hard_cap =
-      if max_output_bytes == 0, do: 4 * 1024 * 1024, else: max(max_output_bytes * 4, 256 * 1024)
-
-    port_opts =
-      [
-        {:args, args},
-        {:cd, canonical_cwd},
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        :eof
-      ] ++ if(match?({:win32, _}, :os.type()), do: [:hide], else: [])
-
-    port = Port.open({:spawn_executable, resolved_path}, port_opts)
-
-    os_pid =
-      case Port.info(port, :os_pid) do
-        {:os_pid, pid} -> pid
-        _ -> nil
-      end
-
-    port_deadline = System.monotonic_time(:millisecond) + eff_timeout
-
-    case collect_port_output(port, port_deadline, hard_cap, 0, [], nil, false) do
-      {:ok, code, raw_out} ->
-        {:ok,
-         format_output(
-           raw_out,
-           code,
-           canonical_cwd,
-           max_output_bytes,
-           compact?,
-           context,
-           :direct
-         )}
-
-      {:error, :timeout, partial_out} ->
-        reap_port_tree(port, os_pid)
-
-        {:error,
-         %{
-           "error" => "command_timeout",
-           "timeout_ms" => eff_timeout,
-           "cleanup_confirmed" => true,
-           "output" => Redact.redact_string(partial_out, context),
-           "cwd" => canonical_cwd
-         }}
-    end
-  rescue
-    e -> {:error, {:port_open_failed, Exception.message(e)}}
-  end
-
-  defp collect_port_output(port, deadline, hard_cap, bytes, acc, exit_code, eof?) do
-    cond do
-      exit_code != nil and eof? ->
-        safe_close_port(port)
-        {:ok, exit_code, IO.iodata_to_binary(Enum.reverse(acc))}
-
-      true ->
-        rem_ms =
-          if exit_code != nil do
-            # Post-exit pipe-hang guard: at most 80ms to drain buffered output, then break.
-            min(80, max(deadline - System.monotonic_time(:millisecond), 0))
-          else
-            max(deadline - System.monotonic_time(:millisecond), 0)
-          end
-
-        receive do
-          {^port, {:data, chunk}} ->
-            if bytes < hard_cap do
-              take = min(byte_size(chunk), hard_cap - bytes)
-              part = if take == byte_size(chunk), do: chunk, else: binary_part(chunk, 0, take)
-
-              collect_port_output(
-                port,
-                deadline,
-                hard_cap,
-                bytes + take,
-                [part | acc],
-                exit_code,
-                eof?
-              )
-            else
-              collect_port_output(port, deadline, hard_cap, bytes, acc, exit_code, eof?)
-            end
-
-          {^port, :eof} ->
-            collect_port_output(port, deadline, hard_cap, bytes, acc, exit_code, true)
-
-          {^port, {:exit_status, code}} ->
-            collect_port_output(port, deadline, hard_cap, bytes, acc, code, eof?)
-        after
-          rem_ms ->
-            if exit_code != nil do
-              safe_close_port(port)
-              {:ok, exit_code, IO.iodata_to_binary(Enum.reverse(acc))}
-            else
-              {:error, :timeout, IO.iodata_to_binary(Enum.reverse(acc))}
-            end
-        end
-    end
-  end
-
-  defp safe_close_port(port) do
-    if Port.info(port) != nil, do: Port.close(port)
-  rescue
-    _ -> :ok
-  end
-
-  defp reap_port_tree(port, os_pid) do
-    safe_close_port(port)
-
-    if is_integer(os_pid) do
-      if match?({:win32, _}, :os.type()) do
-        System.cmd("taskkill", ["/T", "/F", "/PID", Integer.to_string(os_pid)],
-          stderr_to_stdout: true
-        )
-      else
-        System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
-      end
-    end
-
-    :ok
-  rescue
-    _ -> :ok
-  end
-
   defp resolve_executable_cached(program) do
     now = System.monotonic_time(:millisecond)
     key = {:exec_resolve, program}
@@ -490,49 +345,36 @@ defmodule AB.Tools.Elish do
        ) do
     case resolve_executable_cached(program) do
       {:ok, resolved_path} ->
-        if direct_port_safe?(resolved_path) do
-          run_direct_port(
-            resolved_path,
-            args,
-            canonical_cwd,
-            context,
-            timeout_ms,
-            max_output_bytes,
-            compact?,
-            deadline
-          )
-        else
-          shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 4_096)
+        shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 4_096)
 
-          case Shell.call(
-                 %{
-                   "command" => resolved_path,
-                   "args" => args,
-                   "cwd" => canonical_cwd,
-                   "timeout_ms" => timeout_ms,
-                   "max_output_bytes" => shell_max,
-                   "output_mode" => if(compact?, do: "digest", else: "head_tail")
-                 },
-                 context,
-                 deadline
-               ) do
-            {:ok, res} ->
-              raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
+        case Shell.call(
+               %{
+                 "command" => resolved_path,
+                 "args" => args,
+                 "cwd" => canonical_cwd,
+                 "timeout_ms" => timeout_ms,
+                 "max_output_bytes" => shell_max,
+                 "output_mode" => if(compact?, do: "digest", else: "head_tail")
+               },
+               context,
+               deadline
+             ) do
+          {:ok, res} ->
+            raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
 
-              {:ok,
-               format_output(
-                 raw_out,
-                 res["exit_code"],
-                 canonical_cwd,
-                 max_output_bytes,
-                 compact?,
-                 context,
-                 :direct
-               )}
+            {:ok,
+             format_output(
+               raw_out,
+               res["exit_code"],
+               canonical_cwd,
+               max_output_bytes,
+               compact?,
+               context,
+               :direct
+             )}
 
-            {:error, _} = err ->
-              err
-          end
+          {:error, _} = err ->
+            err
         end
 
       {:error, _} ->
@@ -629,7 +471,7 @@ defmodule AB.Tools.Elish do
                deadline
              ) do
           {:ok, res} ->
-            raw_out = (res["stdout"] || "") <> (res["stderr"] || "")
+            raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
 
             {:ok,
              format_output(
@@ -937,26 +779,13 @@ defmodule AB.Tools.Elish do
 
     case String.split(normalized, "\n", parts: 2) do
       [header, rest] ->
-        with {:ok, strip_tabs?, delim, op, target_path} <- parse_heredoc_header(header),
+        with {:ok, strip_tabs?, quoted?, delim, op, target_path} <- parse_heredoc_header(header),
              {:ok, body} <- extract_heredoc_body(rest, delim, strip_tabs?),
+             true <- quoted? or not String.contains?(body, ["$", "`"]),
              target = target_path |> unquote_target() |> Parser.normalize_path(),
              {:ok, canonical_target} <- resolve_heredoc_target(target, canonical_cwd, context),
-             :ok <- File.mkdir_p(Path.dirname(canonical_target)) do
-          final_bytes =
-            case op do
-              ">>" ->
-                existing =
-                  case File.read(canonical_target) do
-                    {:ok, b} -> b
-                    {:error, _} -> ""
-                  end
-
-                preserve_heredoc_eol(canonical_target, existing <> body)
-
-              ">" ->
-                preserve_heredoc_eol(canonical_target, body)
-            end
-
+             :ok <- File.mkdir_p(Path.dirname(canonical_target)),
+             {:ok, final_bytes} <- build_heredoc_bytes(op, canonical_target, body) do
           case AB.Platform.Files.write(canonical_target, final_bytes) do
             {:ok, _} ->
               AB.Tools.FileCache.invalidate(canonical_target)
@@ -976,6 +805,7 @@ defmodule AB.Tools.Elish do
               {:error, reason}
           end
         else
+          false -> :fallback
           :fallback -> :fallback
           {:error, _} = err -> err
         end
@@ -985,15 +815,27 @@ defmodule AB.Tools.Elish do
     end
   end
 
+  defp build_heredoc_bytes(">", canonical_target, body) do
+    {:ok, preserve_heredoc_eol(canonical_target, body)}
+  end
+
+  defp build_heredoc_bytes(">>", canonical_target, body) do
+    case File.read(canonical_target) do
+      {:ok, existing} -> {:ok, preserve_heredoc_eol(canonical_target, existing <> body)}
+      {:error, :enoent} -> {:ok, preserve_heredoc_eol(canonical_target, body)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp parse_heredoc_header(header) do
     cond do
       match = Regex.run(@heredoc_re_a, header) ->
-        [_, dash, _quote, delim, op, target] = match
-        {:ok, dash == "-", delim, op, target}
+        [_, dash, quote_ch, delim, op, target] = match
+        {:ok, dash == "-", quote_ch != "", delim, op, target}
 
       match = Regex.run(@heredoc_re_b, header) ->
-        [_, op, target, dash, _quote, delim] = match
-        {:ok, dash == "-", delim, op, target}
+        [_, op, target, dash, quote_ch, delim] = match
+        {:ok, dash == "-", quote_ch != "", delim, op, target}
 
       true ->
         :fallback

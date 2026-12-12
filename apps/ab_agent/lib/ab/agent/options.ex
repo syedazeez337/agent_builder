@@ -155,11 +155,14 @@ defmodule AB.Agent.Options do
       adaptive_reasoning =
         Keyword.get(opts, :adaptive_reasoning, provider == :failover) == true
 
+      env_msg = [["system", environment_context(worktree, shell_backend)]]
+
       {:ok,
        %{
          "version" => 1,
          "base" =>
            system_msgs ++
+             env_msg ++
              repo_map_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
@@ -415,6 +418,40 @@ defmodule AB.Agent.Options do
 
   defp paths?(paths),
     do: is_list(paths) and length(paths) <= 8 and Enum.all?(paths, &text?(&1, 512))
+
+  defp environment_context(worktree, shell_backend) do
+    os_name =
+      case :os.type() do
+        {:win32, _} -> "Windows (native)"
+        {:unix, :darwin} -> "macOS"
+        {:unix, name} -> "Linux/#{name}"
+      end
+
+    shell_desc =
+      case {:os.type(), shell_backend} do
+        {{:win32, _}, :elish} ->
+          "elish (pure-Elixir builtins + AB.Process + persistent PowerShell)"
+
+        {{:win32, _}, backend} ->
+          "#{backend} (Windows native)"
+
+        {_, :elish} ->
+          "elish (pure-Elixir builtins + AB.Process + bash -lc)"
+
+        {_, backend} ->
+          "#{backend}"
+      end
+
+    """
+    <environment>
+    cwd: #{worktree}
+    os: #{os_name}
+    shell: #{shell_desc}
+    git_worktree: #{worktree}
+    </environment>
+    """
+    |> String.trim()
+  end
 
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)

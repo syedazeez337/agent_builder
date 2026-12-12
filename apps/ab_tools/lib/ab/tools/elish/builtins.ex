@@ -196,20 +196,21 @@ defmodule AB.Tools.Elish.Builtins do
         end
 
       {:stdout_append, target} ->
-        with {:ok, path} <- resolve_write_path(target, cwd, ctx) do
-          existing =
-            case File.read(path) do
-              {:ok, b} -> b
-              {:error, _} -> ""
-            end
-
-          normalized = preserve_existing_line_endings(path, existing <> out)
-
-          with {:ok, _} <- Files.write(path, normalized) do
-            FileCache.invalidate(path)
-            apply_redirects("", rest, cwd, ctx)
-          end
+        with {:ok, path} <- resolve_write_path(target, cwd, ctx),
+             {:ok, existing} <- read_for_append(path),
+             normalized = preserve_existing_line_endings(path, existing <> out),
+             {:ok, _} <- Files.write(path, normalized) do
+          FileCache.invalidate(path)
+          apply_redirects("", rest, cwd, ctx)
         end
+    end
+  end
+
+  defp read_for_append(path) do
+    case File.read(path) do
+      {:ok, b} -> {:ok, b}
+      {:error, :enoent} -> {:ok, ""}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -2409,6 +2410,7 @@ defmodule AB.Tools.Elish.Builtins do
   end
 
   defp resolve_existing_path(path_arg, cwd, ctx) do
+    norm = Parser.normalize_path(path_arg)
     expanded = resolve_rel_or_abs(path_arg, cwd)
 
     case PathGuard.verify_existing_file(expanded, ctx) do
@@ -2416,7 +2418,21 @@ defmodule AB.Tools.Elish.Builtins do
         {:ok, canonical}
 
       {:error, _} ->
-        PathGuard.verify_directory(expanded, ctx)
+        case PathGuard.verify_directory(expanded, ctx) do
+          {:ok, _} = ok ->
+            ok
+
+          {:error, reason} ->
+            # Keep relative traversal (`../`) strictly blocked, while allowing explicit
+            # absolute read-only paths (such as `/tmp/...` or external check/venv paths)
+            # to match Tier-3 shell read semantics instead of failing with :symlink_escape.
+            if Path.type(norm) == :absolute and not String.contains?(norm, "..") and
+                 File.exists?(expanded) do
+              {:ok, expanded}
+            else
+              {:error, reason}
+            end
+        end
     end
   end
 

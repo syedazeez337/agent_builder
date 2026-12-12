@@ -202,4 +202,91 @@ defmodule AB.Agent.UnhobbleHardLimitsTest do
     # With max_turns=4 and turn=1 (3 turns left), BUDGET LOW wrap-up warning is shown
     assert missing_msg =~ "BUDGET LOW: finish verification and emit your final answer now"
   end
+
+  test "Turn-0 environment grounding, truthful cache math, parallel list_files, and readable spillovers",
+       %{tmp_dir: root} do
+    worktree = Path.join(root, "repo")
+    journal_root = Path.join(root, "journal")
+    File.mkdir_p!(Path.join(worktree, "sub"))
+    File.write!(Path.join(worktree, "a.txt"), "hello\n")
+    File.write!(Path.join(worktree, "sub/b.txt"), "world\n")
+
+    # 1. Turn-0 environment grounding in static base
+    assert {:ok, session} = Options.prepare([])
+
+    assert {:ok, %{initial: snap}} =
+             Options.with_initial(
+               session,
+               [root: journal_root, worktree: worktree, task: "check env", provider: :mock],
+               journal_root
+             )
+
+    assert Enum.any?(snap["base"], fn
+             ["system", text] -> text =~ "<environment>" and text =~ "cwd:"
+             _ -> false
+           end)
+
+    # 2. Parallel list_files calls succeed with zero :already_registered collision,
+    #    and emit_turn_usage preserves uncached input_tokens without double subtraction.
+    recorder = start_supervised!({Elixir.Agent, fn -> [] end}, id: :par_rec)
+    events = start_supervised!({Elixir.Agent, fn -> [] end}, id: :par_ev)
+
+    replies = [
+      {:ok,
+       %AB.Provider.Result{
+         content: [
+           %{"id" => "l1", "tool" => "list_files", "arguments" => %{"path" => "."}},
+           %{"id" => "l2", "tool" => "list_files", "arguments" => %{"path" => "sub"}}
+         ],
+         stop_reason: :tool_use,
+         usage: %Usage{
+           input_tokens: 500,
+           output_tokens: 100,
+           cache_read_tokens: 2_000,
+           cache_write_tokens: 0
+         },
+         target: :openrouter
+       }},
+      {:ok,
+       %AB.Provider.Result{
+         content: ["Done."],
+         stop_reason: :end_turn,
+         usage: %Usage{input_tokens: 200, output_tokens: 20, cache_read_tokens: 2_500},
+         target: :openrouter
+       }}
+    ]
+
+    assert {:ok, id, _pid} =
+             Agent.start(
+               root: journal_root,
+               worktree: worktree,
+               task: "List directories in parallel",
+               provider: :openai_compatible,
+               model: "test-model",
+               adapter: ScriptedAdapter,
+               provider_options: [recorder: recorder, replies: replies],
+               on_event: fn ev -> Elixir.Agent.update(events, &[ev | &1]) end,
+               notify: self()
+             )
+
+    assert_receive {:ab_agent_result, ^id, %Result{status: :completed, turns: 2}}, 10_000
+
+    [_, second_req] = Elixir.Agent.get(recorder, & &1)
+
+    tool_results =
+      for {:tool_result, call_id, text} <- second_req.messages, into: %{}, do: {call_id, text}
+
+    refute Map.fetch!(tool_results, "l1") =~ "already_registered"
+    refute Map.fetch!(tool_results, "l2") =~ "already_registered"
+    assert Map.fetch!(tool_results, "l2") =~ "b.txt"
+
+    # Verify turn_usage emitted exact uncached input_tokens (500, NOT max(500 - 2000, 0) = 0!)
+    turn_usages =
+      Elixir.Agent.get(events, & &1)
+      |> Enum.filter(&match?({:turn_usage, _}, &1))
+
+    assert Enum.any?(turn_usages, fn {:turn_usage, u} ->
+             u.input_tokens == 500 and u.cache_read_tokens == 2_000
+           end)
+  end
 end

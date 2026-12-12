@@ -94,6 +94,56 @@ defmodule AB.Tools.ElishHeredocAndPwshTest do
     assert File.read!(crlf_file) == "updated\r\n"
   end
 
+  test "Parser falls back cleanly on globs, shell comments, and Windows backslashes" do
+    alias AB.Tools.Elish.Parser
+    assert Parser.parse("echo *.ex") == :fallback
+    assert Parser.parse("echo yes # comment") == :fallback
+    assert Parser.parse("cat C:\\temp\\file.txt") == :fallback
+    assert match?({:ok, {:chain, _}}, Parser.parse("echo hello"))
+  end
+
+  test "Native.Search directory regex matches ^ anchored lines beyond line 1", %{tmp_dir: root} do
+    worktree = Path.join(root, "wt")
+    File.mkdir_p!(worktree)
+    File.write!(Path.join(worktree, "sample.py"), "first line\ntarget_fn()\nlast line\n")
+
+    {:ok, role} =
+      Policy.role(:worker,
+        allowed_tools: ["search"],
+        allowed_effects: [:read],
+        path_scopes: [worktree]
+      )
+
+    {:ok, actor} = Policy.new_actor("search-actor", role)
+    {:ok, ctx} = Context.new(run_id: AB.Data.ID.new!(), actor: actor, worktree: worktree)
+    deadline = AB.Observe.Clock.monotonic_time(ctx.clock) + 10_000
+
+    assert {:ok, %{"matches" => matches}} =
+             AB.Tools.Native.Search.call(
+               %{"query" => "^target_fn", "path" => worktree, "fixed_string" => false},
+               ctx,
+               deadline
+             )
+
+    assert Enum.any?(matches, &(&1["line"] == 2 and &1["text"] =~ "target_fn"))
+  end
+
+  test "Elish Tier-3 shell fallback returns non-empty stdout across OSes", %{tmp_dir: root} do
+    worktree = Path.join(root, "wt")
+    File.mkdir_p!(worktree)
+    ctx = make_context(worktree)
+
+    # Command with subshell/variable syntax forces Tier-3 shell fallback on both Unix and Windows
+    cmd =
+      if match?({:win32, _}, :os.type()),
+        do: "$x = 'tier3_ok'; Write-Output $x",
+        else: "x=tier3_ok; echo $x"
+
+    assert {:ok, res} = Elish.run(cmd, worktree, ctx)
+    assert res["exit_code"] == 0
+    assert res["output"] =~ "tier3_ok"
+  end
+
   if match?({:win32, _}, :os.type()) do
     test "PwshSession handles explicit `exit N` cleanly and transparently restarts on next call",
          %{

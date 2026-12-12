@@ -102,13 +102,13 @@ defmodule AB.Factory.Config do
             worker_profile = [
               provider: :openai_compatible,
               model: worker_model,
-              endpoint: base_endpoint
+              provider_options: [endpoint: base_endpoint]
             ]
 
             reviewer_profile = [
               provider: :openai_compatible,
               model: review_model,
-              endpoint: base_endpoint
+              provider_options: [endpoint: base_endpoint]
             ]
 
             {:ok, worker_profile, reviewer_profile, [worker_model, review_model, base_endpoint]}
