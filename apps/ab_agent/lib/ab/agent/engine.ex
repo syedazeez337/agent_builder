@@ -262,7 +262,11 @@ defmodule AB.Agent.Engine do
           model: snapshot["model"],
           messages: messages(snapshot, kind),
           tools: tools,
-          max_tokens: min(max_output, snapshot["limits"]["max_tokens"] - snapshot["tokens"]),
+          max_tokens:
+            case snapshot["limits"]["max_tokens"] do
+              cap when is_integer(cap) -> min(max_output, max(cap - snapshot["tokens"], 1))
+              _ -> max_output
+            end,
           reasoning_effort: reasoning_effort
         }
 

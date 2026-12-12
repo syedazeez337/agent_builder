@@ -124,5 +124,9 @@ defmodule AB.Agent.DiagnosticsTest do
     assert prepared.initial["limits"]["context_tokens"] == 1_048_576
     assert prepared.initial["auto_compact"] == true
     assert prepared.initial["completion"]["enabled"] == true
+
+    # Exercise a full mock run with uncapped budgets to prove Engine never does nil arithmetic.
+    assert {:ok, id, _pid} = AB.Agent.start(Keyword.put(opts, :notify, self()))
+    assert_receive {:ab_agent_result, ^id, %AB.Agent.Result{status: :completed}}, 5_000
   end
 end
