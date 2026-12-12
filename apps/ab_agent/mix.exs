@@ -14,6 +14,7 @@ defmodule AB.Agent.MixProject do
       deps: [
         {:ab_data, in_umbrella: true},
         {:ab_journal, in_umbrella: true},
+        {:ab_mcp, in_umbrella: true},
         {:ab_observe, in_umbrella: true},
         {:ab_platform, in_umbrella: true},
         {:ab_provider, in_umbrella: true},

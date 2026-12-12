@@ -69,7 +69,7 @@ defmodule AB.Process do
     with {:ok, options} <- options(opts),
          {:ok, spec} <- Transport.encode(launch, @stdin_limit, options),
          {:ok, session} <- Guardian.session() do
-      admit(self(), session, spec, options)
+      admit(self(), session, spec, Map.put(options, :launch, launch))
     end
   catch
     :exit, _reason -> {:error, :unavailable}

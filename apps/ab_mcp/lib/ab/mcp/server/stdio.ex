@@ -26,7 +26,7 @@ defmodule AB.MCP.Server.Stdio do
         :error -> Handler.new!(opts)
       end
 
-    read_line = Keyword.get(opts, :read_line, fn -> IO.read(:stdio, :line) end)
+    read_line = Keyword.get(opts, :read_line, fn -> IO.binread(:stdio, :line) end)
     write_line = Keyword.get(opts, :write_line, fn line -> IO.binwrite(:stdio, line) end)
 
     loop(handler, read_line, write_line)

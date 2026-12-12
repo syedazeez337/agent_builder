@@ -120,6 +120,9 @@ if (-not (Get-Variable -Name jobApi -Scope Script -ErrorAction SilentlyContinue)
 if (-not (Get-Variable -Name activeLaunchJob -Scope Script -ErrorAction SilentlyContinue)) {
     $script:activeLaunchJob = [IntPtr]::Zero
 }
+if (-not (Get-Variable -Name childJob -Scope Script -ErrorAction SilentlyContinue)) {
+    $script:childJob = [IntPtr]::Zero
+}
 
 function Get-Sha256Hex([string]$value) {
     $hash = [Security.Cryptography.SHA256]::Create()
@@ -146,9 +149,15 @@ function Get-ExpectedCommandLine([string]$fileName, [AllowEmptyString()][string]
 function Get-JobApi {
     if ($script:jobApi) { return $script:jobApi }
     $asmName = [Reflection.AssemblyName]::new('ABProcessJobApi')
-    $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
-        $asmName, [Reflection.Emit.AssemblyBuilderAccess]::Run
-    )
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $asm = [Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly(
+            $asmName, [Reflection.Emit.AssemblyBuilderAccess]::Run
+        )
+    } else {
+        $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly(
+            $asmName, [Reflection.Emit.AssemblyBuilderAccess]::Run
+        )
+    }
     $mod = $asm.DefineDynamicModule('ABProcessJobApi')
     $tb = $mod.DefineType(
         'ABProcessNativeJob', [Reflection.TypeAttributes]'Public, Abstract, Sealed'
@@ -162,6 +171,7 @@ function Get-JobApi {
         @('SetInformationJobObject', [bool], [Type[]]@([IntPtr], [int], [IntPtr], [uint32])),
         @('QueryInformationJobObject', [bool], [Type[]]@([IntPtr], [int], [IntPtr], [uint32], [IntPtr])),
         @('AssignProcessToJobObject', [bool], [Type[]]@([IntPtr], [IntPtr])),
+        @('TerminateJobObject', [bool], [Type[]]@([IntPtr], [uint32])),
         @('CloseHandle', [bool], [Type[]]@([IntPtr]))
     )
     foreach ($def in $defs) {
@@ -244,6 +254,56 @@ function Release-LaunchJob([IntPtr]$jobHandle) {
     $api = Get-JobApi
     if (!(Set-JobLimits $jobHandle 0)) { throw 'SetInformationJobObject clear failed' }
     [void]$api::CloseHandle($jobHandle)
+}
+
+function Enter-ChildJob($child) {
+    # Assign only the target child to a nested KILL_ON_JOB_CLOSE Job Object so
+    # cancellation can call TerminateJobObject (<10ms kernel tree kill) without
+    # killing this worker process before it writes .done (#150).
+    $api = Get-JobApi
+    $jobHandle = $api::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+    if ($jobHandle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+    try {
+        if (!(Set-JobLimits $jobHandle 0x2000)) {
+            [void]$api::CloseHandle($jobHandle)
+            return [IntPtr]::Zero
+        }
+        if (!$api::AssignProcessToJobObject($jobHandle, $child.Handle)) {
+            [void]$api::CloseHandle($jobHandle)
+            return [IntPtr]::Zero
+        }
+        return $jobHandle
+    } catch {
+        [void]$api::CloseHandle($jobHandle)
+        return [IntPtr]::Zero
+    }
+}
+
+function Release-ChildJob([IntPtr]$jobHandle) {
+    if ($jobHandle -eq [IntPtr]::Zero) { return }
+    $api = Get-JobApi
+    try { [void](Set-JobLimits $jobHandle 0) } catch {}
+    [void]$api::CloseHandle($jobHandle)
+}
+
+function Stop-ChildJob([IntPtr]$jobHandle, $child, [int]$waitMs = 500) {
+    if ($jobHandle -eq [IntPtr]::Zero) { return $false }
+    $api = Get-JobApi
+    try {
+        if (!$api::TerminateJobObject($jobHandle, 1)) { return $false }
+        if ($child -and !$child.HasExited) {
+            [void]$child.WaitForExit($waitMs)
+        }
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($deadline.ElapsedMilliseconds -lt $waitMs) {
+            $active = Get-JobActiveProcesses $jobHandle
+            if ($active -eq 0) { return $true }
+            Start-Sleep -Milliseconds 10
+        }
+        return (Get-JobActiveProcesses $jobHandle) -eq 0
+    } catch {
+        return $false
+    }
 }
 
 function Get-JobActiveProcesses([IntPtr]$jobHandle) {
@@ -437,7 +497,8 @@ function Test-DeadPreChildLease($record, [string]$leasePath) {
     $leaf = [IO.Path]::GetFileName($leasePath)
     if ($leaf -cnotmatch '^r-([0-9a-f]{32})$') { return $false }
     $jobId = $Matches[1]
-    if ($record[2].IndexOf($jobId, [StringComparison]::Ordinal) -lt 0) { return $false }
+    if ($record[2].IndexOf($jobId, [StringComparison]::Ordinal) -lt 0 -and
+        $record[2] -cnotmatch 'warm_worker [0-9a-f]{32}') { return $false }
     return Test-HelperDead $record
 }
 
@@ -944,6 +1005,38 @@ function Start-Worker {
     $lease = $env:AB_PROCESS_LEASE
     Remove-Item Env:AB_PROCESS_PORT, Env:AB_PROCESS_TOKEN, Env:AB_PROCESS_LEASE -ErrorAction SilentlyContinue
     $control = [Console]::OpenStandardInput()
+    Start-WorkerBody $control $port $token $lease
+}
+
+function Start-WarmWorker {
+    # Pre-emit P/Invoke bindings while idle in the pool so checkout skips
+    # PowerShell startup, script parsing, and Reflection.Emit (#153).
+    [void](Get-JobApi)
+    $control = [Console]::OpenStandardInput()
+    [Console]::Write("WARM`n")
+    $buf = [IO.MemoryStream]::new()
+    try {
+        while ($true) {
+            $b = $control.ReadByte()
+            if ($b -lt 0) { return }
+            if ($b -eq 10) { break }
+            if ($buf.Length -ge 8192) { exit 125 }
+            $buf.WriteByte([byte]$b)
+        }
+        $line = $utf8.GetString($buf.ToArray()).TrimEnd("`r")
+    } finally {
+        $buf.Dispose()
+    }
+    if ($line -cnotmatch '^ASSIGN ([1-9][0-9]{0,4}) ([0-9a-f]{32}) (.+)$') {
+        return
+    }
+    $port = [int]$Matches[1]
+    $token = $Matches[2]
+    $lease = $Matches[3]
+    Start-WorkerBody $control $port $token $lease
+}
+
+function Start-WorkerBody($control, [int]$port, [string]$token, [string]$lease) {
     $controlRead = $control.ReadAsync([byte[]]::new(1), 0, 1)
     $client = Connect-Channel $port
     $inputNetwork = $client.GetStream()
@@ -1039,9 +1132,11 @@ function Start-Worker {
         $script:activeLaunchJob = [IntPtr]::Zero
         throw
     }
+    $script:childJob = [IntPtr]::Zero
     try {
         [void]$child.StartTime
         [void]$child.Handle
+        $script:childJob = Enter-ChildJob $child
         Write-ChildRecord $lease $child $start.FileName $start.Arguments
         [Console]::Write("INPUT`n")
         Pump-Child $child $client $inputStream $network $controlRead $lease
@@ -1057,7 +1152,13 @@ function Start-Worker {
         }
     } finally {
         try {
-            if (!$child.HasExited) { [void](Stop-Tree $child.Id) }
+            if ($script:childJob -ne [IntPtr]::Zero) {
+                if (!$child.HasExited) { [void](Stop-ChildJob $script:childJob $child 500) }
+                Release-ChildJob $script:childJob
+                $script:childJob = [IntPtr]::Zero
+            } elseif (!$child.HasExited) {
+                [void](Stop-Tree $child.Id)
+            }
         } finally {
             $outputClient.Dispose()
             $client.Dispose()
@@ -1067,6 +1168,11 @@ function Start-Worker {
 }
 
 function Stop-OwnedChild($child) {
+    if ($script:childJob -ne [IntPtr]::Zero) {
+        if (Stop-ChildJob $script:childJob $child 500) {
+            return $true
+        }
+    }
     $budget = [Diagnostics.Stopwatch]::StartNew()
     $budgetMs = 4500
     if (!$child.HasExited) { [void](Stop-Tree $child.Id 3000) }
@@ -1187,6 +1293,7 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
                 if (!(Stop-RemainingChildren $child)) { exit 125 }
             }
             $swept = $true
+            $postExitClock = [Diagnostics.Stopwatch]::StartNew()
         }
         if ($write -and $write.IsCompleted) {
             [void]$write.GetAwaiter().GetResult()
@@ -1205,7 +1312,15 @@ function Invoke-Pump($child, $client, $stdin, $pipe, $inputStream, $network, $co
                 $write = $network.WriteAsync($buffers[$i], 0, $count)
                 $written = $i
                 $prefer = 1 - $i
+                if ($postExitClock) { $postExitClock.Restart() }
             }
+        }
+        # Pipe-hang guard (#153): once the target and all job descendants have exited,
+        # break if an escaped/detached process holds stdout/stderr open with no data
+        # for 250ms, preventing multi-minute hangs while draining all buffered output.
+        if ($swept -and !$write -and $postExitClock -and $postExitClock.ElapsedMilliseconds -ge 250 -and ($reads[0] -or $reads[1])) {
+            $reads[0] = $null
+            $reads[1] = $null
         }
         $outputActive = !$swept -or $reads[0] -or $reads[1] -or $write
         if (!$outputActive -and (Test-PendingAck $pump)) {
@@ -1247,6 +1362,7 @@ try {
         switch ($Mode) {
             'guardian' { Start-Guardian }
             'worker' { Start-Worker }
+            'warm_worker' { Start-WarmWorker }
             default { exit 125 }
         }
     } finally {

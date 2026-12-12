@@ -23,7 +23,7 @@ defmodule AB.Tools.Native.Shell do
   alias AB.Observe.Clock
   alias AB.Platform.Executable
   alias AB.Tools.{Context, Redact}
-  alias AB.Tools.Native.PathGuard
+  alias AB.Tools.Native.{Digest, PathGuard}
 
   @default_max_output_bytes 64 * 1024
   @max_output_bytes_limit 256 * 1024
@@ -136,7 +136,7 @@ defmodule AB.Tools.Native.Shell do
         },
         "output_mode" => %{
           "type" => "string",
-          "enum" => ["head", "tail", "head_tail"]
+          "enum" => ["head", "tail", "head_tail", "digest"]
         },
         "filter" => %{
           "type" => "string",
@@ -146,6 +146,24 @@ defmodule AB.Tools.Native.Shell do
         "then" => %{
           "type" => "array",
           "maxItems" => 7,
+          "items" => %{
+            "type" => "object",
+            "required" => ["command"],
+            "additionalProperties" => false,
+            "properties" => %{
+              "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 512},
+              "args" => %{
+                "type" => "array",
+                "items" => %{"type" => "string", "maxLength" => 16_384},
+                "maxItems" => 256
+              },
+              "stdin" => %{"type" => "string", "maxLength" => 65_536}
+            }
+          }
+        },
+        "batch" => %{
+          "type" => "array",
+          "maxItems" => 8,
           "items" => %{
             "type" => "object",
             "required" => ["command"],
@@ -198,17 +216,35 @@ defmodule AB.Tools.Native.Shell do
     output_mode = Map.get(input, "output_mode", "head_tail")
     filter = Map.get(input, "filter")
     follow_ups = Map.get(input, "then", [])
+    batch_items = Map.get(input, "batch", [])
 
     primary_step = %{"command" => command, "args" => args, "stdin" => stdin}
-    steps = [primary_step | follow_ups]
+
+    steps =
+      if batch_items != [], do: [primary_step | batch_items], else: [primary_step | follow_ups]
 
     with {:ok, canonical_cwd} <- PathGuard.verify_directory(raw_cwd, context),
          {:ok, env_list} <- validate_env(raw_env, context),
          {:ok, prepared_steps} <- prepare_steps(steps, env_list, filter, context),
          {:ok, effective_timeout, per_command_timeout?} <-
            compute_timeout(context.clock, deadline, requested_timeout) do
-      case prepared_steps do
-        [{_cmd, launch}] ->
+      cond do
+        batch_items != [] ->
+          run_batch(
+            prepared_steps,
+            canonical_cwd,
+            effective_timeout,
+            per_command_timeout?,
+            max_output_bytes,
+            output_mode,
+            filter,
+            context,
+            deadline
+          )
+
+        length(prepared_steps) == 1 ->
+          [{_cmd, launch}] = prepared_steps
+
           run_process(
             launch,
             canonical_cwd,
@@ -221,9 +257,9 @@ defmodule AB.Tools.Native.Shell do
             deadline
           )
 
-        many ->
+        true ->
           run_chain(
-            many,
+            prepared_steps,
             canonical_cwd,
             effective_timeout,
             per_command_timeout?,
@@ -315,6 +351,102 @@ defmodule AB.Tools.Native.Shell do
         end
       end)
     end
+  end
+
+  defp run_batch(
+         steps,
+         cwd,
+         timeout_ms,
+         per_command_timeout?,
+         max_output_bytes,
+         output_mode,
+         filter,
+         context,
+         run_deadline
+       ) do
+    per_item_bytes = max(div(max_output_bytes, max(length(steps), 1)), 256)
+
+    results =
+      steps
+      |> Task.async_stream(
+        fn {cmd, launch} ->
+          res =
+            run_process(
+              launch,
+              cwd,
+              timeout_ms,
+              per_command_timeout?,
+              per_item_bytes,
+              output_mode,
+              filter,
+              context,
+              run_deadline
+            )
+
+          {cmd, res}
+        end,
+        max_concurrency: min(length(steps), 8),
+        ordered: true,
+        timeout: timeout_ms + @cleanup_confirm_ms + 2_000,
+        on_timeout: :kill_task
+      )
+      |> Enum.map(fn
+        {:ok, {cmd, {:ok, map}}} ->
+          %{
+            "command" => cmd,
+            "exit_code" => map["exit_code"],
+            "output" => map["output"],
+            "truncated" => map["truncated"]
+          }
+
+        {:ok, {cmd, {:error, reason}}} ->
+          %{
+            "command" => cmd,
+            "exit_code" => -1,
+            "error" => inspect(reason),
+            "output" => "",
+            "truncated" => false
+          }
+
+        {:exit, _reason} ->
+          %{
+            "command" => "unknown",
+            "exit_code" => -1,
+            "error" => "timeout",
+            "output" => "",
+            "truncated" => false
+          }
+      end)
+
+    worst_exit =
+      Enum.find_value(results, 0, fn
+        %{"exit_code" => code} when code != 0 -> code
+        _ -> nil
+      end)
+
+    combined =
+      results
+      |> Enum.map(fn r -> format_chain_step(r["command"], r["exit_code"], r["output"]) end)
+      |> Enum.join("\n")
+
+    {final_out, truncated?} =
+      slice_output(
+        combined,
+        max_output_bytes,
+        output_mode,
+        byte_size(combined) > max_output_bytes
+      )
+
+    {:ok,
+     %{
+       "exit_code" => worst_exit,
+       "output" => final_out,
+       "truncated" => truncated?,
+       "bytes_read" => byte_size(combined),
+       "bytes_returned" => byte_size(final_out),
+       "cwd" => cwd,
+       "batch_results" => results
+     }}
   end
 
   defp run_chain(
@@ -548,22 +680,29 @@ defmodule AB.Tools.Native.Shell do
   defp compute_timeout(clock, deadline, requested_timeout) do
     remaining = deadline - Clock.monotonic_time(clock, :millisecond)
 
+    margin =
+      if remaining > 5_000, do: min(@cleanup_confirm_ms, max(5_000, div(remaining, 4))), else: 0
+
+    safe_budget = max(remaining - margin, 100)
+
     cond do
       remaining <= 0 ->
         {:error, :timeout}
 
-      is_integer(requested_timeout) and requested_timeout < remaining ->
+      is_integer(requested_timeout) and requested_timeout <= safe_budget and margin > 0 ->
         {:ok, requested_timeout, true}
 
+      is_integer(requested_timeout) and margin > 0 ->
+        {:ok, safe_budget, true}
+
       is_integer(requested_timeout) ->
-        {:ok, min(remaining, requested_timeout), false}
+        {:ok, min(remaining + 500, requested_timeout), false}
+
+      margin > 0 ->
+        {:ok, min(@default_command_timeout_ms, safe_budget), true}
 
       true ->
-        if remaining > 5_000 do
-          {:ok, min(@default_command_timeout_ms, remaining - 5_000), true}
-        else
-          {:ok, min(remaining, @max_timeout_ms), false}
-        end
+        {:ok, min(remaining, @max_timeout_ms), false}
     end
   end
 
@@ -776,6 +915,21 @@ defmodule AB.Tools.Native.Shell do
         {:error, :spawn_failed} ->
           {:error, :spawn_failed}
 
+        {:error, reason}
+        when reason in [
+               :registration_failed,
+               :setup_timeout,
+               :helper_unavailable,
+               :admission_timeout,
+               :not_launched,
+               :guardian_unavailable,
+               :overloaded
+             ] ->
+          # Pre-launch zero-effect errors occur before the target child is
+          # spawned, so they are safe to report as recoverable start failures
+          # rather than :unknown_effect (#150).
+          {:error, {:process_start_failed, reason}}
+
         {:error, reason} ->
           {:error, {:unknown_effect, reason}}
       end
@@ -908,6 +1062,10 @@ defmodule AB.Tools.Native.Shell do
     |> String.split("\n")
     |> Enum.filter(&String.contains?(String.downcase(&1), needle))
     |> Enum.join("\n")
+  end
+
+  defp slice_output(binary, max_bytes, "digest", _truncated?) do
+    Digest.condense(binary, max_bytes)
   end
 
   defp slice_output(binary, max_bytes, _mode, truncated?) when byte_size(binary) <= max_bytes do

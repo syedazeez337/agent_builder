@@ -10,6 +10,10 @@ defmodule AB.Tools.Native.SearchTest do
   alias AB.Tools.Testing.MemoryJournal
 
   setup do
+    prev_backend = Application.get_env(:ab_tools, :search_backend, :beam)
+    Application.put_env(:ab_tools, :search_backend, :git)
+    on_exit(fn -> Application.put_env(:ab_tools, :search_backend, prev_backend) end)
+
     registry = start_supervised!({Registry, max_tools: 16})
     :ok = Native.register_all(registry)
 

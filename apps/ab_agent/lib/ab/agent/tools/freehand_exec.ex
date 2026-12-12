@@ -1,21 +1,32 @@
 defmodule AB.Agent.Tools.FreehandExec do
   @moduledoc """
-  Cross-platform single-command shell tool for `mode: :freehand`.
+  Cross-platform first-class shell tool (`bash`) powered by `AB.Tools.Elish`.
 
-  Resolves `bash` (or `sh`) on Unix and `pwsh` (or `powershell`) on Windows, then
-  delegates execution to `AB.Tools.Native.Shell` so every command inherits
-  `AB.Process` supervision, `env_mode: :clean`, credential rejection, secret
-  redaction, bounded output, and guaranteed process-group reaping.
+  Supports three selectable backends via `context.metadata[:shell_backend]` (or
+  application env `:ab_agent, :shell_backend`):
+
+    * `:elish` (default, first-class across Windows, macOS, and Linux): runs
+      directly in-process through `AB.Tools.Elish.run/4` (pure-BEAM builtins and
+      pipelines -> direct OTP `Port.open` -> persistent `AB.Tools.PwshSession`
+      on Windows or `bash`/`sh` on Unix).
+    * `:elish_mcp` (MCP option): routes commands over stdio MCP to the `"elish"`
+      server attached to `context.metadata[:mcp_bridge]` (falling back cleanly to
+      in-process `:elish` if no bridge is attached).
+    * `:fastsh` (optional external binary when requested): routes commands over
+      stdio MCP to the `"fastsh"` server attached to `context.metadata[:mcp_bridge]`
+      (falling back cleanly to in-process `:elish` if `fastsh` is unavailable).
   """
 
   @behaviour AB.Tools.Tool
 
-  alias AB.Platform.Executable
-  alias AB.Tools.Context
-  alias AB.Tools.Native.Shell
+  alias AB.Agent.MCPBridge
+  alias AB.Tools.{Context, Elish, Redact}
 
   @default_timeout_s 120
   @max_timeout_s 86_400
+  @max_output_bytes 65_536
+
+  @type backend :: :elish | :elish_mcp | :fastsh
 
   @doc "Returns the registered tool name (`\"bash\"`)."
   @spec name() :: String.t()
@@ -26,7 +37,7 @@ defmodule AB.Agent.Tools.FreehandExec do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Run a command in the worktree (bash -lc on Unix, PowerShell on Windows). " <>
+    "Run a command in the worktree (powered by elish across Windows, macOS, and Linux). " <>
       "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default."
   end
 
@@ -61,69 +72,110 @@ defmodule AB.Agent.Tools.FreehandExec do
   @impl AB.Tools.Tool
   def untrusted_output?, do: true
 
-  @doc "Executes `command` in `context.worktree` via `AB.Tools.Native.Shell`."
+  @doc "Returns the active shell backend for `context` (`:elish`, `:elish_mcp`, or `:fastsh`)."
+  @spec backend(Context.t()) :: backend()
+  def backend(%Context{metadata: metadata}) when is_map(metadata) do
+    case Map.get(metadata, :shell_backend) || Map.get(metadata, "shell_backend") ||
+           Application.get_env(:ab_agent, :shell_backend, :elish) do
+      b when b in [:elish, :elish_mcp, :fastsh] -> b
+      "elish" -> :elish
+      "elish_mcp" -> :elish_mcp
+      "fastsh" -> :fastsh
+      _ -> :elish
+    end
+  end
+
+  @doc "Executes `command` in `context.worktree` using the selected backend (first-class `:elish` by default)."
   @spec call(map(), Context.t(), AB.Tools.Tool.deadline_ms()) :: AB.Tools.Tool.call_result()
   @impl AB.Tools.Tool
   def call(input, %Context{} = context, deadline) do
     command = Map.fetch!(input, "command")
     timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
 
-    with {:ok, program, args} <- resolve_shell(command) do
-      Shell.call(
-        %{
-          "command" => program,
-          "args" => args,
+    case {backend(context), mcp_bridge(context)} do
+      {:elish_mcp, bridge} when not is_nil(bridge) ->
+        call_via_mcp(bridge, "elish", command, timeout_ms, context, deadline)
+
+      {:fastsh, bridge} when not is_nil(bridge) ->
+        call_via_mcp(bridge, "fastsh", command, timeout_ms, context, deadline)
+
+      _ ->
+        call_in_process_elish(command, timeout_ms, context, deadline)
+    end
+  end
+
+  defp call_in_process_elish(command, timeout_ms, %Context{} = context, deadline) do
+    case Elish.run(command, context.worktree, context,
+           timeout_ms: timeout_ms,
+           deadline: deadline,
+           max_output_bytes: @max_output_bytes,
+           session_key: {context.worktree, context.actor}
+         ) do
+      {:ok, res} ->
+        {:ok, Map.delete(res, "tier")}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp call_via_mcp(bridge, server_name, command, timeout_ms, %Context{} = context, deadline) do
+    cond do
+      String.contains?(command, <<0>>) ->
+        {:error, :invalid_argv}
+
+      Redact.redact_string(command, context) != command ->
+        {:error, :credential_in_input}
+
+      true ->
+        args = %{
+          "cmd" => command,
           "cwd" => context.worktree,
           "timeout_ms" => timeout_ms,
-          "max_output_bytes" => 65_536,
-          "output_mode" => "head_tail"
-        },
-        context,
-        deadline
-      )
-    end
-  end
+          "max_output_bytes" => @max_output_bytes
+        }
 
-  defp resolve_shell(command) do
-    case System.get_env("AB_DOCKER_CONTAINER") do
-      container when is_binary(container) and container != "" ->
-        workdir = System.get_env("AB_DOCKER_WORKDIR") || "/app"
+        case MCPBridge.call_tool(bridge, server_name, "run", args, context, deadline) do
+          {:ok, %{"is_error" => true, "content" => text}} ->
+            {:ok,
+             %{
+               "exit_code" => 1,
+               "output" => text,
+               "truncated" => false,
+               "bytes_read" => byte_size(text),
+               "bytes_returned" => byte_size(text),
+               "cwd" => context.worktree
+             }}
 
-        with {:ok, exe} <- resolve_first(["docker"]) do
-          {:ok, exe, ["exec", "-w", workdir, container, "bash", "-lc", command]}
-        end
+          {:ok, %{"content" => text}} ->
+            {exit_code, cleaned} = extract_mcp_exit_code(text)
 
-      _ ->
-        resolve_local_shell(command)
-    end
-  end
+            {:ok,
+             %{
+               "exit_code" => exit_code,
+               "output" => cleaned,
+               "truncated" => false,
+               "bytes_read" => byte_size(cleaned),
+               "bytes_returned" => byte_size(cleaned),
+               "cwd" => context.worktree
+             }}
 
-  defp resolve_local_shell(command) do
-    case :os.type() do
-      {:win32, _} ->
-        case resolve_first(["pwsh", "powershell"]) do
-          {:ok, exe} -> {:ok, exe, ["-NoProfile", "-NonInteractive", "-Command", command]}
-          error -> error
-        end
-
-      _ ->
-        case resolve_first(["bash", "sh"]) do
-          {:ok, exe} ->
-            flag = if exe == "bash", do: "-lc", else: "-c"
-            {:ok, exe, [flag, command]}
-
-          error ->
-            error
+          {:error, _} = err ->
+            err
         end
     end
   end
 
-  defp resolve_first([]), do: {:error, :shell_not_found}
-
-  defp resolve_first([name | rest]) do
-    case Executable.resolve(name) do
-      {:ok, _resolved} -> {:ok, name}
-      {:error, _} -> resolve_first(rest)
+  defp extract_mcp_exit_code(text) when is_binary(text) do
+    case Regex.run(~r/\A(.*)\n\[exit (\d+)\]\z/s, text) do
+      [_, body, code] -> {String.to_integer(code), body}
+      _ -> {0, text}
     end
+  end
+
+  defp extract_mcp_exit_code(other), do: {0, inspect(other)}
+
+  defp mcp_bridge(%Context{metadata: metadata}) when is_map(metadata) do
+    Map.get(metadata, :mcp_bridge) || Map.get(metadata, "mcp_bridge")
   end
 end

@@ -888,7 +888,7 @@ defmodule AB.Agent.Engine do
       nudge = if ok?, do: nil, else: Cascade.loop_nudge(recent, call["tool"], call["arguments"])
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
-        recover_tool(store, snapshot, projection, result, call, runtime.clock, nudge)
+        recover_tool(store, snapshot, projection, result, call, runtime.clock, deadline, nudge)
       end
     else
       false -> save(store, finish(snapshot, :deadline))
@@ -896,7 +896,7 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp recover_tool(store, snapshot, %{intent: nil}, result, call, clock, nudge) do
+  defp recover_tool(store, snapshot, %{intent: nil}, result, call, clock, _deadline, nudge) do
     case result do
       {:error, {:journal_error, _}} ->
         {:error, :journal_unavailable}
@@ -922,6 +922,7 @@ defmodule AB.Agent.Engine do
          {:ok, %AB.Tools.Result{output: output}},
          call,
          clock,
+         _deadline,
          _nudge
        ) do
     text = format_live_output(output, spillover_opts(store, call["id"]))
@@ -939,6 +940,7 @@ defmodule AB.Agent.Engine do
          {:error, {:tool_failed, err, _}},
          call,
          clock,
+         _deadline,
          nudge
        ) do
     extra_hint = maybe_nearest_edit_snippet(err, call, snapshot["worktree"])
@@ -949,22 +951,28 @@ defmodule AB.Agent.Engine do
     |> then(&save(store, &1))
   end
 
-  defp recover_tool(store, snapshot, projection, result, call, clock, nudge) do
-    if MapSet.member?(@read_only_tool_names, call["tool"]) and recoverable_read_error?(result) do
-      _ = Store.hold_pending(store)
+  defp recover_tool(store, snapshot, projection, result, call, clock, deadline, nudge) do
+    cond do
+      MapSet.member?(@read_only_tool_names, call["tool"]) and recoverable_read_error?(result) ->
+        _ = Store.hold_pending(store)
 
-      snapshot
-      |> add_tool_result(format_read_interruption(call["tool"], result) <> (nudge || ""), clock)
-      |> maybe_write_transcript_end_of_batch(store)
-      |> then(&save(store, &1))
-    else
-      snapshot =
-        case hold_detail(call, result) do
-          nil -> snapshot
-          detail -> Map.put(snapshot, "hold_detail", detail)
-        end
+        snapshot
+        |> add_tool_result(format_read_interruption(call["tool"], result) <> (nudge || ""), clock)
+        |> maybe_write_transcript_end_of_batch(store)
+        |> then(&save(store, &1))
 
-      restore(store, snapshot, projection, false)
+      Clock.remaining(clock, deadline) == 0 ->
+        # Wall-clock run deadline expired while executing the tool (#150).
+        save(store, finish(snapshot, :deadline))
+
+      true ->
+        snapshot =
+          case hold_detail(call, result) do
+            nil -> snapshot
+            detail -> Map.put(snapshot, "hold_detail", detail)
+          end
+
+        restore(store, snapshot, projection, false)
     end
   end
 
@@ -1475,7 +1483,10 @@ defmodule AB.Agent.Engine do
              actor: actor,
              worktree: path,
              clock: runtime.clock,
-             metadata: %{agent_owner: self()}
+             metadata: %{
+               agent_owner: self(),
+               shell_backend: snapshot["shell_backend"] || "elish"
+             }
            ) do
       {:ok, context}
     end

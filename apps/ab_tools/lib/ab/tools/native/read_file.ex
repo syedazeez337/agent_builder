@@ -79,8 +79,7 @@ defmodule AB.Tools.Native.ReadFile do
          {:ok, canonical, stat} <- PathGuard.verify_existing_file(path, context),
          :ok <- check_size(stat.size, max_bytes),
          {:ok, bytes} <- AB.Tools.FileCache.read_bounded(canonical, max_bytes),
-         :ok <- ensure_text(bytes),
-         redacted = Lines.redact_preserving_lines(bytes, context),
+         {:ok, redacted} <- AB.Tools.FileCache.read_redacted_text(canonical, max_bytes, context),
          {:ok, slice} <- Lines.slice(redacted, start_line, end_line) do
       {:ok,
        %{
@@ -115,8 +114,4 @@ defmodule AB.Tools.Native.ReadFile do
 
   defp check_size(size, max_bytes) when size <= max_bytes, do: :ok
   defp check_size(_size, _max_bytes), do: {:error, :file_too_large}
-
-  defp ensure_text(bytes) do
-    if Lines.text_file?(bytes), do: :ok, else: {:error, :binary_file}
-  end
 end

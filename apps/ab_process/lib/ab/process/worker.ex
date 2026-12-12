@@ -3,7 +3,8 @@ defmodule AB.Process.Worker do
   @behaviour :gen_statem
   require Logger
 
-  alias AB.Process.{Admissions, Framer, Guardian, Transport}
+  alias AB.Platform.Executable.Launch
+  alias AB.Process.{Admissions, Framer, Guardian, Transport, WarmPool, WinDaemon}
 
   @setup_timeout 14_000
   @cleanup_timeout 8_000
@@ -74,6 +75,8 @@ defmodule AB.Process.Worker do
       not_launched: false,
       accepts_input: false,
       armed: false,
+      daemon_mode: false,
+      daemon_stdin_waiter: nil,
       task: nil,
       waiter: nil,
       events: [],
@@ -154,12 +157,18 @@ defmodule AB.Process.Worker do
   def handle_event(:internal, :open, :starting, data) do
     :telemetry.execute([:ab, :process, :start], %{count: 1}, %{job_id: data.id})
 
-    with :ok <- Guardian.track_worker(data.id, self(), data.guardian),
-         {:ok, listener} <- Transport.listen() do
-      start_helper(%{data | listener: listener})
-    else
-      {:error, :guardian_unavailable} -> finish(data, {:error, :guardian_unavailable})
-      {:error, _} -> finish(data, {:error, :transport_failed})
+    case maybe_start_via_win_daemon(data) do
+      {:ok, next_data} ->
+        progress(:running, next_data)
+
+      :fallback ->
+        with :ok <- Guardian.track_worker(data.id, self(), data.guardian),
+             {:ok, listener} <- Transport.listen() do
+          start_helper(%{data | listener: listener})
+        else
+          {:error, :guardian_unavailable} -> finish(data, {:error, :guardian_unavailable})
+          {:error, _} -> finish(data, {:error, :transport_failed})
+        end
     end
   end
 
@@ -326,6 +335,134 @@ defmodule AB.Process.Worker do
       when phase in [:starting, :running, :stopping],
       do: progress(phase, %{data | port_exit: true})
 
+  def handle_event(
+        :info,
+        {:win_daemon, id, :input_ready},
+        :running,
+        %{id: id, daemon_mode: true} = data
+      ) do
+    initial = data.opts.launch.stdin
+
+    if initial != "" do
+      _ = WinDaemon.write_stdin(id, initial)
+      if data.stdin == :close, do: WinDaemon.close_stdin(id)
+    end
+
+    progress(:running, %{data | accepts_input: true, spec: nil}, [{{:timeout, :setup}, :cancel}])
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, {:data, bytes}},
+        :running,
+        %{id: id, daemon_mode: true} = data
+      ) do
+    size = data.bytes + byte_size(bytes)
+
+    if size <= data.opts.max_output_bytes do
+      {events, tail} = Framer.feed(bytes, data.opts.format, data.opts.max_line_bytes, data.tail)
+      all_events = data.events ++ events
+      data = %{data | events: all_events, tail: tail, bytes: size}
+
+      case List.last(events) do
+        {:error, reason} -> stop(%{data | events: Enum.drop(all_events, -1)}, reason)
+        _ -> progress(:running, data)
+      end
+    else
+      stop(data, :output_limit)
+    end
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, :stdin_ack},
+        :running,
+        %{id: id, daemon_mode: true} = data
+      ) do
+    case data.daemon_stdin_waiter do
+      nil ->
+        :keep_state_and_data
+
+      from ->
+        progress(:running, %{data | daemon_stdin_waiter: nil}, [{:reply, from, :ok}])
+    end
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, :stdin_closed},
+        :running,
+        %{id: id, daemon_mode: true} = data
+      ) do
+    case data.daemon_stdin_waiter do
+      nil ->
+        progress(:running, %{data | stdin: :close})
+
+      from ->
+        progress(:running, %{data | stdin: :close, daemon_stdin_waiter: nil}, [
+          {:reply, from, {:error, :stdin_closed}}
+        ])
+    end
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, {:exit, code}},
+        :running,
+        %{id: id, daemon_mode: true} = data
+      ) do
+    flushed = Framer.finish(data.tail, data.opts.format, data.opts.max_line_bytes)
+    all_events = data.events ++ flushed
+    data = %{data | events: all_events, tail: ""}
+
+    case List.last(flushed) do
+      {:error, reason} ->
+        finish(%{data | events: Enum.drop(all_events, -1)}, {:error, reason})
+
+      _ ->
+        finish(data, {:ok, {:exit, code}})
+    end
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, {:exit, _code}},
+        :stopping,
+        %{id: id, daemon_mode: true} = data
+      ) do
+    finish(data, data.result)
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, :spawn_failed},
+        phase,
+        %{id: id, daemon_mode: true} = data
+      )
+      when phase in [:starting, :running, :stopping] do
+    finish(data, {:error, :spawn_failed})
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, :cancelled},
+        phase,
+        %{id: id, daemon_mode: true} = data
+      )
+      when phase in [:starting, :running, :stopping] do
+    finish(data, data.result || {:error, :cancelled})
+  end
+
+  def handle_event(
+        :info,
+        {:win_daemon, id, :daemon_crashed},
+        phase,
+        %{id: id, daemon_mode: true} = data
+      )
+      when phase in [:starting, :running, :stopping] do
+    finish(data, data.result || {:error, :helper_failed})
+  end
+
   def handle_event(:info, {:tcp, socket, bytes}, :running, %{socket: socket} = data) do
     size = data.bytes + byte_size(bytes)
     data = %{data | armed: false}
@@ -368,6 +505,26 @@ defmodule AB.Process.Worker do
 
   def handle_event({:call, from}, :cancel, _phase, _data),
     do: {:keep_state_and_data, [{:reply, from, :ok}]}
+
+  def handle_event({:call, from}, {:input, input}, :running, %{daemon_mode: true} = data) do
+    cond do
+      data.stdin == :close ->
+        {:keep_state_and_data, [{:reply, from, {:error, :stdin_closed}}]}
+
+      not is_nil(data.daemon_stdin_waiter) or not data.accepts_input ->
+        {:keep_state_and_data, [{:reply, from, {:error, :stdin_busy}}]}
+
+      input == :close ->
+        WinDaemon.close_stdin(data.id)
+        {:keep_state, %{data | stdin: :close}, [{:reply, from, :ok}]}
+
+      true ->
+        case WinDaemon.write_stdin(data.id, input) do
+          :ok -> {:keep_state, %{data | daemon_stdin_waiter: from}}
+          {:error, reason} -> {:keep_state_and_data, [{:reply, from, {:error, reason}}]}
+        end
+    end
+  end
 
   def handle_event({:call, from}, {:input, input}, :running, data) do
     cond do
@@ -412,6 +569,7 @@ defmodule AB.Process.Worker do
 
   @impl true
   def terminate(_reason, _phase, data) do
+    if data.daemon_mode, do: WinDaemon.cancel(data.id)
     signal(data.port)
     close_port(data.port)
     close_socket(data.input)
@@ -429,6 +587,25 @@ defmodule AB.Process.Worker do
     end)
   end
 
+  defp maybe_start_via_win_daemon(%{id: id, opts: %{launch: %Launch{} = launch} = opts} = data) do
+    if WinDaemon.ready?() do
+      daemon_opts = %{
+        cwd: opts.cwd,
+        env_mode: opts.env_mode,
+        stdin_close: data.stdin == :close and launch.stdin == ""
+      }
+
+      case WinDaemon.launch(id, self(), launch, daemon_opts) do
+        :ok -> {:ok, %{data | daemon_mode: true}}
+        {:error, _} -> :fallback
+      end
+    else
+      :fallback
+    end
+  end
+
+  defp maybe_start_via_win_daemon(_data), do: :fallback
+
   defp start_helper(data) do
     {:ok, {_ip, number}} = :inet.sockname(data.listener)
     token = Transport.id()
@@ -439,17 +616,32 @@ defmodule AB.Process.Worker do
       {"AB_PROCESS_LEASE", data.lease}
     ]
 
-    case Transport.helper(data.helper, "worker", data.id, env) do
+    {helper_result, expected_cmd_id} =
+      if Application.get_env(:ab_process, :warm_pool_enabled, true) do
+        case WarmPool.checkout(self(), number, token, data.lease) do
+          {:ok, %{id: pool_id, port: port}} ->
+            {{:ok, port}, pool_id}
+
+          :empty ->
+            {Transport.helper(data.helper, "worker", data.id, env), data.id}
+        end
+      else
+        {Transport.helper(data.helper, "worker", data.id, env), data.id}
+      end
+
+    case helper_result do
       {:ok, port} ->
         monitor = Port.monitor(port)
 
         case Port.info(port, :os_pid) do
           {:os_pid, pid} ->
             owner = self()
-            %{listener: listener, lease: path, id: id} = data
+            %{listener: listener, lease: path} = data
             data = %{data | port: port, port_monitor: monitor}
 
-            case task(fn -> Transport.register(listener, owner, token, path, pid, id) end) do
+            case task(fn ->
+                   Transport.register(listener, owner, token, path, pid, expected_cmd_id)
+                 end) do
               {:ok, ref} -> {:keep_state, %{data | task: {ref, :register}}}
               {:error, reason} -> stop(data, reason)
             end
@@ -600,7 +792,18 @@ defmodule AB.Process.Worker do
 
   defp progress(phase, data, actions), do: {:next_state, phase, data, actions}
 
-  defp stop(data, reason, actions \\ []) do
+  defp stop(%{daemon_mode: true} = data, reason, actions) do
+    WinDaemon.cancel(data.id)
+    {data, actions} = finish_input(data, actions)
+
+    progress(
+      :stopping,
+      %{data | result: {:error, reason}},
+      actions ++ [{{:timeout, :cleanup}, @cleanup_timeout, :expired}]
+    )
+  end
+
+  defp stop(data, reason, actions) do
     signal(data.port)
     close_socket(data.listener)
     {data, actions} = finish_input(data, actions)
@@ -641,6 +844,12 @@ defmodule AB.Process.Worker do
         ]
 
     if data.registered, do: start_receipt(data, actions), else: terminal(data, actions)
+  end
+
+  defp stop(data, reason), do: stop(data, reason, [])
+
+  defp finish_input(%{daemon_stdin_waiter: from} = data, actions) when not is_nil(from) do
+    {%{data | daemon_stdin_waiter: nil}, [{:reply, from, {:error, :stdin_closed}} | actions]}
   end
 
   defp finish_input(%{task: {ref, {:input, from}}} = data, actions) do

@@ -9,6 +9,8 @@ defmodule AB.Tools.Application do
     Label.set(:tools_application)
 
     children = [
+      {Registry, keys: :unique, name: AB.Tools.SessionRegistry},
+      {DynamicSupervisor, strategy: :one_for_one, name: AB.Tools.SessionSupervisor},
       {Task.Supervisor, name: AB.Tools.TaskSupervisor, max_children: 64},
       {AB.Tools.Registry, name: AB.Tools.Registry},
       {AB.Tools.Native.PathLock, name: AB.Tools.Native.PathLock},

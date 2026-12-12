@@ -13,6 +13,7 @@ defmodule AB.Agent.Application do
       },
       {Task.Supervisor, name: AB.Agent.Leases, max_children: 64},
       {Task.Supervisor, name: AB.Agent.Tasks, max_children: 64},
+      {DynamicSupervisor, name: AB.Agent.Sessions, strategy: :one_for_one, max_children: 64},
       {DynamicSupervisor, name: AB.Agent.Runs, strategy: :one_for_one, max_children: 32}
     ]
 
