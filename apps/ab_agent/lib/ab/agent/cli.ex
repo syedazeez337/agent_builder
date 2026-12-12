@@ -49,13 +49,15 @@ defmodule AB.Agent.CLI do
     task = Map.fetch!(cfg, "task")
     root = Map.get(cfg, "root", "/tmp/ab_agent_home")
     output_path = Map.fetch!(cfg, "output_path")
-    max_turns = Map.get(cfg, "max_turns", 100)
-    max_tokens = Map.get(cfg, "max_tokens", 4_000_000)
+    max_turns = Map.get(cfg, "max_turns", 200)
+    max_tokens = Map.get(cfg, "max_tokens", 20_000_000)
     wall_ms = Map.get(cfg, "wall_ms", 1_800_000)
     max_output_tokens = Map.get(cfg, "max_output_tokens", 32_768)
     chunk_timeout_ms = Map.get(cfg, "chunk_timeout_ms", 120_000)
     max_retries = Map.get(cfg, "max_retries", 2)
     turn_timeout_ms = Map.get(cfg, "turn_timeout_ms", 180_000)
+    shell_backend = parse_shell_backend(Map.get(cfg, "shell_backend", "elish"))
+    reasoning_effort = Map.get(cfg, "reasoning_effort")
 
     default_prompt =
       if mode == :freehand,
@@ -69,6 +71,7 @@ defmodule AB.Agent.CLI do
       worktree: worktree,
       task: task,
       mode: mode,
+      shell_backend: shell_backend,
       provider: provider,
       max_turns: max_turns,
       max_tokens: max_tokens,
@@ -80,6 +83,20 @@ defmodule AB.Agent.CLI do
       system_prompt: system_prompt,
       notify: self()
     ]
+
+    opts =
+      if is_binary(reasoning_effort) and reasoning_effort != "",
+        do: Keyword.put(opts, :reasoning_effort, reasoning_effort),
+        else: opts
+
+    opts =
+      case Map.get(cfg, "endpoint") do
+        ep when is_binary(ep) and ep != "" ->
+          Keyword.put(opts, :provider_options, endpoint: ep)
+
+        _ ->
+          opts
+      end
 
     opts =
       case Map.get(cfg, "model") do
@@ -160,6 +177,10 @@ defmodule AB.Agent.CLI do
 
   defp parse_mode("freehand"), do: :freehand
   defp parse_mode(_), do: :native
+
+  defp parse_shell_backend("elish_mcp"), do: :elish_mcp
+  defp parse_shell_backend("fastsh"), do: :fastsh
+  defp parse_shell_backend(_), do: :elish
 
   defp parse_provider("openai_compatible"), do: :openai_compatible
   defp parse_provider("anthropic"), do: :anthropic
