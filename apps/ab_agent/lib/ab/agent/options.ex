@@ -21,10 +21,10 @@ defmodule AB.Agent.Options do
   defstruct [:initial, :runtime]
 
   @limits [
-    max_turns: {1, 48, 1_000},
-    max_tokens: {1, 2_000_000, 100_000_000},
+    max_turns: {1, 200, 10_000},
+    max_tokens: {1, 20_000_000, 200_000_000},
     context_tokens: {1, 200_000, 1_000_000},
-    wall_ms: {1, 900_000, 86_400_000},
+    wall_ms: {1, 1_800_000, 86_400_000},
     turn_timeout_ms: {1, 180_000, 600_000},
     max_output_tokens: {1, 32_768, 65_536},
     chunk_timeout_ms: {1, 120_000, 600_000},
@@ -104,18 +104,21 @@ defmodule AB.Agent.Options do
     task = Keyword.get(opts, :task)
     provider = Keyword.get(opts, :provider, :mock)
     mode = Keyword.get(opts, :mode, :native)
-    shell_backend = Keyword.get(opts, :shell_backend, :elish)
+
+    shell_backend =
+      Keyword.get(opts, :shell_backend, Application.get_env(:ab_agent, :shell_backend, :elish))
+
     editable_context = Keyword.get(opts, :editable_context, mode == :freehand)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
     system_prompt = Keyword.get(opts, :system_prompt)
     cost = Keyword.get(opts, :max_cost_nano_usd)
 
-    with true <- text?(task, 16_384),
+    with true <- text?(task, 65_536),
          true <- mode in [:native, :freehand],
          true <- shell_backend in [:elish, :elish_mcp, :fastsh],
          true <- is_boolean(editable_context),
-         true <- is_nil(system_prompt) or text?(system_prompt, 8_192),
+         true <- is_nil(system_prompt) or text?(system_prompt, 32_768),
          {:ok, model, failover_models} <- models(provider, opts),
          true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
          true <- paths?(instructions) and paths?(skills),

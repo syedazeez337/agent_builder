@@ -774,7 +774,7 @@ defmodule AB.Agent.Engine do
 
           {{:ok, {call, {:error, {:tool_failed, err}}}}, _} ->
             emit(runtime, {:tool_finished, call["tool"]})
-            format_live_error(err)
+            format_live_error(err, call["tool"])
 
           {{:ok, {_call, {:error, reason}}}, _} ->
             format_rejection(reason)
@@ -946,7 +946,7 @@ defmodule AB.Agent.Engine do
     extra_hint = maybe_nearest_edit_snippet(err, call, snapshot["worktree"])
 
     snapshot
-    |> add_tool_result(format_live_error(err) <> extra_hint <> (nudge || ""), clock)
+    |> add_tool_result(format_live_error(err, call["tool"]) <> extra_hint <> (nudge || ""), clock)
     |> maybe_write_transcript_end_of_batch(store)
     |> then(&save(store, &1))
   end
@@ -1059,7 +1059,48 @@ defmodule AB.Agent.Engine do
           ""
       end
 
-    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}]"
+    wrap_up_part = wrap_up_warning(turns, max_turns, clock, snapshot)
+
+    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}#{wrap_up_part}]"
+  end
+
+  defp wrap_up_warning(turns, max_turns, clock, snapshot) do
+    turns_low? = is_integer(max_turns) and max_turns > 0 and max_turns - turns <= 3
+
+    wall_low? =
+      case {clock, snapshot["expires_at"], get_in(snapshot, ["limits", "wall_ms"])} do
+        {clk, exp, wall}
+        when not is_nil(clk) and is_integer(exp) and is_integer(wall) and wall >= 30_000 ->
+          rem_ms = exp - Clock.system_time(clk)
+          rem_ms > 0 and rem_ms <= max(div(wall, 10), 20_000)
+
+        _ ->
+          false
+      end
+
+    tokens_low? =
+      case {snapshot["tokens"], get_in(snapshot, ["limits", "max_tokens"])} do
+        {tok, max_tok} when is_integer(tok) and is_integer(max_tok) and max_tok > 0 ->
+          max_tok - tok <= div(max_tok, 10)
+
+        _ ->
+          false
+      end
+
+    cost_low? =
+      case {snapshot["cost"], get_in(snapshot, ["limits", "max_cost_nano_usd"])} do
+        {cost, max_cost} when is_integer(cost) and is_integer(max_cost) and max_cost > 0 ->
+          max_cost - cost <= div(max_cost, 10)
+
+        _ ->
+          false
+      end
+
+    if turns_low? or wall_low? or tokens_low? or cost_low? do
+      " | BUDGET LOW: finish verification and emit your final answer now"
+    else
+      ""
+    end
   end
 
   defp format_k(n) when is_integer(n) and n >= 1_000,
@@ -1131,7 +1172,7 @@ defmodule AB.Agent.Engine do
 
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
-    body = middle_truncate(output, 8_192, 3_500, 4_000, nil, opts)
+    body = middle_truncate(output, 12_000, 5_000, 6_000, nil, opts)
     "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
   end
 
@@ -1275,20 +1316,25 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp format_live_error(%Untrusted{} = envelope) do
-    text = format_error_value(Redact.redact(envelope.content, Options.secrets()))
+  defp format_live_error(%Untrusted{} = envelope, tool_name) do
+    text = format_error_value(Redact.redact(envelope.content, Options.secrets()), tool_name)
     "Tool error: " <> Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
   end
 
-  defp format_live_error(other) do
-    "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()))
+  defp format_live_error(other, tool_name) do
+    "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()), tool_name)
   end
 
-  defp format_error_value(%{
-         "error" => "command_timeout",
-         "timeout_ms" => ms,
-         "output" => output
-       })
+  defp format_error_value(value, tool_name \\ nil)
+
+  defp format_error_value(
+         %{
+           "error" => "command_timeout",
+           "timeout_ms" => ms,
+           "output" => output
+         },
+         _tool_name
+       )
        when is_integer(ms) and is_binary(output) do
     body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
 
@@ -1299,10 +1345,13 @@ defmodule AB.Agent.Engine do
     if body == "", do: header, else: header <> "\n" <> body
   end
 
-  defp format_error_value(%{
-         "error" => "output_limit_exceeded",
-         "output" => output
-       })
+  defp format_error_value(
+         %{
+           "error" => "output_limit_exceeded",
+           "output" => output
+         },
+         _tool_name
+       )
        when is_binary(output) do
     body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
 
@@ -1313,53 +1362,61 @@ defmodule AB.Agent.Engine do
     if body == "", do: header, else: header <> "\n" <> body
   end
 
-  defp format_error_value(:invalid_edit_mode) do
+  defp format_error_value(:invalid_edit_mode, _tool_name) do
     "invalid_edit_mode: provide one of: (1) old_string + new_string, " <>
       "(2) start_anchor (+ optional end_anchor) + new_string, " <>
       "(3) start_line (+ optional end_line) + new_string, or " <>
       "(4) edits: [{old_string, new_string}]."
   end
 
-  defp format_error_value(:not_found) do
+  defp format_error_value(:not_found, _tool_name) do
     "not_found: old_string did not match the file. Re-read the target lines with read_file " <>
       "and either pass exact old_string/new_string or use start_anchor/end_anchor from the read_file output."
   end
 
-  defp format_error_value(:ambiguous_match) do
+  defp format_error_value(:ambiguous_match, _tool_name) do
     "ambiguous_match: old_string matched multiple locations. Include 2-3 more surrounding lines " <>
       "of context, set replace_all: true, or use start_anchor/end_anchor."
   end
 
-  defp format_error_value({:stale_anchor, line_no, expected, actual}) do
+  defp format_error_value({:stale_anchor, line_no, expected, actual}, _tool_name) do
     "stale_anchor: line #{line_no} hash changed (expected #{expected}, actual #{actual}). " <>
       "Re-read the file with read_file to get current anchors."
   end
 
-  defp format_error_value({:unsupported_shell_syntax, tag}) do
+  defp format_error_value({:unsupported_shell_syntax, tag}, _tool_name) do
     "unsupported_shell_syntax (#{tag}): shell supports safe commands, inline KEY=VAL, cd, " <>
       "&&, ||, ;, 2>&1, and | head/tail/grep/wc/sort/uniq/cat. Avoid $(...), backticks, or > redirects."
   end
 
-  defp format_error_value(:command_must_be_executable_name) do
+  defp format_error_value(:command_must_be_executable_name, _tool_name) do
     "command_must_be_executable_name: \"command\" must be a single executable name without spaces or " <>
       "shell operators (&&, ||, |, ;). Pass flags/arguments in \"args\" and chain sequential commands with \"then\"."
   end
 
-  defp format_error_value(:enoent) do
+  defp format_error_value(:enoent, "shell") do
     "enoent: file or executable not found. For shell, pass only the program name in \"command\" " <>
       "(no spaces or shell operators like &&/|) and pass arguments in \"args\" (or chain commands with \"then\")."
   end
 
-  defp format_error_value(value) when is_binary(value), do: value
-  defp format_error_value(value) when is_atom(value), do: Atom.to_string(value)
+  defp format_error_value(:enoent, tool_name) when is_binary(tool_name) do
+    "enoent: target path or parent directory does not exist for #{tool_name}. Verify the relative path inside the worktree."
+  end
 
-  defp format_error_value(value) when is_map(value) or is_list(value) do
+  defp format_error_value(:enoent, _tool_name) do
+    "enoent: file, directory, or executable not found."
+  end
+
+  defp format_error_value(value, _tool_name) when is_binary(value), do: value
+  defp format_error_value(value, _tool_name) when is_atom(value), do: Atom.to_string(value)
+
+  defp format_error_value(value, _tool_name) when is_map(value) or is_list(value) do
     JSON.encode!(value)
   rescue
     _ -> inspect(value, limit: 20, printable_limit: 512)
   end
 
-  defp format_error_value(value), do: inspect(value, limit: 20, printable_limit: 512)
+  defp format_error_value(value, _tool_name), do: inspect(value, limit: 20, printable_limit: 512)
 
   defp format_hashline_content("", _start_line), do: ""
 
@@ -1408,7 +1465,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp describe_schema_errors(tool_name, args) do
-    with {:ok, entry} <- Registry.fetch(AB.Agent.Tools, tool_name),
+    with {:ok, entry} <- Registry.fetch(tool_name),
          {:error, errors} when is_list(errors) and errors != [] <-
            AB.Data.Schema.validate(entry.input_schema, args, max_errors: 5) do
       Enum.map_join(errors, "; ", fn err ->

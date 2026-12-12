@@ -441,11 +441,16 @@ defmodule AB.Factory.Experiment do
     agent_home = Path.join([ctx.out_dir, "agent_homes", issue_id])
     _ = File.mkdir_p(agent_home)
 
-    cfg
-    |> Map.put(:root, agent_home)
-    |> Map.put(:provider, worker[:provider] || :failover)
-    |> Map.put(:mode, worker[:agent_mode] || :native)
-    |> Map.put(:max_turns, 48)
+    cfg =
+      cfg
+      |> Map.put(:root, agent_home)
+      |> Map.put(:provider, worker[:provider] || :failover)
+      |> Map.put(:mode, worker[:agent_mode] || :native)
+
+    case worker[:max_turns] || Map.get(ctx, :max_turns) do
+      n when is_integer(n) and n > 0 -> Map.put(cfg, :max_turns, n)
+      _ -> cfg
+    end
   end
 
   defp maybe_put_native_opts(cfg, _worker, _ctx, _issue_id), do: cfg
@@ -501,12 +506,13 @@ defmodule AB.Factory.Experiment do
     #{issue[:body] || "(no body provided)"}
 
     Instructions:
-    1. Inspect the relevant code and tests first.
-    2. Write or update a focused regression test that reproduces the issue (red/green TDD).
-    3. Implement the minimal, clean fix without breaking existing tests.
-    4. #{check_line}
-    5. Leave your changes in the working tree (do not push or open PRs).
-    6. Keep your final summary short and factual: list files changed and test results.
+    1. Your current working directory is the isolated repository worktree for this issue. Always inspect and edit files in the current working directory (never cd into a different repository path).
+    2. Inspect the relevant code and tests first.
+    3. Write or update a focused regression test that reproduces the issue (red/green TDD).
+    4. Implement the minimal, clean fix without breaking existing tests.
+    5. #{check_line}
+    6. Leave your changes in the working tree (do not push or open PRs).
+    7. Keep your final summary short and factual: list files changed and test results.
     #{extra}
     """
     |> String.trim()

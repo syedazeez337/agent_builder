@@ -390,9 +390,9 @@ defmodule AB.Web.Console.Hub do
 
     default_budget = %{
       turns: 0,
-      max_turns: 48,
+      max_turns: 200,
       tokens: 0,
-      max_tokens: 2_000_000,
+      max_tokens: 4_000_000,
       cost_nano_usd: 0,
       max_cost_nano_usd: 1_000_000_000
     }
@@ -456,9 +456,9 @@ defmodule AB.Web.Console.Hub do
       owner_question: owner_question,
       budget: %{
         turns: 0,
-        max_turns: 48,
+        max_turns: 200,
         tokens: 0,
-        max_tokens: 2_000_000,
+        max_tokens: 4_000_000,
         cost_nano_usd: 0,
         max_cost_nano_usd: 1_000_000_000
       }

@@ -243,16 +243,25 @@ defmodule AB.Tools.Elish do
         end
 
       :fallback ->
-        run_shell_fallback(
-          command,
-          canonical_cwd,
-          context,
-          timeout_ms,
-          max_output_bytes,
-          compact?,
-          deadline,
-          opts
-        )
+        case try_heredoc(command, canonical_cwd, context) do
+          {:ok, res} ->
+            {:ok, res}
+
+          {:error, _} = err ->
+            err
+
+          :fallback ->
+            run_shell_fallback(
+              command,
+              canonical_cwd,
+              context,
+              timeout_ms,
+              max_output_bytes,
+              compact?,
+              deadline,
+              opts
+            )
+        end
     end
   end
 
@@ -338,9 +347,17 @@ defmodule AB.Tools.Elish do
            :direct
          )}
 
-      {:error, :timeout} ->
+      {:error, :timeout, partial_out} ->
         reap_port_tree(port, os_pid)
-        {:error, :timeout}
+
+        {:error,
+         %{
+           "error" => "command_timeout",
+           "timeout_ms" => eff_timeout,
+           "cleanup_confirmed" => true,
+           "output" => Redact.redact_string(partial_out, context),
+           "cwd" => canonical_cwd
+         }}
     end
   rescue
     e -> {:error, {:port_open_failed, Exception.message(e)}}
@@ -391,7 +408,7 @@ defmodule AB.Tools.Elish do
               safe_close_port(port)
               {:ok, exit_code, IO.iodata_to_binary(Enum.reverse(acc))}
             else
-              {:error, :timeout}
+              {:error, :timeout, IO.iodata_to_binary(Enum.reverse(acc))}
             end
         end
     end
@@ -907,6 +924,159 @@ defmodule AB.Tools.Elish do
       end)
     else
       cmd
+    end
+  end
+
+  # --- Pure-Elixir POSIX Heredoc Fast Path (Cross-OS, Line-Ending Preserving) ---
+
+  @heredoc_re_a ~r/\A\s*cat\s+<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2\s*(>>?)\s*(.+?)\s*\z/
+  @heredoc_re_b ~r/\A\s*cat\s+(>>?)\s*(.+?)\s+<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\4\s*\z/
+
+  defp try_heredoc(command, canonical_cwd, %Context{} = context) do
+    normalized = String.replace(command, "\r\n", "\n")
+
+    case String.split(normalized, "\n", parts: 2) do
+      [header, rest] ->
+        with {:ok, strip_tabs?, delim, op, target_path} <- parse_heredoc_header(header),
+             {:ok, body} <- extract_heredoc_body(rest, delim, strip_tabs?),
+             target = target_path |> unquote_target() |> Parser.normalize_path(),
+             {:ok, canonical_target} <- resolve_heredoc_target(target, canonical_cwd, context),
+             :ok <- File.mkdir_p(Path.dirname(canonical_target)) do
+          final_bytes =
+            case op do
+              ">>" ->
+                existing =
+                  case File.read(canonical_target) do
+                    {:ok, b} -> b
+                    {:error, _} -> ""
+                  end
+
+                preserve_heredoc_eol(canonical_target, existing <> body)
+
+              ">" ->
+                preserve_heredoc_eol(canonical_target, body)
+            end
+
+          case AB.Platform.Files.write(canonical_target, final_bytes) do
+            {:ok, _} ->
+              AB.Tools.FileCache.invalidate(canonical_target)
+
+              {:ok,
+               %{
+                 "exit_code" => 0,
+                 "output" => "",
+                 "truncated" => false,
+                 "bytes_read" => 0,
+                 "bytes_returned" => 0,
+                 "cwd" => canonical_cwd,
+                 "tier" => "builtin"
+               }}
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+        else
+          :fallback -> :fallback
+          {:error, _} = err -> err
+        end
+
+      _ ->
+        :fallback
+    end
+  end
+
+  defp parse_heredoc_header(header) do
+    cond do
+      match = Regex.run(@heredoc_re_a, header) ->
+        [_, dash, _quote, delim, op, target] = match
+        {:ok, dash == "-", delim, op, target}
+
+      match = Regex.run(@heredoc_re_b, header) ->
+        [_, op, target, dash, _quote, delim] = match
+        {:ok, dash == "-", delim, op, target}
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp extract_heredoc_body(rest, delim, strip_tabs?) do
+    lines = String.split(rest, "\n")
+
+    case find_heredoc_end(lines, delim, strip_tabs?, []) do
+      {:ok, body_lines, trailing} ->
+        if Enum.all?(trailing, &(String.trim(&1) == "")) do
+          body =
+            if body_lines == [] do
+              ""
+            else
+              Enum.join(body_lines, "\n") <> "\n"
+            end
+
+          {:ok, body}
+        else
+          :fallback
+        end
+
+      :not_found ->
+        :fallback
+    end
+  end
+
+  defp find_heredoc_end([], _delim, _strip_tabs?, _acc), do: :not_found
+
+  defp find_heredoc_end([line | rest], delim, strip_tabs?, acc) do
+    candidate = if strip_tabs?, do: String.trim_leading(line, "\t"), else: line
+
+    if candidate == delim do
+      {:ok, Enum.reverse(acc), rest}
+    else
+      find_heredoc_end(rest, delim, strip_tabs?, [candidate | acc])
+    end
+  end
+
+  defp resolve_heredoc_target(target, canonical_cwd, %Context{} = context) do
+    candidate =
+      if Path.type(target) == :absolute,
+        do: target,
+        else: Path.join(canonical_cwd, target)
+
+    with {:ok, normalized_root} <- AB.Platform.Path.normalize(context.worktree),
+         {:ok, normalized_candidate} <- AB.Platform.Path.normalize(candidate),
+         {:ok, true} <- AB.Platform.Path.within?(normalized_root, normalized_candidate) do
+      {:ok, normalized_candidate}
+    else
+      {:ok, false} -> {:error, :outside_root}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp unquote_target(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      byte_size(trimmed) >= 2 and String.starts_with?(trimmed, "'") and
+          String.ends_with?(trimmed, "'") ->
+        binary_part(trimmed, 1, byte_size(trimmed) - 2)
+
+      byte_size(trimmed) >= 2 and String.starts_with?(trimmed, "\"") and
+          String.ends_with?(trimmed, "\"") ->
+        binary_part(trimmed, 1, byte_size(trimmed) - 2)
+
+      true ->
+        trimmed
+    end
+  end
+
+  defp preserve_heredoc_eol(path, content) do
+    case File.read(path) do
+      {:ok, existing} ->
+        eol = AB.Tools.Native.Lines.detect_line_ending(existing)
+        lf = String.replace(content, "\r\n", "\n")
+        if eol == :crlf, do: String.replace(lf, "\n", "\r\n"), else: lf
+
+      {:error, _} ->
+        String.replace(content, "\r\n", "\n")
     end
   end
 

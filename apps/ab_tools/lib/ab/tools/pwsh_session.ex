@@ -482,17 +482,37 @@ defmodule AB.Tools.PwshSession do
 
   def handle_event(
         :info,
-        {port, {:exit_status, _code}},
+        {port, {:exit_status, code}},
         :running,
         %{port: port, current: cur} = data
       ) do
+    # A command that explicitly invokes `exit N` terminates the persistent pwsh.exe
+    # process cleanly with status `code`. Return its collected output and exit_code
+    # so `exit N` behaves identically to POSIX shells, and reset `port: nil` so the
+    # next command lazily starts a fresh session.
+    {chunks, _kept, truncated?} =
+      append_bounded(cur.chunks, cur.kept, cur.tail, cur.buffer_limit, cur.truncated?)
+
+    total_bytes = cur.total_bytes + byte_size(cur.tail)
+    output = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+
+    reply =
+      {:ok,
+       %{
+         "exit_code" => code,
+         "output" => output,
+         "truncated" => truncated?,
+         "bytes_read" => total_bytes,
+         "cwd" => cur.cwd
+       }}
+
     next = %{data | port: nil, current: nil}
 
     {:next_state, :idle, next,
      [
        {{:timeout, :cmd}, :cancel},
        {{:timeout, :idle}, @idle_timeout_ms, :expired},
-       {:reply, cur.from, {:error, :session_crashed}}
+       {:reply, cur.from, reply}
      ]}
   end
 

@@ -26,7 +26,7 @@ defmodule AB.Tools.Native.CreateFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Create a new file inside the worktree. Refuses if the target path already exists."
+    "Create a new file inside the worktree (automatically creates parent directories). Refuses if the target path already exists."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `create_file`."
@@ -68,7 +68,7 @@ defmodule AB.Tools.Native.CreateFile do
   def call(input, %Context{} = context, deadline) do
     path = Map.fetch!(input, "path")
     content = Map.fetch!(input, "content")
-    create_parents? = Map.get(input, "create_parents", false)
+    create_parents? = Map.get(input, "create_parents", true)
 
     with :ok <- check_deadline(context.clock, deadline),
          :ok <- check_size(byte_size(content)),

@@ -50,7 +50,7 @@ defmodule AB.Agent.Tools.FreehandExec do
       "required" => ["command"],
       "additionalProperties" => false,
       "properties" => %{
-        "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 16_384},
+        "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 65_536},
         "timeout_s" => %{"type" => "integer", "minimum" => 1, "maximum" => @max_timeout_s},
         "description" => %{"type" => "string", "maxLength" => 512}
       }
@@ -176,6 +176,8 @@ defmodule AB.Agent.Tools.FreehandExec do
   defp extract_mcp_exit_code(other), do: {0, inspect(other)}
 
   defp mcp_bridge(%Context{metadata: metadata}) when is_map(metadata) do
-    Map.get(metadata, :mcp_bridge) || Map.get(metadata, "mcp_bridge")
+    Map.get(metadata, :mcp_bridge) ||
+      Map.get(metadata, "mcp_bridge") ||
+      Application.get_env(:ab_agent, :mcp_bridge)
   end
 end

@@ -42,15 +42,19 @@ defmodule AB.Agent.Cascade do
 
       true ->
         turns = snapshot["turns"] || 0
-        mode = snapshot["mode"] || "native"
         recent = snapshot["recent_tools"] || []
         recent_failures = Enum.count(Enum.take(recent, 3), &(&1["ok"] == false))
         loop_hit? = loop_detected?(recent)
 
-        # Native mode has structured tools and runs fastest/cheapest with :none.
-        # Freehand mode (single bash tool) needs constant :low to avoid wandering
-        # while keeping Turn 0 == Turn 1+ for 98-99% KV-cache hits (#142).
-        base_effort = if mode == "freehand", do: :low, else: :none
+        # Use constant :low reasoning on OpenRouter (and freehand mode) so models plan
+        # multi-tool batches cleanly while preserving 98-99% KV-cache hits. Keep :none
+        # on generic OpenAI-compatible gateways that do not advertise reasoning_models.
+        openrouter? =
+          is_map(snapshot["failover_models"]) and
+            Map.has_key?(snapshot["failover_models"], "openrouter")
+
+        base_effort =
+          if openrouter? or snapshot["mode"] == "freehand", do: :low, else: :none
 
         {effort, trigger} =
           cond do

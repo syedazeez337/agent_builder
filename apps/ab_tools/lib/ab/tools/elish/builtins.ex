@@ -189,7 +189,8 @@ defmodule AB.Tools.Elish.Builtins do
 
       {:stdout_write, target} ->
         with {:ok, path} <- resolve_write_path(target, cwd, ctx),
-             {:ok, _} <- Files.write(path, out) do
+             normalized = preserve_existing_line_endings(path, out),
+             {:ok, _} <- Files.write(path, normalized) do
           FileCache.invalidate(path)
           apply_redirects("", rest, cwd, ctx)
         end
@@ -202,11 +203,25 @@ defmodule AB.Tools.Elish.Builtins do
               {:error, _} -> ""
             end
 
-          with {:ok, _} <- Files.write(path, existing <> out) do
+          normalized = preserve_existing_line_endings(path, existing <> out)
+
+          with {:ok, _} <- Files.write(path, normalized) do
             FileCache.invalidate(path)
             apply_redirects("", rest, cwd, ctx)
           end
         end
+    end
+  end
+
+  defp preserve_existing_line_endings(path, content) when is_binary(content) do
+    case File.read(path) do
+      {:ok, existing} ->
+        eol = AB.Tools.Native.Lines.detect_line_ending(existing)
+        lf = String.replace(content, "\r\n", "\n")
+        if eol == :crlf, do: String.replace(lf, "\n", "\r\n"), else: lf
+
+      {:error, _} ->
+        content
     end
   end
 
