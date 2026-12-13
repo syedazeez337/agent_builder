@@ -149,6 +149,8 @@ defmodule AB.Agent.Server do
 
   defp spawn_worker(phase, data) do
     owner = self()
+    runtime = Map.put(data.runtime, :agent_owner, owner)
+    step_data = %{data | runtime: runtime}
 
     Task.Supervisor.async(AB.Agent.Tasks, fn ->
       Process.set_label({:ab_agent_step, data.id})
@@ -157,7 +159,7 @@ defmodule AB.Agent.Server do
 
       try do
         Store.with_work(data.id, fn ->
-          if Process.alive?(owner), do: work(phase, data), else: {:error, :owner_stopped}
+          if Process.alive?(owner), do: work(phase, step_data), else: {:error, :owner_stopped}
         end)
       rescue
         _ -> exit(:agent_step_raised)

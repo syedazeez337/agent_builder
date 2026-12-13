@@ -50,4 +50,24 @@ defmodule AB.Agent.CompletionTest do
 
     assert :accept = Completion.evaluate(state, 10_000)
   end
+
+  test "read_file, search, and background bash do not count as post-mutation verification" do
+    mutated =
+      Completion.initial(true)
+      |> Completion.record_tool("edit_file", true)
+
+    after_read = Completion.record_tool(mutated, "read_file", true, %{"path" => "a.ex"})
+    assert {:verify, _, _} = Completion.evaluate(after_read, 60_000)
+
+    after_search = Completion.record_tool(mutated, "search", true, %{"query" => "foo"})
+    assert {:verify, _, _} = Completion.evaluate(after_search, 60_000)
+
+    after_bg =
+      Completion.record_tool(mutated, "bash", true, %{"command" => "pytest", "background" => true})
+
+    assert {:verify, _, _} = Completion.evaluate(after_bg, 60_000)
+
+    after_verify = Completion.record_tool(mutated, "bash", true, %{"command" => "pytest"}, 0)
+    assert :accept = Completion.evaluate(after_verify, 60_000)
+  end
 end

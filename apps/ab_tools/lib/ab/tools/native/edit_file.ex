@@ -145,13 +145,20 @@ defmodule AB.Tools.Native.EditFile do
   end
 
   defp multi_file_edits?(edits, default_path) do
+    explicit_paths =
+      edits
+      |> Enum.map(&Map.get(&1, "path"))
+      |> Enum.reject(&is_nil/1)
+
     paths =
       edits
       |> Enum.map(fn e -> Map.get(e, "path") || default_path end)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
-    length(paths) > 1 or (is_nil(default_path) and paths != [])
+    length(paths) > 1 or
+      (is_nil(default_path) and paths != []) or
+      (explicit_paths != [] and Enum.any?(explicit_paths, &(&1 != default_path)))
   end
 
   defp perform_multi_file_edit(edits, default_path, max_bytes, context, deadline) do

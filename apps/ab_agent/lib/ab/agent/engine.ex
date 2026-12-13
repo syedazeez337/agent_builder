@@ -15,6 +15,13 @@ defmodule AB.Agent.Engine do
     AB.Agent.Tools.Write,
     AB.Agent.Tools.List
   ]
+  @flagship_native_tools [
+    AB.Tools.Native.ReadFile,
+    AB.Tools.Native.Search,
+    AB.Tools.Native.EditFile,
+    AB.Tools.Native.CreateFile,
+    AB.Agent.Tools.FreehandExec
+  ]
   @docker_native_tools [
     AB.Agent.Tools.DockerNative.ReadFile,
     AB.Agent.Tools.DockerNative.Search,
@@ -245,7 +252,7 @@ defmodule AB.Agent.Engine do
     with {:ok, context} <- context(store, snapshot, runtime),
          {:ok, tools} <-
            if(kind == :turn,
-             do: definitions(:turn, context, snapshot["mode"]),
+             do: definitions(:turn, context, snapshot["mode"], snapshot["tool_preset"]),
              else: definitions(kind, context)
            ),
          {:ok, intent, seq} <- Store.intent(store, operation) do
@@ -484,7 +491,7 @@ defmodule AB.Agent.Engine do
       stop in [:end_turn, :stop_sequence] and calls == [] and non_empty_content?(content) ->
         remaining_ms =
           case snapshot["expires_at"] do
-            exp when is_integer(exp) -> exp - System.system_time(:millisecond)
+            exp when is_integer(exp) -> exp - Clock.system_time(Clock.system())
             _ -> nil
           end
 
@@ -716,13 +723,13 @@ defmodule AB.Agent.Engine do
 
   defp definitions(:compact, _), do: {:ok, []}
 
-  defp definitions(:turn, context, mode) do
+  defp definitions(:turn, context, mode, preset) do
     with :ok <- register_tools() do
       advertised =
         if mode == "freehand" do
           MapSet.new(Enum.map(@freehand_tools, & &1.name()))
         else
-          MapSet.new(Enum.map(active_native_tools(), & &1.name()))
+          MapSet.new(Enum.map(active_native_tools(preset), & &1.name()))
         end
 
       tools =
@@ -733,8 +740,12 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp active_native_tools do
-    if AB.Agent.Tools.DockerNative.enabled?(), do: @docker_native_tools, else: @native_tools
+  defp active_native_tools(preset \\ nil) do
+    cond do
+      AB.Agent.Tools.DockerNative.enabled?() -> @docker_native_tools
+      preset == "flagship" -> @flagship_native_tools
+      true -> @native_tools
+    end
   end
 
   defp register_tools do
@@ -798,7 +809,7 @@ defmodule AB.Agent.Engine do
           end,
           max_concurrency: @max_parallel_reads,
           ordered: true,
-          timeout: remaining + 5_000,
+          timeout: max(remaining, 1_000),
           on_timeout: :kill_task
         )
         |> Enum.zip(read_batch)
@@ -809,43 +820,89 @@ defmodule AB.Agent.Engine do
             emit(
               runtime,
               {:tool_done,
-               %{id: call["id"], tool: call["tool"], status: "completed", duration_ms: dur}}
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "completed",
+                 duration_ms: dur,
+                 arguments: call["arguments"]
+               }}
             )
 
-            format_live_output(output, spillover_opts(store, call["id"]))
+            {call, true, nil, format_live_output(output, spillover_opts(store, call["id"]))}
 
           {{:ok, {call, {:error, {:tool_failed, err}}, dur}}, _} ->
             emit(runtime, {:tool_finished, call["tool"]})
+            {ec, _} = classify_error(err)
 
             emit(
               runtime,
               {:tool_done,
-               %{id: call["id"], tool: call["tool"], status: "error", duration_ms: dur}}
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "error",
+                 duration_ms: dur,
+                 error_class: ec,
+                 arguments: call["arguments"]
+               }}
             )
 
-            format_live_error(err, call["tool"])
+            {call, false, ec, format_live_error(err, call["tool"])}
 
           {{:ok, {call, {:error, reason}, dur}}, _} ->
+            {ec, _} = classify_error(reason)
+
             emit(
               runtime,
               {:tool_done,
-               %{id: call["id"], tool: call["tool"], status: "error", duration_ms: dur}}
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "error",
+                 duration_ms: dur,
+                 error_class: ec,
+                 arguments: call["arguments"]
+               }}
             )
 
-            format_rejection(reason, call)
+            {call, false, ec, format_rejection(reason, call)}
 
           {{:exit, reason}, call} ->
             emit(
               runtime,
-              {:tool_done, %{id: call["id"], tool: call["tool"], status: "error", duration_ms: 0}}
+              {:tool_done,
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "error",
+                 duration_ms: 0,
+                 error_class: "tool_crashed",
+                 arguments: call["arguments"]
+               }}
             )
 
-            format_rejection({:tool_crashed, reason}, call)
+            {call, false, "tool_crashed", format_rejection({:tool_crashed, reason}, call)}
         end)
 
       updated =
-        Enum.reduce(results, snapshot, fn text, acc ->
-          add_tool_result(acc, text, runtime.clock)
+        Enum.reduce(results, snapshot, fn {call, ok?, ec, text}, acc ->
+          recent =
+            Cascade.record_tool_call(
+              acc["recent_tools"] || [],
+              call["tool"],
+              call["arguments"],
+              ok?,
+              ec
+            )
+
+          completion =
+            Completion.record_tool(acc["completion"], call["tool"], ok?, call["arguments"])
+
+          acc
+          |> Map.put("recent_tools", recent)
+          |> Map.put("completion", completion)
+          |> add_tool_result(text, runtime.clock)
         end)
         |> maybe_write_transcript(store)
 
@@ -942,7 +999,14 @@ defmodule AB.Agent.Engine do
           error_class
         )
 
-      completion = Completion.record_tool(snapshot["completion"], call["tool"], ok?)
+      completion =
+        Completion.record_tool(
+          snapshot["completion"],
+          call["tool"],
+          ok?,
+          call["arguments"],
+          exit_code
+        )
 
       snapshot =
         snapshot
@@ -1652,7 +1716,12 @@ defmodule AB.Agent.Engine do
 
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
-    tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: active_native_tools()
+
+    tools =
+      if snapshot["mode"] == "freehand",
+        do: @freehand_tools,
+        else: active_native_tools(snapshot["tool_preset"])
+
     base_names = Enum.map(tools, & &1.name())
 
     tool_names =
@@ -1675,7 +1744,7 @@ defmodule AB.Agent.Engine do
              worktree: path,
              clock: runtime.clock,
              metadata: %{
-               agent_owner: self(),
+               agent_owner: Map.get(runtime, :agent_owner, self()),
                shell_backend: snapshot["shell_backend"] || "elish"
              }
            ) do

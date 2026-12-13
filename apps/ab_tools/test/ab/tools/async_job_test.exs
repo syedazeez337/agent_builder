@@ -68,4 +68,24 @@ defmodule AB.Tools.AsyncJobTest do
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^mon, :process, ^job_pid, _reason}, 3_000
   end
+
+  test "enforces run_id scoping and reports non-zero exits as failed", %{tmp_dir: root} do
+    worktree = Path.join(root, "wt")
+    File.mkdir_p!(worktree)
+    ctx = make_context(worktree)
+
+    cmd =
+      if match?({:win32, _}, :os.type()),
+        do: "cmd /c exit 7",
+        else: "/bin/sh -c 'exit 7'"
+
+    assert {:ok, job_id} = AsyncJob.start_job(cmd, worktree, ctx)
+    assert {:error, :unauthorized} = AsyncJob.status(job_id, "other-run-id")
+    assert {:error, :unauthorized} = AsyncJob.await(job_id, 1_000, "other-run-id")
+    assert {:error, :unauthorized} = AsyncJob.kill_job(job_id, "other-run-id")
+
+    assert {:ok, res} = AsyncJob.await(job_id, 5_000, ctx.run_id)
+    assert res["status"] == "failed"
+    assert res["exit_code"] == 7
+  end
 end

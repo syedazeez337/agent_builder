@@ -32,8 +32,8 @@ defmodule AB.Agent.Options do
   ]
   @unlimited_allowed [:max_turns, :max_tokens]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model mode shell_backend editable_context auto_compact
-             verify_completion adaptive_reasoning reasoning_effort repo_map_context
+          ~w(root worktree task provider model mode tool_preset shell_backend editable_context
+             auto_compact verify_completion adaptive_reasoning reasoning_effort repo_map_context
              instruction_files skill_files system_prompt max_cost_nano_usd clock notify on_event
              adapter provider_options)a
 
@@ -105,6 +105,7 @@ defmodule AB.Agent.Options do
     task = Keyword.get(opts, :task)
     provider = Keyword.get(opts, :provider, :mock)
     mode = Keyword.get(opts, :mode, :native)
+    tool_preset = Keyword.get(opts, :tool_preset, :full)
 
     shell_backend =
       Keyword.get(opts, :shell_backend, Application.get_env(:ab_agent, :shell_backend, :elish))
@@ -119,6 +120,7 @@ defmodule AB.Agent.Options do
 
     with true <- text?(task, 65_536),
          true <- mode in [:native, :freehand],
+         true <- tool_preset in [:full, :flagship, "full", "flagship"],
          true <- shell_backend in [:elish, :elish_mcp, :fastsh],
          true <- is_boolean(editable_context),
          true <- is_boolean(auto_compact),
@@ -175,6 +177,7 @@ defmodule AB.Agent.Options do
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
          "mode" => Atom.to_string(mode),
+         "tool_preset" => to_string(tool_preset),
          "shell_backend" => Atom.to_string(shell_backend),
          "editable_context" => editable_context,
          "auto_compact" => auto_compact,

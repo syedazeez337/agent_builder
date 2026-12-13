@@ -1,10 +1,11 @@
 defmodule AB.Agent.Completion do
   @moduledoc """
-  Evidence-based completion gate for `AB.Agent.Engine`.
+  Evidence-based completion gate for `AB.Agent.Engine` (v2).
 
-  Tracks bounded, journaled execution state (workspace mutations, last tool
-  outcome, and verification nudges) so the engine does not accept premature
-  completion after a failed tool call or unverified file edit while always
+  Tracks bounded, journaled execution state using typed tool classifications
+  (`:inspection`, `:mutation`, `:verification`, `:pending_job`, `:failed`) so
+  read-only inspection (`read_file`, `search`, `list_files`) or background job
+  launches never masquerade as post-mutation verification, while always
   respecting deadlines and bounding retries.
   """
 
@@ -13,6 +14,7 @@ defmodule AB.Agent.Completion do
   @max_nudges 1
   @min_remaining_ms 25_000
   @mutating_tools MapSet.new(["edit_file", "write_file", "create_file"])
+  @inspection_tools MapSet.new(["read_file", "search", "list_files"])
 
   @type state :: %{required(String.t()) => term()}
 
@@ -31,22 +33,43 @@ defmodule AB.Agent.Completion do
 
   @doc """
   Updates the completion state after a tool execution finishes.
-  """
-  @spec record_tool(state() | nil, String.t(), boolean()) :: state()
-  def record_tool(nil, tool_name, ok?), do: record_tool(initial(false), tool_name, ok?)
 
-  def record_tool(%{} = state, tool_name, ok?) when is_binary(tool_name) do
+  Accepts optional `args` and `exit_code` to distinguish verification commands
+  from read-only inspections and background job launches.
+  """
+  @spec record_tool(state() | nil, String.t(), boolean(), map() | nil, integer() | nil) :: state()
+  def record_tool(state, tool_name, ok?, args \\ nil, exit_code \\ nil)
+
+  def record_tool(nil, tool_name, ok?, args, exit_code),
+    do: record_tool(initial(false), tool_name, ok?, args, exit_code)
+
+  def record_tool(%{} = state, tool_name, ok?, args, exit_code) when is_binary(tool_name) do
     rev = (state["revision"] || 0) + 1
     mutating? = MapSet.member?(@mutating_tools, tool_name)
+    inspection? = MapSet.member?(@inspection_tools, tool_name)
+    bg_launch? = is_map(args) and Map.get(args, "background") == true
+
+    job_poll? =
+      is_map(args) and is_binary(Map.get(args, "job_id")) and
+        Map.get(args, "job_action") in ["status", "kill"]
+
+    verified_exec? =
+      not mutating? and
+        not inspection? and
+        not bg_launch? and
+        not job_poll? and
+        ok? == true and
+        (is_nil(exit_code) or exit_code == 0)
 
     state
     |> Map.put("revision", rev)
     |> Map.put("last_tool_ok", ok? == true)
     |> then(fn s ->
-      if mutating?, do: Map.put(s, "last_mutation_rev", rev), else: s
+      # Only a committed (successful) edit advances the mutation revision.
+      if mutating? and ok? == true, do: Map.put(s, "last_mutation_rev", rev), else: s
     end)
     |> then(fn s ->
-      if not mutating? and ok? == true, do: Map.put(s, "last_ok_exec_rev", rev), else: s
+      if verified_exec?, do: Map.put(s, "last_ok_exec_rev", rev), else: s
     end)
   end
 

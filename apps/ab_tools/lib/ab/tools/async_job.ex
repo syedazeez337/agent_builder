@@ -17,6 +17,7 @@ defmodule AB.Tools.AsyncJob do
 
   @max_heap_words 8_000_000
   @default_idle_ttl_ms 300_000
+  @max_waiters 8
 
   @doc "Child spec for `DynamicSupervisor`."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
@@ -50,6 +51,7 @@ defmodule AB.Tools.AsyncJob do
 
     child_opts = [
       job_id: job_id,
+      run_id: context.run_id,
       command: command,
       cwd: cwd,
       context: context,
@@ -64,22 +66,25 @@ defmodule AB.Tools.AsyncJob do
   end
 
   @doc "Returns current job status (`running`, `completed`, `failed`, or `killed`)."
-  @spec status(String.t()) :: {:ok, map()} | {:error, :not_found}
-  def status(job_id) when is_binary(job_id) do
-    call_job(job_id, :status, 5_000)
+  @spec status(String.t(), String.t() | nil) ::
+          {:ok, map()} | {:error, :not_found | :unauthorized | :job_timeout}
+  def status(job_id, run_id \\ nil) when is_binary(job_id) do
+    call_job(job_id, {:status, run_id}, 5_000)
   end
 
   @doc "Waits up to `wait_ms` for `job_id` to finish and returns its current status/result."
-  @spec await(String.t(), pos_integer()) :: {:ok, map()} | {:error, :not_found}
-  def await(job_id, wait_ms \\ 30_000)
+  @spec await(String.t(), pos_integer(), String.t() | nil) ::
+          {:ok, map()} | {:error, :not_found | :unauthorized | :job_timeout | :too_many_waiters}
+  def await(job_id, wait_ms \\ 30_000, run_id \\ nil)
       when is_binary(job_id) and is_integer(wait_ms) and wait_ms > 0 do
-    call_job(job_id, {:await, wait_ms}, wait_ms + 2_000)
+    call_job(job_id, {:await, wait_ms, run_id}, wait_ms + 2_000)
   end
 
   @doc "Cancels and terminates `job_id` cleanly."
-  @spec kill_job(String.t()) :: {:ok, map()} | {:error, :not_found}
-  def kill_job(job_id) when is_binary(job_id) do
-    call_job(job_id, :kill, 5_000)
+  @spec kill_job(String.t(), String.t() | nil) ::
+          {:ok, map()} | {:error, :not_found | :unauthorized | :job_timeout}
+  def kill_job(job_id, run_id \\ nil) when is_binary(job_id) do
+    call_job(job_id, {:kill, run_id}, 5_000)
   end
 
   defp call_job(job_id, msg, timeout) do
@@ -88,6 +93,7 @@ defmodule AB.Tools.AsyncJob do
         try do
           GenServer.call(pid, msg, timeout)
         catch
+          :exit, {:timeout, _} -> {:error, :job_timeout}
           :exit, _ -> {:error, :not_found}
         end
 
@@ -100,6 +106,7 @@ defmodule AB.Tools.AsyncJob do
   def init(opts) do
     Process.flag(:trap_exit, true)
     job_id = Keyword.fetch!(opts, :job_id)
+    run_id = Keyword.get(opts, :run_id)
     command = Keyword.fetch!(opts, :command)
     cwd = Keyword.fetch!(opts, :cwd)
     context = Keyword.fetch!(opts, :context)
@@ -120,6 +127,7 @@ defmodule AB.Tools.AsyncJob do
     {:ok,
      %{
        job_id: job_id,
+       run_id: run_id,
        cwd: cwd,
        status: :running,
        started_ms: System.monotonic_time(:millisecond),
@@ -132,29 +140,57 @@ defmodule AB.Tools.AsyncJob do
   end
 
   @impl GenServer
-  def handle_call(:status, _from, state) do
-    {:reply, {:ok, build_status(state)}, state}
+  def handle_call({:status, req_run_id}, _from, state) do
+    if authorized_run?(state.run_id, req_run_id) do
+      {:reply, {:ok, build_status(state)}, state}
+    else
+      {:reply, {:error, :unauthorized}, state}
+    end
   end
 
-  def handle_call({:await, wait_ms}, from, %{status: :running} = state) do
-    ref = Process.send_after(self(), {:wait_timeout, from}, wait_ms)
-    {:noreply, %{state | waiters: [{from, ref} | state.waiters]}}
+  def handle_call({:await, wait_ms, req_run_id}, from, %{status: :running} = state) do
+    cond do
+      not authorized_run?(state.run_id, req_run_id) ->
+        {:reply, {:error, :unauthorized}, state}
+
+      length(state.waiters) >= @max_waiters ->
+        {:reply, {:error, :too_many_waiters}, state}
+
+      true ->
+        ref = Process.send_after(self(), {:wait_timeout, from}, wait_ms)
+        {:noreply, %{state | waiters: [{from, ref} | state.waiters]}}
+    end
   end
 
-  def handle_call({:await, _wait_ms}, _from, state) do
-    {:reply, {:ok, build_status(state)}, state}
+  def handle_call({:await, _wait_ms, req_run_id}, _from, state) do
+    if authorized_run?(state.run_id, req_run_id) do
+      {:reply, {:ok, build_status(state)}, state}
+    else
+      {:reply, {:error, :unauthorized}, state}
+    end
   end
 
-  def handle_call(:kill, _from, state) do
-    state = cancel_worker(state)
-    payload = build_status(state)
-    {:stop, :normal, {:ok, payload}, state}
+  def handle_call({:kill, req_run_id}, _from, state) do
+    if authorized_run?(state.run_id, req_run_id) do
+      state = cancel_worker(state)
+      payload = build_status(state)
+      {:stop, :normal, {:ok, payload}, state}
+    else
+      {:reply, {:error, :unauthorized}, state}
+    end
   end
+
+  defp authorized_run?(_job_run_id, nil), do: true
+  defp authorized_run?(nil, _req_run_id), do: true
+  defp authorized_run?(same, same), do: true
+  defp authorized_run?(_, _), do: false
 
   @impl GenServer
   def handle_info({:job_done, result}, %{status: :running} = state) do
     next_status =
       case result do
+        {:ok, %{"exit_code" => 0}} -> :completed
+        {:ok, %{"exit_code" => code}} when is_integer(code) -> :failed
         {:ok, _} -> :completed
         {:error, _} -> :failed
       end

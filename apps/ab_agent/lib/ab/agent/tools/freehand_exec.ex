@@ -93,11 +93,31 @@ defmodule AB.Agent.Tools.FreehandExec do
   @doc "Executes `command` in `context.worktree` using the selected backend (first-class `:elish` by default)."
   @spec call(map(), Context.t(), AB.Tools.Tool.deadline_ms()) :: AB.Tools.Tool.call_result()
   @impl AB.Tools.Tool
-  def call(%{"job_id" => job_id} = input, _context, _deadline) when is_binary(job_id) do
+  def call(%{"command" => _, "job_id" => _}, _context, _deadline) do
+    {:error, :ambiguous_command_and_job_id}
+  end
+
+  def call(%{"job_id" => job_id} = input, %Context{} = context, deadline)
+      when is_binary(job_id) do
     case Map.get(input, "job_action", "wait") do
-      "status" -> AsyncJob.status(job_id)
-      "kill" -> AsyncJob.kill_job(job_id)
-      _ -> AsyncJob.await(job_id, Map.get(input, "wait_s", 30) * 1_000)
+      "status" ->
+        AsyncJob.status(job_id, context.run_id)
+
+      "kill" ->
+        AsyncJob.kill_job(job_id, context.run_id)
+
+      _ ->
+        requested_ms = Map.get(input, "wait_s", 30) * 1_000
+
+        clamped_ms =
+          if is_integer(deadline) do
+            remaining = max(deadline - System.monotonic_time(:millisecond) - 1_000, 500)
+            min(requested_ms, remaining)
+          else
+            requested_ms
+          end
+
+        AsyncJob.await(job_id, clamped_ms, context.run_id)
     end
   end
 
@@ -203,7 +223,7 @@ defmodule AB.Agent.Tools.FreehandExec do
     end
   end
 
-  defp extract_mcp_exit_code(other), do: {0, inspect(other)}
+  defp extract_mcp_exit_code(other), do: {nil, inspect(other)}
 
   defp mcp_bridge(%Context{metadata: metadata}) when is_map(metadata) do
     Map.get(metadata, :mcp_bridge) ||

@@ -12,7 +12,7 @@ defmodule AB.Tools.Native.CreateFile do
 
   alias AB.Observe.Clock
   alias AB.Platform.Files
-  alias AB.Tools.{Context, Tool}
+  alias AB.Tools.{Context, FileCache, Tool}
   alias AB.Tools.Native.{Lines, PathGuard}
 
   @max_file_bytes 2 * 1024 * 1024
@@ -75,6 +75,8 @@ defmodule AB.Tools.Native.CreateFile do
          {:ok, canonical} <- PathGuard.verify_new(path, context),
          :ok <- ensure_parent_dir(canonical, create_parents?),
          {:ok, _written_path} <- Files.write_new(canonical, content) do
+      FileCache.invalidate(canonical)
+
       {:ok,
        %{
          "path" => PathGuard.display_path(canonical, context.worktree),

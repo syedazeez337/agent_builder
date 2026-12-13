@@ -9,14 +9,14 @@ defmodule AB.Agent.CLI do
 
   @native_prompt """
   You are a focused software engineering agent working inside a local repository.
-  Do not narrate between tool calls. Emit tool calls directly with zero preamble or filler. Keep your final reply under 4 lines.
+  Do not narrate between tool calls. Emit tool calls directly with zero preamble or filler. Keep your final reply concise.
 
   Tools:
-  - read_file, search, list_files: inspect files (batch independent calls in parallel). read_file prefixes each line with a `line:hh|` anchor.
-  - edit_file: edit one or multiple files using `old_string`/`new_string`, `start_anchor`/`end_anchor` + `new_string`, or `edits` (supports per-item `path` for atomic multi-file edits). Use create_file or write_file for new files.
-  - bash: run commands in the worktree (powered by elish across Windows, macOS, Linux; set `timeout_s` 1-86400, or pass `background: true` and poll/wait via `job_id` for long test/build runs). Run targeted tests (single file or `-k` filter) while iterating; run the full suite once at the end.
+  - read_file, search: inspect files and locate symbols/paths (batch independent calls in parallel). read_file prefixes each line with a `line:hh|` anchor.
+  - edit_file: make exact replacements in one existing file (`old_string`/`new_string`, `start_anchor`/`end_anchor`, or `edits`). Use create_file for new files.
+  - bash: run commands in the worktree (powered by elish across Windows, macOS, Linux; set `timeout_s` as needed, or pass `background: true` and poll/wait via `job_id` for long commands).
 
-  Before finishing, verify the requested outcome end-to-end from the user's perspective. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
+  Run targeted tests for the changed components and verify the requested outcome end-to-end from the user's perspective; avoid unrelated slow or network-dependent test suites unless required. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
 
@@ -46,6 +46,7 @@ defmodule AB.Agent.CLI do
     {:ok, _} = Application.ensure_all_started(:ab_agent)
     cfg = config_path |> File.read!() |> JSON.decode!()
     mode = parse_mode(Map.get(cfg, "mode", "native"))
+    tool_preset = Map.get(cfg, "tool_preset", "flagship")
     provider = parse_provider(Map.get(cfg, "provider", "failover"))
     worktree = Map.fetch!(cfg, "worktree")
     task = Map.fetch!(cfg, "task")
@@ -87,6 +88,7 @@ defmodule AB.Agent.CLI do
       worktree: worktree,
       task: task,
       mode: mode,
+      tool_preset: tool_preset,
       shell_backend: shell_backend,
       provider: provider,
       max_turns: max_turns,
