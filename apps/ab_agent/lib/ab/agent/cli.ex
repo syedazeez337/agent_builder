@@ -20,8 +20,8 @@ defmodule AB.Agent.CLI do
   - Issue all independent tool calls in one response (group related searches and reads together; submit independent source and test edits together; use one atomic `edits` list for multiple changes to the same file).
   - Prefer `read_file`, `search`, and `edit_file` over `bash` for reading, searching, and editing files.
   - Never download packages or create new virtualenvs when local dependencies are already installed.
-  - Run focused verification (targeted test files or filters, avoiding slow or network-dependent suites) and verify the requested outcome end-to-end through the public API or CLI entrypoint.
-  - Stop as soon as the requested behavior is verified. State any remaining uncertainty honestly.
+  - Run focused verification (targeted test files or filters, avoiding slow or network-dependent suites) and verify the requested outcome end-to-end through the public API or CLI entrypoint with realistic inputs (not only direct unit helpers or isolated converters).
+  - If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
 
