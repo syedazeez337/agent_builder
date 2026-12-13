@@ -48,4 +48,21 @@ defmodule AB.Agent.CascadeAndCompactionTest do
     snap = %{"provider" => "mock", "turns" => 0, "recent_tools" => []}
     assert {nil, :disabled} = Cascade.route(snap, :turn)
   end
+
+  test "adaptive reasoning_effort routes initial diagnosis and errors to :low and routine turns to :minimal" do
+    snap = %{
+      "provider" => "openai_compatible",
+      "reasoning_effort" => "adaptive",
+      "turns" => 0,
+      "recent_tools" => []
+    }
+
+    assert {:low, :initial_diagnosis} = Cascade.route(snap, :turn)
+    assert {:minimal, :exec_turn} = Cascade.route(%{snap | "turns" => 2}, :turn)
+
+    failed = Cascade.record_tool_call([], "edit_file", %{"path" => "a.py"}, false)
+
+    assert {:low, :single_error_recovery} =
+             Cascade.route(%{snap | "turns" => 3, "recent_tools" => failed}, :turn)
+  end
 end

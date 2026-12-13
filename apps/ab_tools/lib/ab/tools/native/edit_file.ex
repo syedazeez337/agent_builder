@@ -34,8 +34,9 @@ defmodule AB.Tools.Native.EditFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Edit an existing UTF-8 file by exact string match, 1-based line range, hashline anchors " <>
-      "(start_anchor/end_anchor), or an atomic list of string edits (edits). Preserves line endings."
+    "Edit an existing UTF-8 file. Prefer exact string replacement (path + old_string + new_string) " <>
+      "or an atomic edits list (path + edits: [{old_string, new_string}]) for multiple changes in one file. " <>
+      "Omit snapshot unless you copied the exact snapshot tag from read_file. Preserves line endings."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `edit_file`."

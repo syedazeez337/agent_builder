@@ -12,11 +12,16 @@ defmodule AB.Agent.CLI do
   Do not narrate between tool calls. Emit tool calls directly with zero preamble or filler. Keep your final reply concise.
 
   Tools:
-  - read_file, search: inspect files and locate symbols/paths (batch independent calls in parallel). read_file prefixes each line with a `line:hh|` anchor.
-  - edit_file: make exact replacements in one existing file (`old_string`/`new_string`, `start_anchor`/`end_anchor`, or `edits`). Use create_file for new files.
-  - bash: run tests, git, and build commands in the worktree (powered by elish; set `timeout_s` as needed, or pass `background: true` and poll/wait via `job_id` for long commands). Prefer read_file, search, and edit_file over bash for reading, searching, and editing files.
+  - read_file, search: inspect files and locate symbols/paths in-process.
+  - edit_file: edit an existing file using `path` + `old_string`/`new_string`, or `path` + `edits` (`[{old_string, new_string}]`) for multiple changes to one file. Omit `snapshot` unless you copied the exact tag from `read_file`. Use `create_file` for new files.
+  - bash: run tests, git, and build commands in the worktree (powered by elish; pass `timeout_s` explicitly for long suites, or `background: true` + `job_id` to overlap work).
 
-  Run targeted tests for the changed components and verify the requested outcome end-to-end through the public API or CLI entrypoint (not only direct unit helpers); avoid unrelated slow or network-dependent test suites unless required. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
+  Execution contract:
+  - Issue all independent tool calls in one response (group related searches and reads together; submit independent source and test edits together; use one atomic `edits` list for multiple changes to the same file).
+  - Prefer `read_file`, `search`, and `edit_file` over `bash` for reading, searching, and editing files.
+  - Never download packages or create new virtualenvs when local dependencies are already installed.
+  - Run focused verification (targeted test files or filters, avoiding slow or network-dependent suites) and verify the requested outcome end-to-end through the public API or CLI entrypoint.
+  - Stop as soon as the requested behavior is verified. State any remaining uncertainty honestly.
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
 

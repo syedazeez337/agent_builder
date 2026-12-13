@@ -154,9 +154,14 @@ defmodule AB.Agent.Options do
 
       reasoning_effort =
         case Keyword.get(opts, :reasoning_effort) do
-          e when e in [:none, :minimal, :low, :medium, :high] -> Atom.to_string(e)
-          e when is_binary(e) and e in ["none", "minimal", "low", "medium", "high"] -> e
-          _ -> nil
+          e when e in [:none, :minimal, :low, :medium, :high, :adaptive] ->
+            Atom.to_string(e)
+
+          e when is_binary(e) and e in ["none", "minimal", "low", "medium", "high", "adaptive"] ->
+            e
+
+          _ ->
+            nil
         end
 
       adaptive_reasoning =

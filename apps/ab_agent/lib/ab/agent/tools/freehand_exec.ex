@@ -23,8 +23,10 @@ defmodule AB.Agent.Tools.FreehandExec do
   alias AB.Tools.{AsyncJob, Context, Elish, Redact}
 
   @default_timeout_s 120
+  @default_test_timeout_s 25
   @max_timeout_s 86_400
   @max_output_bytes 65_536
+  @test_runner_re ~r/(?:^|[;&|]\s*|\s)(?:pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|mix\s+test|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|jest|vitest|rspec|phpunit)(?:\s|$)/i
 
   @type backend :: :elish | :elish_mcp | :fastsh
 
@@ -138,21 +140,49 @@ defmodule AB.Agent.Tools.FreehandExec do
 
   def call(%{"command" => command} = input, %Context{} = context, deadline)
       when is_binary(command) do
-    timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
+    explicit_timeout? = Map.has_key?(input, "timeout_s")
+    test_runner? = not explicit_timeout? and exploratory_test_command?(command)
 
-    case {backend(context), mcp_bridge(context)} do
-      {:elish_mcp, bridge} when not is_nil(bridge) ->
-        call_via_mcp(bridge, "elish", command, timeout_ms, context, deadline)
+    timeout_s =
+      cond do
+        explicit_timeout? -> Map.get(input, "timeout_s")
+        test_runner? -> @default_test_timeout_s
+        true -> @default_timeout_s
+      end
 
-      {:fastsh, bridge} when not is_nil(bridge) ->
-        call_via_mcp(bridge, "fastsh", command, timeout_ms, context, deadline)
+    timeout_ms = timeout_s * 1_000
 
-      _ ->
-        call_in_process_elish(command, timeout_ms, context, deadline)
+    result =
+      case {backend(context), mcp_bridge(context)} do
+        {:elish_mcp, bridge} when not is_nil(bridge) ->
+          call_via_mcp(bridge, "elish", command, timeout_ms, context, deadline)
+
+        {:fastsh, bridge} when not is_nil(bridge) ->
+          call_via_mcp(bridge, "fastsh", command, timeout_ms, context, deadline)
+
+        _ ->
+          call_in_process_elish(command, timeout_ms, context, deadline)
+      end
+
+    case result do
+      {:error, %{"error" => "command_timeout"} = err} when test_runner? ->
+        hint =
+          "\n[verification_timeout: exploratory test command timed out after #{timeout_s}s. " <>
+            "Run a focused test file or filter (e.g. -k / -m 'not remote'), or pass timeout_s explicitly if a full suite is required.]"
+
+        {:error, Map.update(err, "output", hint, &(&1 <> hint))}
+
+      other ->
+        other
     end
   end
 
   def call(_input, _context, _deadline), do: {:error, :missing_command_or_job_id}
+
+  defp exploratory_test_command?(command) do
+    Regex.match?(@test_runner_re, command) and
+      not Regex.match?(~r/(?:^|[;&|]\s*|\s)timeout\s+\d+/, command)
+  end
 
   defp call_in_process_elish(command, timeout_ms, %Context{} = context, deadline) do
     case Elish.run(command, context.worktree, context,
