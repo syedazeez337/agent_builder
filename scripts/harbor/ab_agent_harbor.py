@@ -27,14 +27,16 @@ class ABAgentHarbor(BaseInstalledAgent):
         return "ab-agent"
 
     def version(self) -> str | None:
-        return "0.2.0"
+        return "0.3.0"
 
     def __init__(
         self,
         *args,
         release_tarball: str | None = None,
-        mode: str = "freehand",
-        reasoning_effort: str | None = None,
+        mode: str = "native",
+        tool_preset: str = "flagship",
+        reasoning_effort: str | None = "low",
+        verify_completion: bool = True,
         api_base: str | None = None,
         max_turns: int | None = None,
         max_tokens: int | None = None,
@@ -46,7 +48,9 @@ class ABAgentHarbor(BaseInstalledAgent):
         super().__init__(*args, **kwargs)
         self.release_tarball = release_tarball or os.environ.get("AB_AGENT_RELEASE_TARBALL")
         self.mode = mode
+        self.tool_preset = tool_preset
         self.reasoning_effort = reasoning_effort
+        self.verify_completion = verify_completion
         self.api_base = (
             api_base
             or os.environ.get("OPENAI_BASE_URL")
@@ -139,6 +143,7 @@ class ABAgentHarbor(BaseInstalledAgent):
 
         cfg: dict[str, Any] = {
             "mode": self.mode,
+            "tool_preset": self.tool_preset,
             "shell_backend": "elish",
             "provider": provider,
             "model": model_name,
@@ -149,7 +154,8 @@ class ABAgentHarbor(BaseInstalledAgent):
             "trajectory_path": trajectory_path,
             "wall_ms": effective_wall_ms,
             "allow_reasoning_effort": True,
-            "adaptive_reasoning": False,
+            "adaptive_reasoning": self.reasoning_effort == "adaptive",
+            "verify_completion": self.verify_completion,
             "exit_on_failure": True,
         }
         if self.max_turns is not None:
