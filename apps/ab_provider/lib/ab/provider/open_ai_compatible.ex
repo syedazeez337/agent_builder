@@ -428,6 +428,12 @@ defmodule AB.Provider.OpenAICompatible do
       }
 
       usage =
+        case get_in(counts, ["completion_tokens_details", "reasoning_tokens"]) do
+          rt when is_integer(rt) and rt >= 0 -> Map.put(usage, :reasoning_tokens, rt)
+          _ -> usage
+        end
+
+      usage =
         case Map.get(counts, "cost") do
           cost when is_number(cost) and cost >= 0 -> Map.put(usage, :provider_reported_cost, cost)
           _ -> usage

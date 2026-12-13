@@ -16,7 +16,7 @@ defmodule AB.Agent.CLI do
   - edit_file: make exact replacements in one existing file (`old_string`/`new_string`, `start_anchor`/`end_anchor`, or `edits`). Use create_file for new files.
   - bash: run commands in the worktree (powered by elish across Windows, macOS, Linux; set `timeout_s` as needed, or pass `background: true` and poll/wait via `job_id` for long commands).
 
-  Run targeted tests for the changed components and verify the requested outcome end-to-end from the user's perspective; avoid unrelated slow or network-dependent test suites unless required. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
+  Run targeted tests for the changed components and verify the requested outcome end-to-end through the public API or CLI entrypoint (not only direct unit helpers); avoid unrelated slow or network-dependent test suites unless required. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
   """
 

@@ -86,17 +86,24 @@ defmodule AB.Agent.ATIF do
         })
 
       {:turn_usage, %{} = meta} ->
-        append(path, %{
-          "type" => "model_turn",
-          "session_id" => session_id,
-          "turn" => meta.turn,
-          "stop_reason" => to_string(meta.stop_reason),
-          "uncached_input_tokens" => meta.input_tokens,
-          "output_tokens" => meta.output_tokens,
-          "cache_read_tokens" => meta.cache_read_tokens,
-          "cache_write_tokens" => meta.cache_write_tokens,
-          "cost_nano_usd" => meta.cost_nano_usd
-        })
+        record =
+          %{
+            "type" => "model_turn",
+            "session_id" => session_id,
+            "turn" => meta.turn,
+            "stop_reason" => to_string(meta.stop_reason),
+            "uncached_input_tokens" => meta.input_tokens,
+            "output_tokens" => meta.output_tokens,
+            "cache_read_tokens" => meta.cache_read_tokens,
+            "cache_write_tokens" => meta.cache_write_tokens,
+            "cost_nano_usd" => meta.cost_nano_usd
+          }
+          |> maybe_put("reasoning_tokens", Map.get(meta, :reasoning_tokens))
+          |> maybe_put("model_ms", Map.get(meta, :model_ms))
+          |> maybe_put("ttft_ms", Map.get(meta, :ttft_ms))
+          |> maybe_put("journal_ms", Map.get(meta, :journal_ms))
+
+        append(path, record)
 
       {:tool_done, %{} = meta} ->
         record =

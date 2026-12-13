@@ -1,7 +1,7 @@
 defmodule AB.Agent.Engine do
   @moduledoc false
 
-  alias AB.Agent.{Cascade, Completion, Options, Result, Store}
+  alias AB.Agent.{Cascade, Completion, Observation, Options, Result, Store}
   alias AB.Observe.Clock
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
@@ -278,6 +278,8 @@ defmodule AB.Agent.Engine do
         }
 
         emit(runtime, {:model_started, %{turn: (snapshot["turns"] || 0) + 1, kind: kind}})
+        model_started_ms = System.monotonic_time(:millisecond)
+        Process.delete(:ab_first_delta_ms)
 
         outcome =
           with {:ok, adapter, options} <-
@@ -291,6 +293,14 @@ defmodule AB.Agent.Engine do
             adapter.turn(request, options)
           end
 
+        model_ms = max(System.monotonic_time(:millisecond) - model_started_ms, 0)
+
+        ttft_ms =
+          case Process.delete(:ab_first_delta_ms) do
+            first when is_integer(first) -> max(first - model_started_ms, 0)
+            _ -> nil
+          end
+
         handle_model_outcome(
           outcome,
           request,
@@ -299,7 +309,8 @@ defmodule AB.Agent.Engine do
           {intent, seq},
           runtime,
           kind,
-          deadline
+          deadline,
+          %{model_ms: model_ms, ttft_ms: ttft_ms}
         )
       end
     end
@@ -313,7 +324,8 @@ defmodule AB.Agent.Engine do
          {intent, _},
          runtime,
          kind,
-         _deadline
+         _deadline,
+         timing
        ) do
     secrets = Options.secrets()
 
@@ -328,9 +340,19 @@ defmodule AB.Agent.Engine do
       |> apply_response(response, secrets, kind)
       |> maybe_write_transcript(store)
 
+    journal_started_ms = System.monotonic_time(:millisecond)
+
     with {:ok, _, _, _} = checkpoint <- record_model(store, intent, :succeeded, updated, target) do
+      journal_ms = max(System.monotonic_time(:millisecond) - journal_started_ms, 0)
       emit(runtime, {:model_finished, target})
-      emit_turn_usage(runtime, updated["turns"], response)
+
+      emit_turn_usage(
+        runtime,
+        updated["turns"],
+        response,
+        Map.put(timing, :journal_ms, journal_ms)
+      )
+
       checkpoint
     end
   end
@@ -343,7 +365,8 @@ defmodule AB.Agent.Engine do
          {intent, seq},
          runtime,
          _kind,
-         deadline
+         deadline,
+         _timing
        )
        when type in @retryable_model_errors do
     max_retries = max_model_retries(snapshot)
@@ -396,6 +419,7 @@ defmodule AB.Agent.Engine do
          store,
          snapshot,
          {intent, _},
+         _,
          _,
          _,
          _
@@ -1367,20 +1391,15 @@ defmodule AB.Agent.Engine do
 
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
-    body = middle_truncate(output, 12_000, 5_000, 6_000, nil, opts)
+    cleaned = Observation.clean_shell_output(output)
+    body = middle_truncate(cleaned, 6_000, 1_500, 3_800, nil, opts)
     "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
   end
 
   defp format_tool_payload(%{"matches" => matches} = map, opts) when is_list(matches) do
-    lines =
-      Enum.map(matches, fn
-        %{"path" => p, "line" => l, "text" => t} -> "#{p}:#{l}: #{t}"
-        other -> JSON.encode!(other)
-      end)
-
     truncated_note = if Map.get(map, "truncated"), do: "\n[search truncated]", else: ""
-    text = Enum.join(lines, "\n") <> truncated_note
-    middle_truncate(text, 12_000, 6_000, 4_000, nil, opts)
+    text = Observation.format_grouped_matches(matches) <> truncated_note
+    middle_truncate(text, 6_000, 3_000, 2_500, nil, opts)
   end
 
   defp format_tool_payload(output, opts),
@@ -1754,17 +1773,40 @@ defmodule AB.Agent.Engine do
 
   defp event_callback(runtime) do
     fn
-      {:text_delta, _} -> emit(runtime, {:provider, :text_delta})
-      {:reasoning_delta, _} -> emit(runtime, {:provider, :reasoning_delta})
-      {:tool_input_delta, _, _} -> emit(runtime, {:provider, :tool_input_delta})
-      {:gateway_rejected, _, _, _} = event -> emit(runtime, event)
-      {kind, _} -> emit(runtime, {:provider, kind})
-      {:tool_use_start, _, _, _} -> emit(runtime, {:provider, :tool_use_start})
-      {:tool_use_stop, _, _} -> emit(runtime, {:provider, :tool_use_stop})
+      {:text_delta, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :text_delta})
+
+      {:reasoning_delta, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :reasoning_delta})
+
+      {:tool_input_delta, _, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :tool_input_delta})
+
+      {:gateway_rejected, _, _, _} = event ->
+        emit(runtime, event)
+
+      {kind, _} ->
+        emit(runtime, {:provider, kind})
+
+      {:tool_use_start, _, _, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :tool_use_start})
+
+      {:tool_use_stop, _, _} ->
+        emit(runtime, {:provider, :tool_use_stop})
     end
   end
 
-  defp emit_turn_usage(runtime, turn, response) do
+  defp mark_first_delta do
+    if is_nil(Process.get(:ab_first_delta_ms)) do
+      Process.put(:ab_first_delta_ms, System.monotonic_time(:millisecond))
+    end
+  end
+
+  defp emit_turn_usage(runtime, turn, response, timing) do
     case response.usage do
       %Usage{} = usage ->
         # Provider adapters (OpenAICompatible, Anthropic) already normalize
@@ -1790,9 +1832,13 @@ defmodule AB.Agent.Engine do
             stop_reason: response.stop_reason,
             input_tokens: uncached_in,
             output_tokens: usage.output_tokens || 0,
+            reasoning_tokens: usage.reasoning_tokens,
             cache_read_tokens: usage.cache_read_tokens || 0,
             cache_write_tokens: usage.cache_write_tokens || 0,
-            cost_nano_usd: cost_nano
+            cost_nano_usd: cost_nano,
+            model_ms: Map.get(timing, :model_ms),
+            ttft_ms: Map.get(timing, :ttft_ms),
+            journal_ms: Map.get(timing, :journal_ms)
           }
         })
 
