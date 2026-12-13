@@ -14,7 +14,7 @@ defmodule AB.Agent.CLI do
   Tools:
   - read_file, search: inspect files and locate symbols/paths (batch independent calls in parallel). read_file prefixes each line with a `line:hh|` anchor.
   - edit_file: make exact replacements in one existing file (`old_string`/`new_string`, `start_anchor`/`end_anchor`, or `edits`). Use create_file for new files.
-  - bash: run commands in the worktree (powered by elish across Windows, macOS, Linux; set `timeout_s` as needed, or pass `background: true` and poll/wait via `job_id` for long commands).
+  - bash: run tests, git, and build commands in the worktree (powered by elish; set `timeout_s` as needed, or pass `background: true` and poll/wait via `job_id` for long commands). Prefer read_file, search, and edit_file over bash for reading, searching, and editing files.
 
   Run targeted tests for the changed components and verify the requested outcome end-to-end through the public API or CLI entrypoint (not only direct unit helpers); avoid unrelated slow or network-dependent test suites unless required. For requests involving multiple results, check completeness. If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
   A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.

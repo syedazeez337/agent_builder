@@ -25,7 +25,7 @@ defmodule AB.Tools.Elish do
 
   alias AB.Observe.Clock
   alias AB.Platform.Executable
-  alias AB.Tools.{Context, PwshSession, Redact}
+  alias AB.Tools.{Context, PwshSession, Redact, UnixSession}
   alias AB.Tools.Elish.{Builtins, Parser}
   alias AB.Tools.Native.{Digest, PathGuard, Shell}
 
@@ -343,51 +343,64 @@ defmodule AB.Tools.Elish do
          deadline,
          opts
        ) do
-    case resolve_executable_cached(program) do
-      {:ok, resolved_path} ->
-        shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 4_096)
+    if use_unix_session?() do
+      run_shell_fallback(
+        command,
+        canonical_cwd,
+        context,
+        timeout_ms,
+        max_output_bytes,
+        compact?,
+        deadline,
+        opts
+      )
+    else
+      case resolve_executable_cached(program) do
+        {:ok, resolved_path} ->
+          shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 4_096)
 
-        case Shell.call(
-               %{
-                 "command" => resolved_path,
-                 "args" => args,
-                 "cwd" => canonical_cwd,
-                 "timeout_ms" => timeout_ms,
-                 "max_output_bytes" => shell_max,
-                 "output_mode" => if(compact?, do: "digest", else: "head_tail")
-               },
-               context,
-               deadline
-             ) do
-          {:ok, res} ->
-            raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
+          case Shell.call(
+                 %{
+                   "command" => resolved_path,
+                   "args" => args,
+                   "cwd" => canonical_cwd,
+                   "timeout_ms" => timeout_ms,
+                   "max_output_bytes" => shell_max,
+                   "output_mode" => if(compact?, do: "digest", else: "head_tail")
+                 },
+                 context,
+                 deadline
+               ) do
+            {:ok, res} ->
+              raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
 
-            {:ok,
-             format_output(
-               raw_out,
-               res["exit_code"],
-               canonical_cwd,
-               max_output_bytes,
-               compact?,
-               context,
-               :direct
-             )}
+              {:ok,
+               format_output(
+                 raw_out,
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :direct
+               )}
 
-          {:error, _} = err ->
-            err
-        end
+            {:error, _} = err ->
+              err
+          end
 
-      {:error, _} ->
-        run_shell_fallback(
-          command,
-          canonical_cwd,
-          context,
-          timeout_ms,
-          max_output_bytes,
-          compact?,
-          deadline,
-          opts
-        )
+        {:error, _} ->
+          run_shell_fallback(
+            command,
+            canonical_cwd,
+            context,
+            timeout_ms,
+            max_output_bytes,
+            compact?,
+            deadline,
+            opts
+          )
+      end
     end
   end
 
@@ -431,62 +444,104 @@ defmodule AB.Tools.Elish do
     else
       effective_timeout = min(timeout_ms, max(remaining - 500, 100))
 
-      if use_pwsh_session?() do
-        session_key = Keyword.get(opts, :session_key, {canonical_cwd, context.actor.id})
-        session_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+      cond do
+        use_pwsh_session?() ->
+          session_key = Keyword.get(opts, :session_key, {canonical_cwd, context.actor.id})
 
-        case PwshSession.exec(session_key, command, canonical_cwd, effective_timeout, session_max) do
-          {:ok, res} ->
-            {:ok,
-             format_output(
-               res["output"] || "",
-               res["exit_code"],
-               canonical_cwd,
-               max_output_bytes,
-               compact?,
-               context,
-               :session
-             )}
+          session_max =
+            if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
 
-          {:error, %{"error" => _} = structured_err} ->
-            {:error, structured_err}
+          case PwshSession.exec(
+                 session_key,
+                 command,
+                 canonical_cwd,
+                 effective_timeout,
+                 session_max
+               ) do
+            {:ok, res} ->
+              {:ok,
+               format_output(
+                 res["output"] || "",
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :session
+               )}
 
-          {:error, reason} ->
-            {:error, {:process_start_failed, reason}}
-        end
-      else
-        {program, args} = resolve_unix_or_win_shell(command)
-        shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+            {:error, %{"error" => _} = structured_err} ->
+              {:error, structured_err}
 
-        case Shell.call(
-               %{
-                 "command" => program,
-                 "args" => args,
-                 "cwd" => canonical_cwd,
-                 "timeout_ms" => effective_timeout,
-                 "max_output_bytes" => shell_max,
-                 "output_mode" => if(compact?, do: "digest", else: "head_tail")
-               },
-               context,
-               deadline
-             ) do
-          {:ok, res} ->
-            raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
+            {:error, reason} ->
+              {:error, {:process_start_failed, reason}}
+          end
 
-            {:ok,
-             format_output(
-               raw_out,
-               res["exit_code"],
-               canonical_cwd,
-               max_output_bytes,
-               compact?,
-               context,
-               :shell
-             )}
+        use_unix_session?() ->
+          session_key = Keyword.get(opts, :session_key, {canonical_cwd, context.actor.id})
 
-          {:error, _} = err ->
-            err
-        end
+          session_max =
+            if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+
+          case UnixSession.exec(
+                 session_key,
+                 command,
+                 canonical_cwd,
+                 effective_timeout,
+                 session_max
+               ) do
+            {:ok, res} ->
+              {:ok,
+               format_output(
+                 res["output"] || "",
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :session
+               )}
+
+            {:error, %{"error" => _} = structured_err} ->
+              {:error, structured_err}
+
+            {:error, reason} ->
+              {:error, {:process_start_failed, reason}}
+          end
+
+        true ->
+          {program, args} = resolve_unix_or_win_shell(command)
+          shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+
+          case Shell.call(
+                 %{
+                   "command" => program,
+                   "args" => args,
+                   "cwd" => canonical_cwd,
+                   "timeout_ms" => effective_timeout,
+                   "max_output_bytes" => shell_max,
+                   "output_mode" => if(compact?, do: "digest", else: "head_tail")
+                 },
+                 context,
+                 deadline
+               ) do
+            {:ok, res} ->
+              raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
+
+              {:ok,
+               format_output(
+                 raw_out,
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :shell
+               )}
+
+            {:error, _} = err ->
+              err
+          end
       end
     end
   end
@@ -495,6 +550,13 @@ defmodule AB.Tools.Elish do
     match?({:win32, _}, :os.type()) and
       System.get_env("AB_DOCKER_CONTAINER") in [nil, ""] and
       Application.get_env(:ab_tools, :pwsh_session_enabled, true) and
+      Process.whereis(AB.Tools.SessionSupervisor) != nil
+  end
+
+  defp use_unix_session? do
+    not match?({:win32, _}, :os.type()) and
+      System.get_env("AB_DOCKER_CONTAINER") in [nil, ""] and
+      Application.get_env(:ab_tools, :unix_session_enabled, true) and
       Process.whereis(AB.Tools.SessionSupervisor) != nil
   end
 
@@ -509,7 +571,7 @@ defmodule AB.Tools.Elish do
       end
     else
       case Executable.resolve("bash") do
-        {:ok, %Executable{path: p}} -> {p, ["-lc", command]}
+        {:ok, %Executable{path: p}} -> {p, ["--noprofile", "--norc", "-c", command]}
         _ -> {"sh", ["-c", command]}
       end
     end
