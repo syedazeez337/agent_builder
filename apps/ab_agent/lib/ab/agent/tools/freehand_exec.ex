@@ -132,7 +132,8 @@ defmodule AB.Agent.Tools.FreehandExec do
              timeout_ms: timeout_ms,
              deadline: deadline,
              max_output_bytes: @max_output_bytes,
-             session_key: {context.worktree, context.actor}
+             session_key:
+               {:bg, context.worktree, context.actor, System.unique_integer([:positive])}
            ) do
       {:ok, %{"job_id" => job_id, "status" => "running", "cwd" => context.worktree}}
     end

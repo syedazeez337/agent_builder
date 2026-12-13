@@ -15,6 +15,7 @@ defmodule AB.Agent.Completion do
   @min_remaining_ms 25_000
   @mutating_tools MapSet.new(["edit_file", "write_file", "create_file"])
   @inspection_tools MapSet.new(["read_file", "search", "list_files"])
+  @trivial_shell_re ~r/\A\s*(?:pwd|ls(?:\s+[^;&|]*)?|cat\s+[^;&|]*|head\s+[^;&|]*|tail\s+[^;&|]*|echo\s+[^;&|]*|which\s+[^;&|]*|whoami|env|git\s+(?:status|diff|log|branch)(?:\s+[^;&|]*)?)\s*\z/i
 
   @type state :: %{required(String.t()) => term()}
 
@@ -48,18 +49,32 @@ defmodule AB.Agent.Completion do
     mutating? = MapSet.member?(@mutating_tools, tool_name)
     inspection? = MapSet.member?(@inspection_tools, tool_name)
     bg_launch? = is_map(args) and Map.get(args, "background") == true
+    job_call? = is_map(args) and is_binary(Map.get(args, "job_id"))
 
     job_poll? =
-      is_map(args) and is_binary(Map.get(args, "job_id")) and
-        Map.get(args, "job_action") in ["status", "kill"]
+      job_call? and Map.get(args, "job_action") in ["status", "kill"]
+
+    trivial_shell? =
+      tool_name in ["bash", "shell"] and
+        is_map(args) and
+        is_binary(Map.get(args, "command")) and
+        Regex.match?(@trivial_shell_re, Map.get(args, "command"))
+
+    exit_ok? =
+      if job_call? do
+        exit_code == 0
+      else
+        is_nil(exit_code) or exit_code == 0
+      end
 
     verified_exec? =
       not mutating? and
         not inspection? and
         not bg_launch? and
         not job_poll? and
+        not trivial_shell? and
         ok? == true and
-        (is_nil(exit_code) or exit_code == 0)
+        exit_ok?
 
     state
     |> Map.put("revision", rev)

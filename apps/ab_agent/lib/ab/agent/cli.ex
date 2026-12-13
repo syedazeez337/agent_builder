@@ -5,7 +5,11 @@ defmodule AB.Agent.CLI do
   """
 
   alias AB.Agent
-  alias AB.Agent.{ATIF, Result}
+  alias AB.Agent.{ATIF, Result, Server}
+
+  @max_restarts 3
+  @restart_grace_ms 2_000
+  @restart_poll_ms 50
 
   @native_prompt """
   You are a focused software engineering agent working inside a local repository.
@@ -137,22 +141,14 @@ defmodule AB.Agent.CLI do
       end
 
     start_ms = System.monotonic_time(:millisecond)
+    wait_deadline = start_ms + wall_ms + 30_000
 
     payload =
       case Agent.start(opts) do
         {:ok, id, pid} ->
-          ref = Process.monitor(pid)
-
-          res =
-            receive do
-              {:ab_agent_result, ^id, %Result{} = r} -> r
-              {:DOWN, ^ref, :process, _, reason} -> {:down, reason}
-            after
-              wall_ms + 30_000 -> {:error, :timeout}
-            end
-
+          res = await_run(id, pid, wait_deadline, @max_restarts)
           wall = System.monotonic_time(:millisecond) - start_ms
-          format_result(id, mode, res, wall)
+          format_result(id, mode, res, wall, trajectory_path)
 
         {:error, reason} ->
           %{
@@ -190,7 +186,66 @@ defmodule AB.Agent.CLI do
   defp maybe_put_kw(kw, _key, ""), do: kw
   defp maybe_put_kw(kw, key, val), do: Keyword.put(kw, key, val)
 
-  defp format_result(id, mode, %Result{} = r, wall_ms) do
+  defp await_run(id, pid, deadline, restarts) do
+    ref = Process.monitor(pid)
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    outcome =
+      try do
+        receive do
+          {:ab_agent_result, ^id, %Result{} = r} -> {:done, r}
+          {:DOWN, ^ref, :process, _, reason} -> {:down, reason}
+        after
+          remaining -> {:done, {:error, :timeout}}
+        end
+      after
+        Process.demonitor(ref, [:flush])
+      end
+
+    case outcome do
+      {:done, res} ->
+        res
+
+      {:down, reason} when restarts > 0 ->
+        grace = min(deadline, System.monotonic_time(:millisecond) + @restart_grace_ms)
+        follow_restart(id, pid, deadline, restarts, reason, grace)
+
+      {:down, reason} ->
+        {:down, reason}
+    end
+  end
+
+  defp follow_restart(id, previous, deadline, restarts, reason, grace) do
+    remaining = grace - System.monotonic_time(:millisecond)
+
+    case registered_run(id) do
+      pid when is_pid(pid) and pid != previous and remaining > 0 ->
+        await_run(id, pid, deadline, restarts - 1)
+
+      _ when remaining <= 0 ->
+        receive do
+          {:ab_agent_result, ^id, %Result{} = r} -> r
+        after
+          0 -> {:down, reason}
+        end
+
+      _ ->
+        receive do
+          {:ab_agent_result, ^id, %Result{} = r} -> r
+        after
+          min(@restart_poll_ms, remaining) ->
+            follow_restart(id, previous, deadline, restarts, reason, grace)
+        end
+    end
+  end
+
+  defp registered_run(id) do
+    GenServer.whereis(Server.via(id))
+  rescue
+    _ -> nil
+  end
+
+  defp format_result(id, mode, %Result{} = r, wall_ms, _trajectory_path) do
     cost_usd =
       if is_integer(r.cost_nano_usd),
         do: Float.round(r.cost_nano_usd / 1_000_000_000, 8),
@@ -216,18 +271,80 @@ defmodule AB.Agent.CLI do
     }
   end
 
-  defp format_result(id, mode, other, wall_ms) do
+  defp format_result(id, mode, other, wall_ms, trajectory_path) do
+    partial = recover_partial_metrics(trajectory_path)
+
     %{
       "run_id" => id,
       "mode" => Atom.to_string(mode),
       "status" => "failed",
       "reason" => inspect(other),
-      "turns" => 0,
-      "tokens" => 0,
-      "cost_usd" => nil,
+      "turns" => partial.turns,
+      "tokens" => partial.input_tokens + partial.output_tokens,
+      "input_tokens" => partial.input_tokens,
+      "uncached_input_tokens" => partial.uncached_input_tokens,
+      "output_tokens" => partial.output_tokens,
+      "cache_read_tokens" => partial.cache_read_tokens,
+      "cost_nano_usd" => partial.cost_nano_usd,
+      "cost_usd" =>
+        if(partial.cost_nano_usd > 0,
+          do: Float.round(partial.cost_nano_usd / 1_000_000_000, 8),
+          else: nil
+        ),
       "wall_ms" => wall_ms
     }
   end
+
+  defp recover_partial_metrics(path) when is_binary(path) do
+    zero = %{
+      turns: 0,
+      input_tokens: 0,
+      uncached_input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cost_nano_usd: 0
+    }
+
+    case File.read(path) do
+      {:ok, content} ->
+        content
+        |> String.split("\n", trim: true)
+        |> Enum.reduce(zero, fn line, acc ->
+          case JSON.decode(line) do
+            {:ok, %{"type" => "model_turn"} = ev} ->
+              unc = ev["uncached_input_tokens"] || 0
+              cac = ev["cache_read_tokens"] || 0
+              out = ev["output_tokens"] || 0
+              cost = ev["cost_nano_usd"] || 0
+
+              %{
+                turns: acc.turns + 1,
+                input_tokens: acc.input_tokens + unc + cac,
+                uncached_input_tokens: acc.uncached_input_tokens + unc,
+                output_tokens: acc.output_tokens + out,
+                cache_read_tokens: acc.cache_read_tokens + cac,
+                cost_nano_usd: acc.cost_nano_usd + cost
+              }
+
+            _ ->
+              acc
+          end
+        end)
+
+      _ ->
+        zero
+    end
+  end
+
+  defp recover_partial_metrics(_),
+    do: %{
+      turns: 0,
+      input_tokens: 0,
+      uncached_input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cost_nano_usd: 0
+    }
 
   defp parse_budget("infinity"), do: :infinity
   defp parse_budget(nil), do: :infinity

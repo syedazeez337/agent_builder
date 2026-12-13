@@ -27,7 +27,7 @@ class ABAgentHarbor(BaseInstalledAgent):
         return "ab-agent"
 
     def version(self) -> str | None:
-        return "0.3.0"
+        return "0.3.1"
 
     def __init__(
         self,
@@ -128,18 +128,24 @@ class ABAgentHarbor(BaseInstalledAgent):
         else:
             provider = "openai_compatible"
 
-        # Derive task-aware deadline from Harbor's timeout if available (with 15s grace).
+        # Derive task-aware deadline from explicit wall_ms, env override, or Harbor timeout (with 45s grace).
+        env_wall_ms = os.environ.get("AB_AGENT_WALL_MS")
         harbor_timeout_s = getattr(self, "timeout_sec", None) or getattr(
             environment, "timeout_sec", None
         )
-        effective_wall_ms = (
-            self.wall_ms
-            if self.wall_ms is not None
-            else (max(int(harbor_timeout_s) - 15, 30) * 1_000 if harbor_timeout_s else 1_800_000)
-        )
+        if self.wall_ms is not None:
+            effective_wall_ms = int(self.wall_ms)
+        elif env_wall_ms and env_wall_ms.isdigit():
+            effective_wall_ms = int(env_wall_ms)
+        elif harbor_timeout_s:
+            effective_wall_ms = max(int(harbor_timeout_s) - 45, 30) * 1_000
+        else:
+            effective_wall_ms = 1_800_000
 
-        trajectory_path = "/tmp/ab_agent_trajectory.jsonl"
-        output_path = "/tmp/ab_agent_result.json"
+        # Stream trajectory directly into Harbor's mounted /logs/agent so partial
+        # turns, timing spans, and cost survive even on external CancelledError.
+        trajectory_path = "/logs/agent/ab_agent_trajectory.jsonl"
+        output_path = "/logs/agent/ab_agent_result.json"
 
         cfg: dict[str, Any] = {
             "mode": self.mode,
@@ -197,41 +203,69 @@ class ABAgentHarbor(BaseInstalledAgent):
 
         cfg_json = json.dumps(cfg)
         cmd = (
+            "mkdir -p /logs/agent\n"
             f"cat << 'AB_CFG_EOF' > /tmp/ab_agent_cfg.json\n{cfg_json}\nAB_CFG_EOF\n"
             '/opt/ab_agent/bin/ab_agent eval \'AB.Agent.CLI.run_json("/tmp/ab_agent_cfg.json")\''
         )
         run_rc = 0
-        run_err: Exception | None = None
+        run_err: BaseException | None = None
+        local_res_path = self.logs_dir / "ab_agent_result.json"
+        local_traj_path = self.logs_dir / "ab_agent_trajectory.jsonl"
+        payload: dict[str, Any] = {}
         try:
             run_res = await self.exec_as_agent(environment, command=cmd, env=run_env)
             run_rc = getattr(run_res, "return_code", 0)
-        except Exception as exc:
+        except BaseException as exc:
             run_rc = 1
             run_err = exc
+        finally:
+            # Prefer already-mounted host files in self.logs_dir; fall back to container download.
+            if local_res_path.is_file():
+                try:
+                    loaded = json.loads(local_res_path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                except Exception:
+                    payload = {}
+            elif run_err is None or not isinstance(run_err, BaseException) or isinstance(run_err, Exception):
+                payload = await self._collect_json_artifact(environment, output_path, local_res_path)
 
-        # Pull artifacts out of container using download_file (avoiding shell stdout truncation).
-        local_res_path = self.logs_dir / "ab_agent_result.json"
-        local_traj_path = self.logs_dir / "ab_agent_trajectory.jsonl"
-        payload = await self._collect_json_artifact(environment, output_path, local_res_path)
-        await self._collect_text_artifact(environment, trajectory_path, local_traj_path)
+            if not local_traj_path.is_file() and (run_err is None or isinstance(run_err, Exception)):
+                await self._collect_text_artifact(environment, trajectory_path, local_traj_path)
 
-        # Harbor 0.27.0 defines n_input_tokens as TOTAL input tokens (including cached tokens).
-        if payload:
-            total_in = int(
-                payload.get("input_tokens")
-                or (
-                    int(payload.get("uncached_input_tokens") or 0)
-                    + int(payload.get("cache_read_tokens") or 0)
+            # Recover accounting from incremental JSONL stream if result.json was not written.
+            stream_totals = self._summarize_jsonl_stream(local_traj_path)
+            if not payload and stream_totals["turns"] > 0:
+                payload = {
+                    "status": "interrupted",
+                    "turns": stream_totals["turns"],
+                    "input_tokens": stream_totals["input_tokens"],
+                    "uncached_input_tokens": stream_totals["uncached_input_tokens"],
+                    "cache_read_tokens": stream_totals["cache_read_tokens"],
+                    "output_tokens": stream_totals["output_tokens"],
+                    "cost_usd": stream_totals["cost_usd"],
+                }
+
+            # Harbor 0.27.0 defines n_input_tokens as TOTAL input tokens (including cached tokens).
+            if payload:
+                total_in = int(
+                    payload.get("input_tokens")
+                    or (
+                        int(payload.get("uncached_input_tokens") or 0)
+                        + int(payload.get("cache_read_tokens") or 0)
+                    )
                 )
-            )
-            context.n_input_tokens = total_in
-            context.n_cache_tokens = int(payload.get("cache_read_tokens") or 0)
-            context.n_output_tokens = int(payload.get("output_tokens") or 0)
-            if payload.get("cost_usd") is not None:
-                context.cost_usd = float(payload["cost_usd"])
+                context.n_input_tokens = total_in
+                context.n_cache_tokens = int(payload.get("cache_read_tokens") or 0)
+                context.n_output_tokens = int(payload.get("output_tokens") or 0)
+                if payload.get("cost_usd") is not None:
+                    context.cost_usd = float(payload["cost_usd"])
 
-        # Export Harbor-validated ATIF-v1.8 trajectory.json alongside native JSONL.
-        self._write_atif_trajectory(local_traj_path, payload, model_name, instruction)
+            # Export Harbor-validated ATIF-v1.6 trajectory.json alongside native JSONL.
+            self._write_atif_trajectory(local_traj_path, payload, model_name, instruction)
+
+        if run_err is not None and not isinstance(run_err, Exception):
+            raise run_err
 
         # Propagate non-completed runs cleanly so Harbor never treats failures as success.
         if run_rc != 0 or payload.get("status") != "completed":
@@ -239,6 +273,41 @@ class ABAgentHarbor(BaseInstalledAgent):
                 raise run_err
             reason = payload.get("reason") or payload.get("status") or f"rc={run_rc}"
             raise RuntimeError(f"ab_agent run did not complete: {reason}")
+
+    def _summarize_jsonl_stream(self, jsonl_path: Path) -> dict[str, Any]:
+        totals: dict[str, Any] = {
+            "turns": 0,
+            "input_tokens": 0,
+            "uncached_input_tokens": 0,
+            "cache_read_tokens": 0,
+            "output_tokens": 0,
+            "cost_nano_usd": 0,
+            "cost_usd": None,
+        }
+        if not jsonl_path.is_file():
+            return totals
+        for line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("type") == "model_turn":
+                unc = int(ev.get("uncached_input_tokens") or 0)
+                cac = int(ev.get("cache_read_tokens") or 0)
+                out = int(ev.get("output_tokens") or 0)
+                cost = int(ev.get("cost_nano_usd") or 0)
+                totals["turns"] += 1
+                totals["uncached_input_tokens"] += unc
+                totals["cache_read_tokens"] += cac
+                totals["input_tokens"] += unc + cac
+                totals["output_tokens"] += out
+                totals["cost_nano_usd"] += cost
+        if totals["cost_nano_usd"] > 0:
+            totals["cost_usd"] = round(totals["cost_nano_usd"] / 1_000_000_000.0, 8)
+        return totals
 
     async def _collect_json_artifact(
         self, environment: BaseEnvironment, remote_path: str, local_path: Path
@@ -316,6 +385,12 @@ class ABAgentHarbor(BaseInstalledAgent):
                         "cached_tokens": int(ev.get("cache_read_tokens") or 0),
                         "cost_usd": round(int(ev.get("cost_nano_usd") or 0) / 1_000_000_000.0, 8),
                     },
+                    "extra": {
+                        "model_ms": ev.get("model_ms"),
+                        "ttft_ms": ev.get("ttft_ms"),
+                        "journal_ms": ev.get("journal_ms"),
+                        "reasoning_tokens": ev.get("reasoning_tokens"),
+                    },
                 }
                 steps.append(step)
                 step_id += 1
@@ -351,6 +426,13 @@ class ABAgentHarbor(BaseInstalledAgent):
                                 {
                                     "source_call_id": call_id,
                                     "content": " | ".join(obs_parts),
+                                    "extra": {
+                                        "tool": tool_name,
+                                        "status": ev.get("status"),
+                                        "duration_ms": ev.get("duration_ms"),
+                                        "exit_code": ev.get("exit_code"),
+                                        "error_class": ev.get("error_class"),
+                                    },
                                 }
                             ]
                         },

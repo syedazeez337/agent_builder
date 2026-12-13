@@ -70,4 +70,40 @@ defmodule AB.Agent.CompletionTest do
     after_verify = Completion.record_tool(mutated, "bash", true, %{"command" => "pytest"}, 0)
     assert :accept = Completion.evaluate(after_verify, 60_000)
   end
+
+  test "trivial shell inspection and unfinished background job waits do not count as verification" do
+    mutated =
+      Completion.initial(true)
+      |> Completion.record_tool("edit_file", true)
+
+    after_pwd = Completion.record_tool(mutated, "bash", true, %{"command" => "pwd"}, 0)
+    assert {:verify, _, _} = Completion.evaluate(after_pwd, 60_000)
+
+    after_git_status =
+      Completion.record_tool(mutated, "bash", true, %{"command" => "git status"}, 0)
+
+    assert {:verify, _, _} = Completion.evaluate(after_git_status, 60_000)
+
+    after_unfinished_wait =
+      Completion.record_tool(
+        mutated,
+        "bash",
+        true,
+        %{"job_id" => "job_1", "job_action" => "wait"},
+        nil
+      )
+
+    assert {:verify, _, _} = Completion.evaluate(after_unfinished_wait, 60_000)
+
+    after_finished_wait =
+      Completion.record_tool(
+        mutated,
+        "bash",
+        true,
+        %{"job_id" => "job_1", "job_action" => "wait"},
+        0
+      )
+
+    assert :accept = Completion.evaluate(after_finished_wait, 60_000)
+  end
 end
