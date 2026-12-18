@@ -451,7 +451,7 @@ defmodule AB.Tools.Elish do
           session_max =
             if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
 
-          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe])
+          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe, :on_output])
 
           case PwshSession.exec(
                  session_key,
@@ -489,7 +489,7 @@ defmodule AB.Tools.Elish do
           session_max =
             if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
 
-          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe])
+          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe, :on_output])
 
           case UnixSession.exec(
                  session_key,

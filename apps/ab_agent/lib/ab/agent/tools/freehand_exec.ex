@@ -41,8 +41,8 @@ defmodule AB.Agent.Tools.FreehandExec do
   def description do
     "Run a command in the worktree (powered by elish across Windows, macOS, and Linux). " <>
       "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default. " <>
-      "For long test/build runs, pass background: true to receive a job_id and continue working, " <>
-      "then pass job_id with job_action (status, wait, kill) to collect results."
+      "For long downloads, builds, or training runs, pass background: true to receive a job_id and continue working, " <>
+      "then pass job_id with job_action (status, wait, kill) and optional wait_pattern (regex) to wake immediately on matching output."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `bash`."
@@ -59,7 +59,8 @@ defmodule AB.Agent.Tools.FreehandExec do
         "background" => %{"type" => "boolean"},
         "job_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
         "job_action" => %{"type" => "string", "enum" => ["status", "wait", "kill"]},
-        "wait_s" => %{"type" => "integer", "minimum" => 1, "maximum" => 300}
+        "wait_s" => %{"type" => "integer", "minimum" => 1, "maximum" => 300},
+        "wait_pattern" => %{"type" => "string", "minLength" => 1, "maxLength" => 256}
       }
     }
   end
@@ -119,7 +120,13 @@ defmodule AB.Agent.Tools.FreehandExec do
             requested_ms
           end
 
-        AsyncJob.await(job_id, clamped_ms, context.run_id)
+        wait_opts =
+          case Map.get(input, "wait_pattern") do
+            pat when is_binary(pat) and pat != "" -> [pattern: pat]
+            _ -> []
+          end
+
+        AsyncJob.await(job_id, clamped_ms, context.run_id, wait_opts)
     end
   end
 

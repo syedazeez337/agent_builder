@@ -325,6 +325,17 @@ defmodule AB.Tools.UnixSession do
 
     case extract_exit(combined, marker) do
       {:done, before_marker, exit_code} ->
+        if is_function(cur.on_output, 1) do
+          unstreamed =
+            unstreamed_suffix(
+              cur.total_bytes + byte_size(before_marker),
+              cur.streamed_bytes,
+              before_marker
+            )
+
+          if byte_size(unstreamed) > 0, do: cur.on_output.(unstreamed)
+        end
+
         {chunks, _kept, truncated?} =
           append_bounded(cur.chunks, cur.kept, before_marker, cur.buffer_limit, cur.truncated?)
 
@@ -369,6 +380,15 @@ defmodule AB.Tools.UnixSession do
             {"", combined}
           end
 
+        next_streamed =
+          if is_function(cur.on_output, 1) and not String.contains?(chunk, "__AB_EXIT_") and
+               byte_size(chunk) > 0 do
+            cur.on_output.(chunk)
+            cur.streamed_bytes + byte_size(chunk)
+          else
+            cur.streamed_bytes
+          end
+
         {chunks, kept, truncated?} =
           append_bounded(cur.chunks, cur.kept, emit_part, cur.buffer_limit, cur.truncated?)
 
@@ -401,7 +421,8 @@ defmodule AB.Tools.UnixSession do
               kept: kept,
               total_bytes: next_total,
               truncated?: truncated?,
-              tail: next_tail
+              tail: next_tail,
+              streamed_bytes: next_streamed
           }
 
           {:keep_state, %{data | current: next_cur}}
@@ -592,7 +613,9 @@ defmodule AB.Tools.UnixSession do
       truncated?: false,
       tail: "",
       watchdog_pid: watchdog_pid,
-      watchdog_ref: watchdog_ref
+      watchdog_ref: watchdog_ref,
+      on_output: Keyword.get(opts, :on_output),
+      streamed_bytes: 0
     }
 
     actions =
@@ -628,6 +651,16 @@ defmodule AB.Tools.UnixSession do
       end
     else
       {nil, nil}
+    end
+  end
+
+  defp unstreamed_suffix(total_now, streamed_so_far, before_marker) do
+    missing = total_now - streamed_so_far
+
+    cond do
+      missing <= 0 -> ""
+      missing >= byte_size(before_marker) -> before_marker
+      true -> binary_part(before_marker, byte_size(before_marker) - missing, missing)
     end
   end
 
