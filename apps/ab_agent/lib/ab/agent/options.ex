@@ -3,7 +3,7 @@ defmodule AB.Agent.Options do
 
   require Logger
 
-  alias AB.Agent.{Completion, Files, Gateway}
+  alias AB.Agent.{Completion, Files, Gateway, RepoGrounding}
   alias AB.Observe.Clock
   alias AB.Platform.Path, as: ScopedPath
   alias AB.Provider.{Failover, OpenAICompatible}
@@ -157,7 +157,21 @@ defmodule AB.Agent.Options do
           e when e in [:none, :minimal, :low, :medium, :high, :adaptive] ->
             Atom.to_string(e)
 
-          e when is_binary(e) and e in ["none", "minimal", "low", "medium", "high", "adaptive"] ->
+          e
+          when is_binary(e) and
+                 e in [
+                   "none",
+                   "minimal",
+                   "low",
+                   "medium",
+                   "high",
+                   "adaptive",
+                   "fixed:none",
+                   "fixed:minimal",
+                   "fixed:low",
+                   "fixed:medium",
+                   "fixed:high"
+                 ] ->
             e
 
           _ ->
@@ -485,12 +499,15 @@ defmodule AB.Agent.Options do
           "#{backend}"
       end
 
+    grounding = RepoGrounding.summarize(worktree)
+    grounding_block = if is_binary(grounding), do: "\n" <> grounding, else: ""
+
     """
     <environment>
     cwd: #{worktree}
     os: #{os_name}
     shell: #{shell_desc}
-    git_worktree: #{worktree}
+    git_worktree: #{worktree}#{grounding_block}
     </environment>
     """
     |> String.trim()
