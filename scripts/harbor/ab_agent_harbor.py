@@ -27,7 +27,7 @@ class ABAgentHarbor(BaseInstalledAgent):
         return "ab-agent"
 
     def version(self) -> str | None:
-        return "0.3.1"
+        return "0.4.0-v10"
 
     def __init__(
         self,
@@ -35,7 +35,7 @@ class ABAgentHarbor(BaseInstalledAgent):
         release_tarball: str | None = None,
         mode: str = "native",
         tool_preset: str = "flagship",
-        reasoning_effort: str | None = "low",
+        reasoning_effort: str | None = None,
         verify_completion: bool = True,
         api_base: str | None = None,
         max_turns: int | None = None,
@@ -49,7 +49,11 @@ class ABAgentHarbor(BaseInstalledAgent):
         self.release_tarball = release_tarball or os.environ.get("AB_AGENT_RELEASE_TARBALL")
         self.mode = mode
         self.tool_preset = tool_preset
-        self.reasoning_effort = reasoning_effort
+        self.reasoning_effort = (
+            reasoning_effort
+            if reasoning_effort is not None
+            else os.environ.get("AB_AGENT_REASONING_EFFORT", "adaptive")
+        )
         self.verify_completion = verify_completion
         self.api_base = (
             api_base
