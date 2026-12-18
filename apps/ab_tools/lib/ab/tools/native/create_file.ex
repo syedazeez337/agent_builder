@@ -76,6 +76,7 @@ defmodule AB.Tools.Native.CreateFile do
          :ok <- ensure_parent_dir(canonical, create_parents?),
          {:ok, _written_path} <- Files.write_new(canonical, content) do
       FileCache.invalidate(canonical)
+      _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
 
       {:ok,
        %{

@@ -229,6 +229,7 @@ defmodule AB.Tools.Native.EditFile do
         case Files.write(canonical, updated_bytes) do
           {:ok, _} ->
             FileCache.invalidate(canonical)
+            _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
 
             entry = %{
               "path" => PathGuard.display_path(canonical, context.worktree),
@@ -246,6 +247,7 @@ defmodule AB.Tools.Native.EditFile do
             Enum.each(written, fn {prev_path, prev_bytes} ->
               _ = Files.write(prev_path, prev_bytes)
               FileCache.invalidate(prev_path)
+              _ = AB.Index.Store.invalidate_path(context.worktree, prev_path)
             end)
 
             {:halt, err}
@@ -276,6 +278,7 @@ defmodule AB.Tools.Native.EditFile do
          :ok <- Lines.verify_snapshot(recheck_bytes, effective_snapshot),
          {:ok, _written_path} <- Files.write(canonical, updated_bytes) do
       FileCache.invalidate(canonical)
+      _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
 
       base_result = %{
         "path" => PathGuard.display_path(canonical, context.worktree),
