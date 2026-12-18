@@ -69,9 +69,9 @@ defmodule AB.Agent.V10ReasoningAndGroundingTest do
 
     assert {:medium, :stall_or_timeout_recovery} = Cascade.route(stall_turn, :turn)
 
-    # Pre-completion audit turn -> :medium
+    # Pre-completion audit turn -> :high
     audit_turn = %{base | "turns" => 5, "completion" => %{"nudges" => 1}}
-    assert {:medium, :completion_audit} = Cascade.route(audit_turn, :turn)
+    assert {:high, :completion_audit} = Cascade.route(audit_turn, :turn)
 
     # Persistent doom loop with 3+ failures -> :high
     doom_turn = %{

@@ -156,9 +156,10 @@ defmodule AB.Agent.CompletionTest do
       Completion.initial(true, max_nudges: 2, adversarial_audit: true)
       |> Completion.record_tool("write_file", true, %{"path" => "sanitizer.py"})
       |> Completion.record_tool("bash", true, %{"command" => "python3 test_smoke.py"}, 0)
+      |> Completion.record_tool("bash", true, %{"command" => "python3 test_more.py"}, 0)
 
     assert {:verify, after_audit_nudge, nudge} = Completion.evaluate(state, 60_000)
-    assert nudge =~ "adversarial self-verification"
+    assert nudge =~ "adversarial self-audit"
 
     assert_receive {:gate_tel, [:ab, :agent, :completion_gate, :rejected], _,
                     %{reason: :adversarial_audit_required}}

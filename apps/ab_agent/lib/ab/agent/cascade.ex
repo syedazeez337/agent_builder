@@ -106,7 +106,7 @@ defmodule AB.Agent.Cascade do
           {:medium, :doom_loop_recovery}
 
         completion_nudges > 0 ->
-          {:medium, :completion_audit}
+          {:high, :completion_audit}
 
         latest_err_class in ["command_stalled", "command_timeout"] ->
           {:medium, :stall_or_timeout_recovery}

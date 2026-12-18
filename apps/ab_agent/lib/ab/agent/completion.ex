@@ -206,7 +206,7 @@ defmodule AB.Agent.Completion do
         {:verify, Map.put(state, "nudges", nudges + 1),
          "[completion_check: you modified files without running a fresh verification command afterward.#{files_clause} Execute and verify the modified code end-to-end from the user's perspective (exact file paths, CLI/API contract, and edge cases) without destroying required deliverables before finishing.]"}
 
-      adversarial? and last_mut > 0 and verified_count == 1 and not audited? ->
+      adversarial? and last_mut > 0 and verified_count >= 1 and not audited? ->
         emit_rejected(:adversarial_audit_required, nudges + 1, 0)
 
         next =
@@ -215,7 +215,10 @@ defmodule AB.Agent.Completion do
           |> Map.put("adversarial_audited", true)
 
         {:verify, next,
-         "[completion_check: before finishing, run one adversarial self-verification and spec-contract pass: check every explicit deliverable (paths, CLI args, binary locations, permissions, output format) and test boundary, malformed, encoding/escaping, and spec corner cases without leaving broken state behind.]"}
+         "[completion_check: before finishing, run ONE thorough adversarial self-audit against the prompt's exact contract: " <>
+           "(1) re-check every explicit requirement and negative constraint (e.g. exact file paths, CLI args, formatting/clean-input preservation, live ports/services); " <>
+           "(2) test minimal/default API calls (omitted optional args, positional calls) and boundary/malformed edge cases; " <>
+           "(3) run an end-to-end check from a fresh client perspective and ensure all required files and background services remain intact and running.]"}
 
       true ->
         emit_accepted(nudges, verified_count)
