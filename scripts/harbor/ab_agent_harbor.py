@@ -37,6 +37,7 @@ class ABAgentHarbor(BaseInstalledAgent):
         tool_preset: str = "flagship",
         reasoning_effort: str | None = None,
         verify_completion: bool = True,
+        adversarial_audit: bool | None = None,
         api_base: str | None = None,
         max_turns: int | None = None,
         max_tokens: int | None = None,
@@ -55,6 +56,11 @@ class ABAgentHarbor(BaseInstalledAgent):
             else os.environ.get("AB_AGENT_REASONING_EFFORT", "adaptive")
         )
         self.verify_completion = verify_completion
+        self.adversarial_audit = (
+            adversarial_audit
+            if adversarial_audit is not None
+            else os.environ.get("AB_AGENT_ADVERSARIAL_AUDIT", "").lower() in ("1", "true", "yes")
+        )
         self.api_base = (
             api_base
             or os.environ.get("OPENAI_BASE_URL")
@@ -162,6 +168,7 @@ class ABAgentHarbor(BaseInstalledAgent):
             "task": instruction,
             "output_path": output_path,
             "trajectory_path": trajectory_path,
+            "adversarial_audit": self.adversarial_audit,
             "wall_ms": effective_wall_ms,
             "allow_reasoning_effort": True,
             "adaptive_reasoning": self.reasoning_effort == "adaptive",

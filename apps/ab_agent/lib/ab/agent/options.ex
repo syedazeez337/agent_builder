@@ -33,7 +33,8 @@ defmodule AB.Agent.Options do
   @unlimited_allowed [:max_turns, :max_tokens]
   @keys Keyword.keys(@limits) ++
           ~w(root worktree task provider model mode tool_preset shell_backend editable_context
-             auto_compact verify_completion adaptive_reasoning reasoning_effort repo_map_context
+             auto_compact verify_completion adversarial_audit completion_max_nudges
+             adaptive_reasoning reasoning_effort repo_map_context
              instruction_files skill_files system_prompt max_cost_nano_usd clock notify on_event
              adapter provider_options)a
 
@@ -186,6 +187,14 @@ defmodule AB.Agent.Options do
           do: [["system", environment_context(worktree, shell_backend)]],
           else: []
 
+      adversarial_audit = Keyword.get(opts, :adversarial_audit, false) == true
+
+      completion_max_nudges =
+        case Keyword.get(opts, :completion_max_nudges) do
+          n when is_integer(n) and n in 1..4 -> n
+          _ -> if(adversarial_audit, do: 2, else: 1)
+        end
+
       {:ok,
        %{
          "version" => 1,
@@ -200,7 +209,11 @@ defmodule AB.Agent.Options do
          "shell_backend" => Atom.to_string(shell_backend),
          "editable_context" => editable_context,
          "auto_compact" => auto_compact,
-         "completion" => Completion.initial(verify_completion),
+         "completion" =>
+           Completion.initial(verify_completion,
+             max_nudges: completion_max_nudges,
+             adversarial_audit: adversarial_audit
+           ),
          "adaptive_reasoning" => adaptive_reasoning,
          "reasoning_effort" => reasoning_effort,
          "recent_tools" => [],

@@ -132,6 +132,20 @@ defmodule AB.Agent.V10ReasoningAndGroundingTest do
     assert summary1 =~ "readme_build_hint: cp Makefile.config.example Makefile.config"
   end
 
+  test "RepoGrounding detects depth-1 project subdirectories (e.g. /app/caffe/) deterministically",
+       %{tmp_dir: root} do
+    caffe = Path.join(root, "caffe")
+    File.mkdir_p!(caffe)
+    File.write!(Path.join(caffe, "Makefile"), "all:\n\techo ok\n")
+    File.write!(Path.join(caffe, "Makefile.config.example"), "CPU_ONLY := 1\n")
+    File.write!(Path.join(caffe, "CMakeLists.txt"), "cmake_minimum_required(VERSION 3.10)\n")
+
+    summary = RepoGrounding.summarize(root)
+    assert is_binary(summary)
+    assert byte_size(summary) <= 600
+    assert summary =~ "build_conventions (caffe/): Makefile + Makefile.config"
+  end
+
   test "KV-cache prefix audit confirms 100% stability across 60 turns with reasoning escalation" do
     base = [["system", "static prompt + Turn-0 grounding"], ["user", "solve hard task"]]
 

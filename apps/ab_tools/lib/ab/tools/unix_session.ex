@@ -629,7 +629,7 @@ defmodule AB.Tools.UnixSession do
   end
 
   defp maybe_start_watchdog(data, command, opts) do
-    default_grace = if match?({:unix, :linux}, :os.type()), do: 15_000, else: nil
+    default_grace = if match?({:unix, :linux}, :os.type()), do: 120_000, else: nil
     grace_ms = Keyword.get(opts, :stall_timeout_ms, default_grace)
 
     if is_integer(grace_ms) and grace_ms > 0 do

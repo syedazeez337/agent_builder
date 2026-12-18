@@ -121,6 +121,19 @@ defmodule AB.Agent.CompletionTest do
     verified = Completion.record_tool(state, "bash", true, %{"command" => "Rscript ars.R"}, 0)
     assert Completion.unverified_files(verified) == []
     assert :accept = Completion.evaluate(verified, 60_000)
+
+    # Comparison operators like `x > 0` or `awk '$1 > 5'` must NOT be misclassified as file writes.
+    after_cmp =
+      Completion.record_tool(
+        verified,
+        "bash",
+        true,
+        %{"command" => "python3 -c 'assert 2 > 0' && awk '$1 > 5' /dev/null"},
+        0
+      )
+
+    assert Completion.unverified_files(after_cmp) == []
+    assert :accept = Completion.evaluate(after_cmp, 60_000)
   end
 
   test "triggers bounded adversarial self-audit pass and emits completion_gate telemetry" do

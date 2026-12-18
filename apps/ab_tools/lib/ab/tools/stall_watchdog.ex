@@ -14,10 +14,12 @@ defmodule AB.Tools.StallWatchdog do
   use GenServer
 
   @max_heap_words 2_000_000
-  @default_grace_ms 15_000
+  @default_grace_ms 120_000
   @min_poll_ms 50
   @max_poll_ms 2_000
   @max_snippet_bytes 512
+  @max_tree_depth 16
+  @max_tree_pids 256
 
   @type probe_status :: :active | :idle | :blocked_on_input | :unknown
   @type probe_result :: probe_status() | {probe_status(), term()}
@@ -216,14 +218,15 @@ defmodule AB.Tools.StallWatchdog do
         trigger_stall(%{state | probe_sample: next_sample}, now, idle_ms, :blocked_on_input)
 
       status == :active ->
-        # CPU-active silent workload (compilation, training, hashing): reset grace window.
+        # Active silent workload (CPU or I/O advancing): reset grace window.
         schedule_tick(state.poll_ms)
         {:noreply, %{state | last_activity_ms: now, probe_sample: next_sample}}
 
-      idle_ms >= state.grace_ms ->
+      status == :idle and idle_ms >= state.grace_ms ->
         trigger_stall(%{state | probe_sample: next_sample}, now, idle_ms, :no_output_no_cpu)
 
       true ->
+        # :unknown (first sample or unreadable /proc) or still within grace window: never false-kill.
         schedule_tick(state.poll_ms)
         {:noreply, %{state | probe_sample: next_sample}}
     end
@@ -294,45 +297,66 @@ defmodule AB.Tools.StallWatchdog do
     binary_part(bin, byte_size(bin) - @max_snippet_bytes, @max_snippet_bytes)
   end
 
-  # --- Pure-Elixir Linux /proc probe (zero OS spawns) ---
+  # --- Pure-Elixir Linux /proc 3-signal probe (zero OS spawns) ---
 
-  defp linux_proc_probe(root_pid, prev_ticks) do
+  defp linux_proc_probe(root_pid, prev_sample) do
     pids = collect_linux_descendants(root_pid)
 
     if Enum.any?(pids, &linux_tty_blocked?/1) do
-      {:blocked_on_input, prev_ticks}
+      {:blocked_on_input, prev_sample}
     else
-      ticks =
-        Enum.reduce(pids, 0, fn pid, acc ->
-          acc + read_linux_cpu_ticks(pid)
+      {cpu_ticks, io_bytes, readable_count} =
+        Enum.reduce(pids, {0, 0, 0}, fn pid, {cpu_acc, io_acc, ok_acc} ->
+          cpu = read_linux_cpu_ticks(pid)
+          io = read_linux_io_bytes(pid)
+
+          case {cpu, io} do
+            {{:ok, c}, {:ok, i}} -> {cpu_acc + c, io_acc + i, ok_acc + 1}
+            {{:ok, c}, :error} -> {cpu_acc + c, io_acc, ok_acc + 1}
+            {:error, {:ok, i}} -> {cpu_acc, io_acc + i, ok_acc + 1}
+            {:error, :error} -> {cpu_acc, io_acc, ok_acc}
+          end
         end)
 
-      cond do
-        is_nil(prev_ticks) ->
-          {:unknown, ticks}
+      sample = %{cpu: cpu_ticks, io: io_bytes}
 
-        ticks > prev_ticks ->
-          {:active, ticks}
+      cond do
+        readable_count == 0 ->
+          {:unknown, prev_sample}
+
+        is_nil(prev_sample) ->
+          {:unknown, sample}
+
+        sample.cpu > prev_sample.cpu or sample.io > prev_sample.io ->
+          {:active, sample}
 
         true ->
-          {:idle, ticks}
+          {:idle, sample}
       end
     end
   end
 
   defp collect_linux_descendants(root_pid) do
-    do_collect_descendants([root_pid], MapSet.new([root_pid]), 0)
+    do_collect_descendants([{root_pid, 0}], MapSet.new([root_pid]))
     |> MapSet.to_list()
   end
 
-  defp do_collect_descendants([], visited, _depth), do: visited
-  defp do_collect_descendants(_queue, visited, depth) when depth >= 4, do: visited
+  defp do_collect_descendants([], visited), do: visited
 
-  defp do_collect_descendants([pid | rest], visited, depth) do
-    children = read_linux_children(pid)
-    new_children = Enum.reject(children, &MapSet.member?(visited, &1))
-    next_visited = Enum.reduce(new_children, visited, &MapSet.put(&2, &1))
-    do_collect_descendants(rest ++ new_children, next_visited, depth + 1)
+  defp do_collect_descendants([{pid, level} | rest], visited) do
+    if level >= @max_tree_depth or MapSet.size(visited) >= @max_tree_pids do
+      do_collect_descendants(rest, visited)
+    else
+      children =
+        pid
+        |> read_linux_children()
+        |> Enum.reject(&MapSet.member?(visited, &1))
+        |> Enum.take(max(@max_tree_pids - MapSet.size(visited), 0))
+
+      next_visited = Enum.reduce(children, visited, &MapSet.put(&2, &1))
+      next_queue = rest ++ Enum.map(children, &{&1, level + 1})
+      do_collect_descendants(next_queue, next_visited)
+    end
   end
 
   defp read_linux_children(pid) do
@@ -368,21 +392,45 @@ defmodule AB.Tools.StallWatchdog do
         # Comm field is wrapped in parentheses and may contain spaces; split after last ')'.
         case :binary.matches(content, ")") do
           [] ->
-            0
+            :error
 
           matches ->
             {pos, 1} = List.last(matches)
             rest = binary_part(content, pos + 1, byte_size(content) - pos - 1)
             fields = String.split(rest, " ", trim: true)
 
-            # After ')', index 0 is state (field 3), index 11 is utime (field 14), index 12 is stime (field 15).
+            # After ')', index 0 is state (field 3):
+            # 11=utime (f14), 12=stime (f15), 13=cutime (f16), 14=cstime (f17).
             utime = parse_field_int(Enum.at(fields, 11))
             stime = parse_field_int(Enum.at(fields, 12))
-            utime + stime
+            cutime = parse_field_int(Enum.at(fields, 13))
+            cstime = parse_field_int(Enum.at(fields, 14))
+            {:ok, utime + stime + cutime + cstime}
         end
 
       _ ->
-        0
+        :error
+    end
+  end
+
+  defp read_linux_io_bytes(pid) do
+    case File.read("/proc/#{pid}/io") do
+      {:ok, content} ->
+        {rchar, wchar} =
+          content
+          |> String.split("\n", trim: true)
+          |> Enum.reduce({0, 0}, fn line, {r, w} ->
+            case String.split(line, ":", parts: 2) do
+              ["rchar", val] -> {r + parse_field_int(String.trim(val)), w}
+              ["wchar", val] -> {r, w + parse_field_int(String.trim(val))}
+              _ -> {r, w}
+            end
+          end)
+
+        {:ok, rchar + wchar}
+
+      _ ->
+        :error
     end
   end
 
@@ -390,7 +438,7 @@ defmodule AB.Tools.StallWatchdog do
     case File.read("/proc/#{pid}/wchan") do
       {:ok, wchan} ->
         trimmed = String.trim(wchan)
-        trimmed in ["n_tty_read", "tty_read", "wait_woken"]
+        trimmed in ["n_tty_read", "tty_read"]
 
       _ ->
         false

@@ -343,7 +343,7 @@ defmodule AB.Tools.Elish do
          deadline,
          opts
        ) do
-    if use_unix_session?() do
+    if use_unix_session?() or is_function(Keyword.get(opts, :on_output), 1) do
       run_shell_fallback(
         command,
         canonical_cwd,

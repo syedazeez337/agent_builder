@@ -26,7 +26,7 @@ defmodule AB.Agent.Completion do
   @mutating_tools MapSet.new(["edit_file", "write_file", "create_file", "patch"])
   @inspection_tools MapSet.new(["read_file", "search", "list_files", "inspect"])
   @trivial_shell_re ~r/\A\s*(?:pwd|ls(?:\s+[^;&|]*)?|cat\s+[^><;&|]*|head\s+[^;&|]*|tail\s+[^;&|]*|echo\s+[^><;&|]*|which\s+[^;&|]*|whoami|env|git\s+(?:status|diff|log|branch)(?:\s+[^;&|]*)?)\s*\z/i
-  @shell_write_re ~r/(?:>>?\s*(?!\/dev\/null\b)([^\s;&|]+)|\btee\s+(?:-a\s+)?([^\s;&|]+)|\bsed\s+-i\b)/i
+  @shell_write_re ~r/(?:(?:^|[;&|\s])(?:\d?>>?)\s*(?!\/dev\/null\b)([A-Za-z0-9_.\/-]*[\/.][A-Za-z0-9_.-]+)|\btee\s+(?:-a\s+)?([A-Za-z0-9_.\/-]*[\/.][A-Za-z0-9_.-]+)|\bsed\s+-i\b)/i
 
   @type state :: %{required(String.t()) => term()}
 
@@ -242,7 +242,9 @@ defmodule AB.Agent.Completion do
       [_, p, _] when is_binary(p) and p != "" -> [String.trim(p, "\"'")]
       _ -> []
     end)
-    |> Enum.reject(&(&1 in ["&1", "&2", "/dev/null"]))
+    |> Enum.reject(fn path ->
+      path in ["&1", "&2", "/dev/null"] or Regex.match?(~r/\A\d+(?:\.\d+)?\z/, path)
+    end)
   end
 
   defp extract_shell_mutated_paths(_, _), do: []

@@ -40,6 +40,7 @@ defmodule AB.Agent.Tools.Write do
            normalized = preserve_existing_line_endings(canonical, bytes),
            {:ok, _} <- AB.Platform.Files.write(canonical, normalized) do
         AB.Tools.FileCache.invalidate(canonical)
+        _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
         {:ok, "File written (#{byte_size(normalized)} bytes)."}
       end
     end)

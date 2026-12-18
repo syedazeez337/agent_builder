@@ -108,6 +108,21 @@ defmodule AB.Tools.StallWatchdogTest do
     StallWatchdog.stop(wd_pid)
   end
 
+  test "watchdog never falsely kills when probe returns :unknown" do
+    {:ok, wd_pid, ref} =
+      StallWatchdog.start(
+        owner: self(),
+        grace_ms: 100,
+        poll_interval_ms: 25,
+        command: "slow_unreadable_proc",
+        probe: fn _pid, prev -> {:unknown, prev} end
+      )
+
+    refute_receive {:stall_detected, ^ref, _}, 300
+    assert Process.alive?(wd_pid)
+    StallWatchdog.stop(wd_pid)
+  end
+
   test "Elish interrupts stalled shell command early and preserves non-interactive env", %{
     tmp: tmp,
     ctx: ctx

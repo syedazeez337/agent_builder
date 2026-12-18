@@ -74,6 +74,8 @@ defmodule AB.Agent.CLI do
     adaptive_reasoning = Map.get(cfg, "adaptive_reasoning")
     auto_compact = Map.get(cfg, "auto_compact")
     verify_completion = Map.get(cfg, "verify_completion", true)
+    adversarial_audit = Map.get(cfg, "adversarial_audit", false)
+    completion_max_nudges = Map.get(cfg, "completion_max_nudges")
     trajectory_path = Map.get(cfg, "trajectory_path")
     session_label = Map.get(cfg, "session_id", "cli")
 
@@ -118,6 +120,8 @@ defmodule AB.Agent.CLI do
       |> maybe_put_kw(:adaptive_reasoning, adaptive_reasoning)
       |> maybe_put_kw(:auto_compact, auto_compact)
       |> maybe_put_kw(:verify_completion, verify_completion)
+      |> maybe_put_kw(:adversarial_audit, adversarial_audit)
+      |> maybe_put_kw(:completion_max_nudges, completion_max_nudges)
 
     opts =
       if is_binary(reasoning_effort) and reasoning_effort != "",
