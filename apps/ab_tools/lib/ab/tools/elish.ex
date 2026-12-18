@@ -451,12 +451,15 @@ defmodule AB.Tools.Elish do
           session_max =
             if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
 
+          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe])
+
           case PwshSession.exec(
                  session_key,
                  command,
                  canonical_cwd,
                  effective_timeout,
-                 session_max
+                 session_max,
+                 session_opts
                ) do
             {:ok, res} ->
               {:ok,
@@ -469,6 +472,9 @@ defmodule AB.Tools.Elish do
                  context,
                  :session
                )}
+
+            {:error, {:stalled, _info}} = stalled ->
+              stalled
 
             {:error, %{"error" => _} = structured_err} ->
               {:error, structured_err}
@@ -483,12 +489,15 @@ defmodule AB.Tools.Elish do
           session_max =
             if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
 
+          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe])
+
           case UnixSession.exec(
                  session_key,
                  command,
                  canonical_cwd,
                  effective_timeout,
-                 session_max
+                 session_max,
+                 session_opts
                ) do
             {:ok, res} ->
               {:ok,
@@ -501,6 +510,9 @@ defmodule AB.Tools.Elish do
                  context,
                  :session
                )}
+
+            {:error, {:stalled, _info}} = stalled ->
+              stalled
 
             {:error, %{"error" => _} = structured_err} ->
               {:error, structured_err}

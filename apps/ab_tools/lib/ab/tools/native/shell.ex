@@ -22,7 +22,7 @@ defmodule AB.Tools.Native.Shell do
 
   alias AB.Observe.Clock
   alias AB.Platform.Executable
-  alias AB.Tools.{Context, Redact}
+  alias AB.Tools.{Context, Redact, ShellHygiene}
   alias AB.Tools.Native.{Digest, PathGuard}
 
   @default_max_output_bytes 64 * 1024
@@ -33,17 +33,7 @@ defmodule AB.Tools.Native.Shell do
   @poll_slice_ms 5_000
   @cleanup_confirm_ms 8_000
 
-  @harness_default_env [
-    {"CI", "true"},
-    {"NO_COLOR", "1"},
-    {"TERM", "dumb"},
-    {"GIT_TERMINAL_PROMPT", "0"},
-    {"PIP_NO_INPUT", "1"},
-    {"NPM_CONFIG_YES", "true"},
-    {"PYTHONUNBUFFERED", "1"},
-    {"PYTHONUTF8", "1"},
-    {"PYTHONIOENCODING", "utf-8"}
-  ]
+  @harness_default_env ShellHygiene.default_env()
 
   @local_bin_subdirs [
     [".venv", "bin"],

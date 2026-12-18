@@ -15,6 +15,7 @@ defmodule AB.Tools.PwshSession do
   @behaviour :gen_statem
 
   alias AB.Platform.Executable
+  alias AB.Tools.{ShellHygiene, StallWatchdog}
 
   @boot_timeout_ms 15_000
   @idle_timeout_ms 300_000
@@ -74,17 +75,7 @@ defmodule AB.Tools.PwshSession do
                          "libpath"
                        ])
 
-  @harness_default_env [
-    {"CI", "true"},
-    {"NO_COLOR", "1"},
-    {"TERM", "dumb"},
-    {"GIT_TERMINAL_PROMPT", "0"},
-    {"PIP_NO_INPUT", "1"},
-    {"NPM_CONFIG_YES", "true"},
-    {"PYTHONUNBUFFERED", "1"},
-    {"PYTHONUTF8", "1"},
-    {"PYTHONIOENCODING", "utf-8"}
-  ]
+  @harness_default_env ShellHygiene.default_env()
 
   @bootstrap_script """
   $ErrorActionPreference = 'Continue'
@@ -191,15 +182,20 @@ defmodule AB.Tools.PwshSession do
   Executes `command` in `cwd` using a persistent PowerShell session for `key`.
   Lazily starts the session under `AB.Tools.SessionSupervisor` if not running.
   """
-  @spec exec(term(), String.t(), String.t(), pos_integer(), pos_integer()) ::
+  @spec exec(term(), String.t(), String.t(), pos_integer(), pos_integer(), keyword()) ::
           {:ok, map()} | {:error, term()}
-  def exec(key, command, cwd, timeout_ms, max_output_bytes)
-      when is_binary(command) and is_binary(cwd) and is_integer(timeout_ms) and timeout_ms > 0 do
+  def exec(key, command, cwd, timeout_ms, max_output_bytes, opts \\ [])
+      when is_binary(command) and is_binary(cwd) and is_integer(timeout_ms) and timeout_ms > 0 and
+             is_list(opts) do
     with {:ok, pid} <- ensure_session(key, cwd) do
       call_timeout = timeout_ms + @boot_timeout_ms + 2_000
 
       try do
-        :gen_statem.call(pid, {:exec, command, cwd, timeout_ms, max_output_bytes}, call_timeout)
+        :gen_statem.call(
+          pid,
+          {:exec, command, cwd, timeout_ms, max_output_bytes, opts},
+          call_timeout
+        )
       catch
         :exit, {:timeout, _} ->
           _ = stop_session(pid)
@@ -278,7 +274,7 @@ defmodule AB.Tools.PwshSession do
 
   def handle_event(
         {:call, from},
-        {:exec, command, cwd, timeout_ms, max_output_bytes},
+        {:exec, command, cwd, timeout_ms, max_output_bytes, opts},
         :idle,
         %{
           port: nil
@@ -292,7 +288,7 @@ defmodule AB.Tools.PwshSession do
           data
           | port: port,
             boot_buf: "",
-            pending_call: {from, command, cwd, timeout_ms, max_output_bytes}
+            pending_call: {from, command, cwd, timeout_ms, max_output_bytes, opts}
         }
 
         {:next_state, :booting, next,
@@ -308,14 +304,14 @@ defmodule AB.Tools.PwshSession do
 
   def handle_event(
         {:call, from},
-        {:exec, command, cwd, timeout_ms, max_output_bytes},
+        {:exec, command, cwd, timeout_ms, max_output_bytes, opts},
         :idle,
         data
       ) do
-    dispatch_command(from, command, cwd, timeout_ms, max_output_bytes, data)
+    dispatch_command(from, command, cwd, timeout_ms, max_output_bytes, opts, data)
   end
 
-  def handle_event({:call, _from}, {:exec, _, _, _, _}, state, _data)
+  def handle_event({:call, _from}, {:exec, _, _, _, _, _}, state, _data)
       when state in [:booting, :running] do
     {:keep_state_and_data, [:postpone]}
   end
@@ -325,17 +321,17 @@ defmodule AB.Tools.PwshSession do
 
     case :binary.match(buf, "__AB_PWSH_READY__\n") do
       {pos, len} ->
-        {from, command, cwd, timeout_ms, max_output_bytes} = data.pending_call
+        {from, command, cwd, timeout_ms, max_output_bytes, opts} = data.pending_call
         _rest = binary_part(buf, pos + len, byte_size(buf) - pos - len)
         next = %{data | boot_buf: "", pending_call: nil}
 
-        dispatch_command(from, command, cwd, timeout_ms, max_output_bytes, next, [
+        dispatch_command(from, command, cwd, timeout_ms, max_output_bytes, opts, next, [
           {{:timeout, :boot}, :cancel}
         ])
 
       :nomatch ->
         if byte_size(buf) > 32_768 do
-          {from, _, _, _, _} = data.pending_call
+          {from, _, _, _, _, _} = data.pending_call
           next = close_port(%{data | boot_buf: "", pending_call: nil})
 
           {:next_state, :idle, next,
@@ -351,7 +347,7 @@ defmodule AB.Tools.PwshSession do
   end
 
   def handle_event({:timeout, :boot}, :expired, :booting, data) do
-    {from, _, _, _, _} = data.pending_call
+    {from, _, _, _, _, _} = data.pending_call
     next = close_port(%{data | boot_buf: "", pending_call: nil})
 
     {:next_state, :idle, next,
@@ -362,7 +358,7 @@ defmodule AB.Tools.PwshSession do
   end
 
   def handle_event(:info, {port, {:exit_status, _code}}, :booting, %{port: port} = data) do
-    {from, _, _, _, _} = data.pending_call
+    {from, _, _, _, _, _} = data.pending_call
     next = %{data | port: nil, boot_buf: "", pending_call: nil}
 
     {:next_state, :idle, next,
@@ -374,6 +370,7 @@ defmodule AB.Tools.PwshSession do
   end
 
   def handle_event(:info, {port, {:data, chunk}}, :running, %{port: port, current: cur} = data) do
+    StallWatchdog.report_output(cur.watchdog_pid, chunk)
     combined = cur.tail <> chunk
     marker = cur.marker_prefix
 
@@ -395,6 +392,7 @@ defmodule AB.Tools.PwshSession do
              "cwd" => cur.cwd
            }}
 
+        StallWatchdog.stop(cur.watchdog_pid)
         next = %{data | current: nil}
 
         {:next_state, :idle, next,
@@ -422,6 +420,7 @@ defmodule AB.Tools.PwshSession do
 
         if next_total > @hard_output_limit do
           # Hard ceiling exceeded: kill the session so runaway output stops immediately.
+          StallWatchdog.stop(cur.watchdog_pid)
           output = chunks |> Enum.reverse() |> IO.iodata_to_binary()
           next = close_port(%{data | current: nil})
 
@@ -457,6 +456,8 @@ defmodule AB.Tools.PwshSession do
 
   def handle_event({:timeout, :cmd}, :expired, :running, %{current: cur} = data) do
     # Close the port and kill the session pwsh.exe; KILL_ON_JOB_CLOSE reaps all children (<10ms).
+    StallWatchdog.stop(cur.watchdog_pid)
+
     {chunks, _kept, truncated?} =
       append_bounded(cur.chunks, cur.kept, cur.tail, cur.buffer_limit, cur.truncated?)
 
@@ -482,10 +483,40 @@ defmodule AB.Tools.PwshSession do
 
   def handle_event(
         :info,
+        {:stall_detected, ref, info},
+        :running,
+        %{current: %{watchdog_ref: ref} = cur} = data
+      ) do
+    {chunks, _kept, truncated?} =
+      append_bounded(cur.chunks, cur.kept, cur.tail, cur.buffer_limit, cur.truncated?)
+
+    output = chunks |> Enum.reverse() |> IO.iodata_to_binary()
+    next = close_port(%{data | current: nil})
+
+    {:next_state, :idle, next,
+     [
+       {{:timeout, :cmd}, :cancel},
+       {{:timeout, :idle}, @idle_timeout_ms, :expired},
+       {:reply, cur.from,
+        {:error,
+         {:stalled,
+          Map.merge(info, %{
+            output: output,
+            truncated: truncated?,
+            bytes_read: cur.total_bytes + byte_size(cur.tail),
+            cwd: cur.cwd,
+            cleanup_confirmed: true
+          })}}}
+     ]}
+  end
+
+  def handle_event(
+        :info,
         {port, {:exit_status, code}},
         :running,
         %{port: port, current: cur} = data
       ) do
+    StallWatchdog.stop(cur.watchdog_pid)
     # A command that explicitly invokes `exit N` terminates the persistent pwsh.exe
     # process cleanly with status `code`. Return its collected output and exit_code
     # so `exit N` behaves identically to POSIX shells, and reset `port: nil` so the
@@ -523,7 +554,7 @@ defmodule AB.Tools.PwshSession do
   def handle_event(:info, {:EXIT, port, _reason}, state, %{port: port} = data) do
     case state do
       :booting ->
-        {from, _, _, _, _} = data.pending_call
+        {from, _, _, _, _, _} = data.pending_call
         next = %{data | port: nil, boot_buf: "", pending_call: nil}
 
         {:next_state, :idle, next,
@@ -535,6 +566,7 @@ defmodule AB.Tools.PwshSession do
 
       :running ->
         cur = data.current
+        StallWatchdog.stop(cur.watchdog_pid)
         next = %{data | port: nil, current: nil}
 
         {:next_state, :idle, next,
@@ -555,6 +587,7 @@ defmodule AB.Tools.PwshSession do
 
   @impl :gen_statem
   def terminate(_reason, _state, data) do
+    if is_map(data.current), do: StallWatchdog.stop(data.current.watchdog_pid)
     _ = close_port(data)
     :ok
   end
@@ -565,6 +598,7 @@ defmodule AB.Tools.PwshSession do
          cwd,
          timeout_ms,
          max_output_bytes,
+         opts,
          data,
          extra_actions \\ []
        ) do
@@ -575,6 +609,7 @@ defmodule AB.Tools.PwshSession do
 
     try do
       Port.command(data.port, line)
+      {watchdog_pid, watchdog_ref} = maybe_start_watchdog(data, command, opts)
 
       cur = %{
         from: from,
@@ -587,7 +622,9 @@ defmodule AB.Tools.PwshSession do
         kept: 0,
         total_bytes: 0,
         truncated?: false,
-        tail: ""
+        tail: "",
+        watchdog_pid: watchdog_pid,
+        watchdog_ref: watchdog_ref
       }
 
       {:next_state, :running, %{data | current: cur},
@@ -600,6 +637,37 @@ defmodule AB.Tools.PwshSession do
       ArgumentError ->
         next = close_port(data)
         {:next_state, :idle, next, extra_actions ++ [{:reply, from, {:error, :session_crashed}}]}
+    end
+  end
+
+  defp maybe_start_watchdog(data, command, opts) do
+    grace_ms = Keyword.get(opts, :stall_timeout_ms)
+
+    if is_integer(grace_ms) and grace_ms > 0 do
+      os_pid =
+        case :erlang.port_info(data.port, :os_pid) do
+          {:os_pid, pid} -> pid
+          _ -> nil
+        end
+
+      wd_opts =
+        [
+          owner: self(),
+          os_pid: os_pid,
+          grace_ms: grace_ms,
+          command: String.slice(command, 0, 80)
+        ] ++
+          if(Keyword.has_key?(opts, :stall_probe),
+            do: [probe: Keyword.fetch!(opts, :stall_probe)],
+            else: []
+          )
+
+      case StallWatchdog.start(wd_opts) do
+        {:ok, pid, ref} -> {pid, ref}
+        _ -> {nil, nil}
+      end
+    else
+      {nil, nil}
     end
   end
 
