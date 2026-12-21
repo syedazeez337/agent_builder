@@ -516,16 +516,50 @@ defmodule AB.Factory.Experiment do
     _ = File.rm_rf(worktree_dir)
     _ = File.mkdir_p(Path.dirname(worktree_dir))
 
-    case Exec.git(repo_path, ["worktree", "add", "--detach", worktree_dir, base_head]) do
-      {:ok, _} -> {:ok, worktree_dir}
+    with {:ok, git} <- workspace_git(repo_path),
+         {:ok, _} <-
+           AB.Workspace.Git.success(git, :worktree_add, [
+             "worktree",
+             "add",
+             "--detach",
+             worktree_dir,
+             base_head
+           ]) do
+      {:ok, worktree_dir}
+    else
       {:error, reason} -> {:error, {:git_worktree_add, reason}}
     end
   end
 
   defp remove_worktree(repo_path, worktree_dir) do
-    _ = Exec.git(repo_path, ["worktree", "remove", "--force", worktree_dir])
+    case workspace_git(repo_path) do
+      {:ok, git} ->
+        _ =
+          AB.Workspace.Git.run(git, :worktree_remove, [
+            "worktree",
+            "remove",
+            "--force",
+            worktree_dir
+          ])
+
+      _ ->
+        :ok
+    end
+
     _ = File.rm_rf(worktree_dir)
     :ok
+  end
+
+  defp workspace_git(repo_path) do
+    with {:ok, exe} <- AB.Platform.Executable.resolve("git") do
+      {:ok,
+       %AB.Workspace.Git{
+         executable: exe,
+         repo: repo_path,
+         clock: AB.Observe.Clock.system(),
+         timeout: 30_000
+       }}
+    end
   end
 
   defp capture_diff(tree, patch_path) do

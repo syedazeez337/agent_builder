@@ -10,10 +10,12 @@ defmodule AB.Factory.Gate do
   def version, do: @version
 
   @doc "Requires current approval and verification evidence, plus owner approval for tier C."
-  @spec evaluate(String.t(), String.t(), Receipt.t(), map(), String.t() | nil) ::
+  @spec evaluate(String.t(), String.t(), Receipt.t(), map(), String.t() | nil, keyword()) ::
           {:ok, :ready_to_merge | :held_for_owner} | {:error, term()}
-  def evaluate(tier, head, receipt, review, owner_head) when tier in ["A", "B", "C"] do
-    case Receipt.validate(receipt, head) do
+  def evaluate(tier, head, receipt, review, owner_head, opts \\ [])
+
+  def evaluate(tier, head, receipt, review, owner_head, opts) when tier in ["A", "B", "C"] do
+    case Receipt.validate(receipt, head, opts) do
       :ok ->
         case review do
           %{"verdict" => "approve", "head" => ^head, "policy" => @version} ->
@@ -30,5 +32,5 @@ defmodule AB.Factory.Gate do
     end
   end
 
-  def evaluate(_, _, _, _, _), do: {:error, :invalid_tier}
+  def evaluate(_, _, _, _, _, _), do: {:error, :invalid_tier}
 end

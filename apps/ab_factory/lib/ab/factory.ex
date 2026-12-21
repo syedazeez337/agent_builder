@@ -1,7 +1,7 @@
 defmodule AB.Factory do
   @moduledoc "Local issue ledger and single-issue dispatcher for the native factory."
 
-  alias AB.Factory.{Config, Delivery, Gate, Issue, Ledger}
+  alias AB.Factory.{Config, Delivery, Dispatcher, Gate, Issue, Ledger}
   alias AB.Tools.Redact
 
   @type fields :: %{
@@ -12,8 +12,83 @@ defmodule AB.Factory do
   @spec add(String.t(), fields()) :: {:ok, String.t()} | {:error, term()}
   def add(root, fields) do
     with {:ok, root} <- Config.normalize(root),
-         {:ok, fields} <- validate(fields) do
-      Ledger.create(root, fields)
+         {:ok, fields} <- validate(fields),
+         {:ok, id} <- Ledger.create(root, fields) do
+      _ = Dispatcher.dispatch_now(root)
+      {:ok, id}
+    end
+  end
+
+  @doc "Starts a persistent supervised issue-to-merge dispatcher for `root`."
+  @spec start_dispatcher(String.t(), keyword()) :: {:ok, pid()} | {:error, term()}
+  def start_dispatcher(root, opts) do
+    with {:ok, normalized} <- Config.normalize(root) do
+      spec = {Dispatcher, Keyword.put(opts, :root, normalized)}
+
+      case DynamicSupervisor.start_child(AB.Factory.Dispatchers, spec) do
+        {:ok, pid} -> {:ok, pid}
+        {:error, {:already_started, pid}} -> {:ok, pid}
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  @doc "Stops the persistent dispatcher for `root`, if running."
+  @spec stop_dispatcher(String.t()) :: :ok | {:error, :not_running}
+  def stop_dispatcher(root) do
+    case Dispatcher.whereis(root) do
+      nil ->
+        {:error, :not_running}
+
+      pid ->
+        _ = DynamicSupervisor.terminate_child(AB.Factory.Dispatchers, pid)
+        :ok
+    end
+  end
+
+  @doc "Triggers an immediate dispatch cycle on the persistent dispatcher for `root`."
+  @spec dispatch_now(String.t()) :: :ok | {:error, :not_running}
+  defdelegate dispatch_now(root), to: Dispatcher
+
+  @doc "Returns live status of the persistent dispatcher for `root`."
+  @spec dispatcher_status(String.t()) :: {:ok, map()} | {:error, :not_running}
+  defdelegate dispatcher_status(root), to: Dispatcher, as: :status
+
+  @doc "Pauses an issue on the running dispatcher without failing its durable journal."
+  @spec pause_issue(String.t(), String.t()) :: :ok | {:error, term()}
+  defdelegate pause_issue(root, id), to: Dispatcher, as: :pause
+
+  @doc "Resumes a paused issue on the running dispatcher."
+  @spec resume_issue(String.t(), String.t()) :: :ok | {:error, term()}
+  defdelegate resume_issue(root, id), to: Dispatcher, as: :resume
+
+  @doc "Cancels an issue, stopping any active worker and marking it failed in the durable ledger."
+  @spec cancel_issue(String.t(), String.t()) :: {:ok, map()} | {:error, term()}
+  def cancel_issue(root, id) when is_binary(id) do
+    with {:ok, normalized} <- Config.normalize(root) do
+      _ = Dispatcher.cancel(normalized, id)
+
+      case Registry.lookup(AB.Factory.Registry, Ledger.key(normalized, id)) do
+        [{pid, _}] -> _ = DynamicSupervisor.terminate_child(AB.Factory.Issues, pid)
+        [] -> :ok
+      end
+
+      Ledger.exclusive(Ledger.key(normalized, id), fn ->
+        Ledger.open(normalized, id, false, fn journal ->
+          with {:ok, issue} <- Ledger.read(journal) do
+            if issue.phase in [:merged, :failed] do
+              {:ok, summarize(issue)}
+            else
+              with {:ok, next} <-
+                     Ledger.transition(journal, issue, :failed, %{
+                       "reason" => "operator_cancelled"
+                     }) do
+                {:ok, summarize(next)}
+              end
+            end
+          end
+        end)
+      end)
     end
   end
 
@@ -29,8 +104,31 @@ defmodule AB.Factory do
         with {:ok, ids} <- Ledger.ids(root) do
           each(ids, fn id ->
             case status(root, id) do
-              {:error, :issue_not_found} -> :skip
-              result -> result
+              {:error, :issue_not_found} ->
+                :skip
+
+              {:error, :busy} ->
+                {:ok,
+                 %{
+                   id: id,
+                   phase: :working,
+                   title: id,
+                   repo: "",
+                   base: "",
+                   tier: "A",
+                   branch: branch(id),
+                   head: nil,
+                   pr: nil,
+                   reason: nil,
+                   held_effect: nil,
+                   held_step: nil,
+                   findings: nil,
+                   round: nil,
+                   busy: true
+                 }}
+
+              result ->
+                result
             end
           end)
         end
@@ -52,6 +150,7 @@ defmodule AB.Factory do
           with {:ok, %{phase: :held_for_owner, fields: %{"tier" => "C"}} = issue} <-
                  Ledger.read(journal),
                {:ok, next} <- decide_issue(journal, issue, decision) do
+            if decision == :approve, do: _ = Dispatcher.dispatch_now(root)
             {:ok, summarize(next)}
           else
             {:ok, _} -> {:error, :not_held_for_owner}

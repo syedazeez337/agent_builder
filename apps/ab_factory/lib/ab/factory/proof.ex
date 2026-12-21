@@ -103,11 +103,103 @@ defmodule AB.Factory.Proof do
     %{proof | entries: entries ++ [entry]}
   end
 
+  @doc "Records an already-executed sanitized verification command and its redacted output."
+  @spec record_exec(
+          t(),
+          [String.t()],
+          non_neg_integer() | :timeout | :error,
+          binary(),
+          non_neg_integer(),
+          keyword()
+        ) :: t()
+  def record_exec(
+        %__MODULE__{entries: entries} = proof,
+        command,
+        status,
+        raw_output,
+        duration_ms,
+        opts \\ []
+      )
+      when is_list(command) and command != [] and is_binary(raw_output) and
+             is_integer(duration_ms) do
+    extra_secrets = Keyword.get(opts, :secrets, [])
+    secrets = Config.secrets() ++ extra_secrets
+
+    safe_output =
+      if String.valid?(raw_output), do: raw_output, else: inspect(raw_output, limit: 512)
+
+    redacted = Redact.redact_string(safe_output, secrets)
+
+    entry = %{
+      kind: :exec,
+      command: command,
+      exit_status: status,
+      output: redacted,
+      duration_ms: max(duration_ms, 0)
+    }
+
+    %{proof | entries: entries ++ [entry]}
+  end
+
   @doc "Returns `true` if at least one `:exec` entry was recorded and every `:exec` entry exited with status `0`."
   @spec all_passed?(t()) :: boolean()
   def all_passed?(%__MODULE__{entries: entries}) do
     execs = Enum.filter(entries, &(&1.kind == :exec))
     execs != [] and Enum.all?(execs, &(&1.exit_status == 0))
+  end
+
+  @doc """
+  Converts a passing `AB.Factory.Proof` into a candidate-bound `AB.Workspace.Receipt`
+  carrying non-empty execution evidence and a SHA-256 proof digest.
+  """
+  @spec to_receipt(t(), AB.Observe.Clock.t()) ::
+          {:ok, AB.Workspace.Receipt.t()} | {:error, term()}
+  def to_receipt(%__MODULE__{} = proof, clock \\ AB.Observe.Clock.system()) do
+    execs = Enum.filter(proof.entries, &(&1.kind == :exec))
+
+    cond do
+      execs == [] ->
+        {:error, :empty_proof}
+
+      not all_passed?(proof) ->
+        {:error, :verification_failed}
+
+      true ->
+        checks =
+          execs
+          |> Enum.map(fn %{command: cmd} ->
+            cmd |> Enum.join(" ") |> String.slice(0, 250)
+          end)
+          |> Enum.take(64)
+
+        proof_entries =
+          Enum.map(execs, fn %{
+                               command: cmd,
+                               exit_status: status,
+                               duration_ms: ms,
+                               output: output
+                             } ->
+            %{
+              "command" => Enum.map(cmd, &String.slice(&1, 0, 250)),
+              "exit_status" => status,
+              "duration_ms" => ms,
+              "output" => String.slice(output, 0, 4_096)
+            }
+          end)
+
+        digest =
+          :crypto.hash(:sha256, JSON.encode!([proof.head, proof_entries]))
+          |> Base.encode16(case: :lower)
+
+        proof_payload = %{
+          "digest" => digest,
+          "entries" => proof_entries
+        }
+
+        with {:ok, receipt} <- AB.Workspace.Receipt.new(proof.head, checks, :passed, clock) do
+          AB.Workspace.Receipt.with_proof(receipt, proof_payload)
+        end
+    end
   end
 
   @doc "Renders the proof-of-work document as Markdown."

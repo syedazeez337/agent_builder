@@ -11,13 +11,22 @@ defmodule AB.Workspace.Receipt do
   alias AB.Workspace.Git.Parser
 
   @enforce_keys [:commit, :checks, :result, :time]
-  defstruct [:commit, :checks, :result, :time]
+  defstruct [:commit, :checks, :result, :time, :proof]
+
+  @type proof_entry :: %{
+          required(String.t()) => term()
+        }
+
+  @type proof :: %{
+          required(String.t()) => term()
+        }
 
   @type t :: %__MODULE__{
           commit: String.t(),
           checks: [String.t(), ...],
           result: :passed | :failed,
-          time: integer()
+          time: integer(),
+          proof: proof() | nil
         }
 
   @doc "Builds a receipt for the exact commit the verifier checked."
@@ -27,29 +36,117 @@ defmodule AB.Workspace.Receipt do
       commit: commit,
       checks: checks,
       result: result,
-      time: Clock.system_time(clock)
+      time: Clock.system_time(clock),
+      proof: nil
     }
 
     if valid?(receipt), do: {:ok, receipt}, else: {:error, :invalid_receipt}
   end
 
-  @doc "Accepts a passing receipt only for the supplied commit."
-  @spec validate(term(), term()) ::
-          :ok | {:error, :invalid_receipt | :receipt_commit_mismatch | :verification_failed}
-  def validate(%__MODULE__{commit: receipt_commit, result: result} = receipt, commit) do
+  @doc "Attaches structured, non-empty execution proof to a receipt."
+  @spec with_proof(t(), proof()) :: {:ok, t()} | {:error, :invalid_proof}
+  def with_proof(%__MODULE__{} = receipt, proof) do
+    if valid_proof?(proof) do
+      {:ok, %{receipt | proof: proof}}
+    else
+      {:error, :invalid_proof}
+    end
+  end
+
+  @doc "Serializes a receipt into a JSON-safe map for durable journals."
+  @spec to_map(t()) :: map()
+  def to_map(%__MODULE__{} = receipt) do
+    base = %{
+      "commit" => receipt.commit,
+      "checks" => receipt.checks,
+      "result" => Atom.to_string(receipt.result),
+      "time" => receipt.time
+    }
+
+    if is_map(receipt.proof), do: Map.put(base, "proof", receipt.proof), else: base
+  end
+
+  @doc "Reconstructs a receipt from a persisted journal map."
+  @spec from_map(term()) :: t() | nil
+  def from_map(%{"commit" => commit, "checks" => checks, "time" => time} = map) do
+    result =
+      case Map.get(map, "result", "passed") do
+        "passed" -> :passed
+        "failed" -> :failed
+        :passed -> :passed
+        :failed -> :failed
+        _ -> :invalid
+      end
+
+    %__MODULE__{
+      commit: commit,
+      checks: checks,
+      result: result,
+      time: time,
+      proof: Map.get(map, "proof")
+    }
+  end
+
+  def from_map(_), do: nil
+
+  @doc "Accepts a passing receipt only for the supplied commit. Pass `require_proof: true` to enforce non-empty proof."
+  @spec validate(term(), term(), keyword()) ::
+          :ok
+          | {:error,
+             :invalid_receipt | :receipt_commit_mismatch | :verification_failed | :missing_proof}
+  def validate(receipt, commit, opts \\ [])
+
+  def validate(
+        %__MODULE__{commit: receipt_commit, result: result, proof: proof} = receipt,
+        commit,
+        opts
+      ) do
+    require_proof = Keyword.get(opts, :require_proof, false)
+
     cond do
       not valid?(receipt) or not Parser.oid?(commit) -> {:error, :invalid_receipt}
       receipt_commit != commit -> {:error, :receipt_commit_mismatch}
       result != :passed -> {:error, :verification_failed}
+      require_proof and not valid_proof?(proof) -> {:error, :missing_proof}
       true -> :ok
     end
   end
 
-  def validate(_receipt, _commit), do: {:error, :invalid_receipt}
+  def validate(_receipt, _commit, _opts), do: {:error, :invalid_receipt}
 
-  defp valid?(%__MODULE__{commit: commit, checks: checks, result: result, time: time})
+  @doc "Checks whether a proof map contains non-empty passing execution entries and a SHA-256 digest."
+  @spec valid_proof?(term()) :: boolean()
+  def valid_proof?(%{"digest" => digest, "entries" => [_ | _] = entries})
+      when is_binary(digest) and byte_size(digest) == 64 do
+    String.match?(digest, ~r/\A[0-9a-f]{64}\z/) and
+      length(entries) <= 64 and
+      Enum.all?(entries, &valid_proof_entry?/1)
+  end
+
+  def valid_proof?(_), do: false
+
+  defp valid_proof_entry?(%{
+         "command" => [_ | _] = cmd,
+         "exit_status" => 0,
+         "duration_ms" => duration,
+         "output" => output
+       })
+       when is_integer(duration) and duration >= 0 and is_binary(output) do
+    Enum.all?(cmd, &(is_binary(&1) and byte_size(&1) in 1..256 and valid_utf8_no_null?(&1))) and
+      String.valid?(output)
+  end
+
+  defp valid_proof_entry?(_), do: false
+
+  defp valid?(%__MODULE__{
+         commit: commit,
+         checks: checks,
+         result: result,
+         time: time,
+         proof: proof
+       })
        when length(checks) in 1..64 and result in [:passed, :failed] and is_integer(time) do
-    Parser.oid?(commit) and valid_checks?(checks)
+    Parser.oid?(commit) and valid_checks?(checks) and (is_nil(proof) or valid_proof?(proof))
   end
 
   defp valid?(_receipt), do: false

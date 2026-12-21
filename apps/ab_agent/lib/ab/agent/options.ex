@@ -32,11 +32,26 @@ defmodule AB.Agent.Options do
   ]
   @unlimited_allowed [:max_turns, :max_tokens]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model mode tool_preset shell_backend editable_context
-             auto_compact verify_completion adversarial_audit completion_max_nudges
-             adaptive_reasoning reasoning_effort repo_map_context
+          ~w(root worktree task provider model endpoint mode tool_preset shell_backend
+             editable_context auto_compact verify_completion adversarial_audit
+             completion_max_nudges adaptive_reasoning reasoning_effort repo_map_context
              instruction_files skill_files system_prompt max_cost_nano_usd clock notify on_event
              adapter provider_options)a
+
+  @doc """
+  Validates a reusable provider profile (for example from `AB.Factory.Config`)
+  using the same option rules as `prepare/1` and `with_initial/3`.
+  """
+  @spec validate_profile(keyword()) :: :ok | {:error, term()}
+  def validate_profile(profile) when is_list(profile) do
+    with {:ok, _session} <- prepare(profile),
+         provider = Keyword.get(profile, :provider, :mock),
+         {:ok, _model, _failover} <- models(provider, profile) do
+      :ok
+    end
+  end
+
+  def validate_profile(_), do: {:error, :invalid_options}
 
   def prepare(opts) do
     with true <- Keyword.keyword?(opts),
@@ -49,8 +64,15 @@ defmodule AB.Agent.Options do
          true <- is_function(callback, 1),
          adapter = Keyword.get(opts, :adapter),
          true <- is_nil(adapter) or exports?(adapter, turn: 2),
+         endpoint = Keyword.get(opts, :endpoint),
+         true <- is_nil(endpoint) or text?(endpoint, 512),
          provider_options = Keyword.get(opts, :provider_options, []),
          true <- Keyword.keyword?(provider_options),
+         provider_options =
+           if(is_binary(endpoint),
+             do: Keyword.put_new(provider_options, :endpoint, endpoint),
+             else: provider_options
+           ),
          {timeouts, provider_options} <-
            Keyword.pop(
              provider_options,
@@ -327,21 +349,25 @@ defmodule AB.Agent.Options do
   defp preset("mock", _), do: {AB.Provider.Mock, []}
 
   defp preset("openai_compatible", runtime) do
-    api_key =
-      first_non_empty_env(~w(NUMES_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY))
+    explicit_endpoint = Keyword.get(runtime.provider_options, :endpoint)
 
     endpoint =
-      case first_non_empty_env(~w(OPENAI_BASE_URL)) do
-        nil ->
-          runtime.numes_endpoint
+      cond do
+        is_binary(explicit_endpoint) and explicit_endpoint != "" ->
+          explicit_endpoint
 
-        base ->
+        base = first_non_empty_env(~w(OPENAI_BASE_URL)) ->
           trimmed = String.trim_trailing(base, "/")
 
           if String.ends_with?(trimmed, "/chat/completions"),
             do: trimmed,
             else: trimmed <> "/chat/completions"
+
+        true ->
+          runtime.numes_endpoint
       end
+
+    api_key = api_key_for_endpoint(endpoint)
 
     {AB.Provider.OpenAICompatible,
      [
@@ -352,6 +378,26 @@ defmodule AB.Agent.Options do
 
   defp preset("anthropic", _),
     do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
+
+  defp api_key_for_endpoint(endpoint) when is_binary(endpoint) do
+    preferred =
+      cond do
+        String.contains?(endpoint, "openrouter.ai") ->
+          ~w(OPENROUTER_API_KEY OPENAI_API_KEY AB_PROVIDER_API_KEY NUMES_API_KEY)
+
+        String.contains?(endpoint, "api.openai.com") ->
+          ~w(OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY NUMES_API_KEY)
+
+        true ->
+          ~w(NUMES_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY)
+      end
+
+    first_non_empty_env(preferred)
+  end
+
+  defp api_key_for_endpoint(_),
+    do:
+      first_non_empty_env(~w(NUMES_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY))
 
   defp first_non_empty_env(vars) do
     Enum.find_value(vars, fn var ->
