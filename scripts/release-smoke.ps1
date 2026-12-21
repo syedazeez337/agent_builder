@@ -30,6 +30,7 @@ function Invoke-Bounded([string]$file, [string[]]$arguments, [int]$seconds) {
     @{ Code = $p.ExitCode; Output = ($out.Result + $err.Result) }
 }
 
+$prevMixEnv = $env:MIX_ENV
 $env:MIX_ENV = 'prod'
 # A unique node name and cookie per run, so parallel runs never meet.
 $env:RELEASE_NODE = "ab_smoke_${Release}_$([guid]::NewGuid().ToString('N').Substring(0, 10))"
@@ -89,5 +90,6 @@ try {
         Remove-Item -Recurse -Force $Path -ErrorAction SilentlyContinue
         if (-not $stopped) { throw "release $Release did not stop within 20 s" }
     }
+    if ($null -eq $prevMixEnv) { Remove-Item Env:MIX_ENV -ErrorAction SilentlyContinue } else { $env:MIX_ENV = $prevMixEnv }
 }
 Write-Host "release smoke test passed ($Release)"
