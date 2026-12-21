@@ -51,8 +51,7 @@ defmodule AgentBuilder.MixProject do
           ab_tools: :permanent,
           ab_workspace: :permanent,
           ab_index: :permanent,
-          ab_agent: :permanent,
-          ab_mcp: :none
+          ab_agent: :permanent
         ],
         include_executables_for: [:unix, :windows]
       ],
@@ -71,8 +70,7 @@ defmodule AgentBuilder.MixProject do
           ab_index: :permanent,
           ab_agent: :permanent,
           ab_forge: :permanent,
-          ab_factory: :permanent,
-          ab_mcp: :none
+          ab_factory: :permanent
         ],
         include_executables_for: [:unix, :windows]
       ],
