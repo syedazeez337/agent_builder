@@ -126,6 +126,7 @@ defmodule AB.Observe.Recorder do
       max_trace: max_trace,
       started_ms: System.monotonic_time(:millisecond),
       event_count: 0,
+      seen_event_ids: MapSet.new(),
       dropped_trace_events: 0,
       trace: [],
       steps: 0,
@@ -148,17 +149,35 @@ defmodule AB.Observe.Recorder do
 
   @impl true
   def handle_info({:telemetry_event, now_ms, event, measurements, metadata}, state) do
-    event_key = Enum.map_join(event, ".", &Atom.to_string/1)
-    offset_ms = max(now_ms - state.started_ms, 0)
+    event_id = Map.get(metadata, :event_id)
 
-    state =
-      state
-      |> Map.update!(:event_count, &(&1 + 1))
-      |> Map.update!(:telemetry_counts, &Map.update(&1, event_key, 1, fn c -> c + 1 end))
-      |> accumulate_metrics(event, metadata)
-      |> maybe_append_trace(offset_ms, event_key, measurements, metadata)
+    if not is_nil(event_id) and MapSet.member?(state.seen_event_ids, event_id) do
+      {:noreply, state}
+    else
+      seen =
+        cond do
+          is_nil(event_id) ->
+            state.seen_event_ids
 
-    {:noreply, state}
+          MapSet.size(state.seen_event_ids) >= state.max_trace ->
+            MapSet.new([event_id])
+
+          true ->
+            MapSet.put(state.seen_event_ids, event_id)
+        end
+
+      event_key = Enum.map_join(event, ".", &Atom.to_string/1)
+      offset_ms = max(now_ms - state.started_ms, 0)
+
+      state =
+        %{state | seen_event_ids: seen}
+        |> Map.update!(:event_count, &(&1 + 1))
+        |> Map.update!(:telemetry_counts, &Map.update(&1, event_key, 1, fn c -> c + 1 end))
+        |> accumulate_metrics(event, metadata)
+        |> maybe_append_trace(offset_ms, event_key, measurements, metadata)
+
+      {:noreply, state}
+    end
   end
 
   def handle_info(_other, state), do: {:noreply, state}

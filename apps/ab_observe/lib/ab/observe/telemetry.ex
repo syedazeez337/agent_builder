@@ -56,6 +56,67 @@ defmodule AB.Observe.Telemetry do
     :telemetry.execute(event, measurements, with_context(metadata))
   end
 
+  @dedup_table :ab_observe_telemetry_dedup
+  @max_dedup_entries 16_384
+
+  @doc """
+  Emits a telemetry event at most once per `dedup_key`, guaranteeing
+  exactly-once canonical delivery across agent turns, tool calls,
+  verification receipts, and factory transitions.
+
+  Returns `:ok` when emitted and `:duplicate` when suppressed.
+  """
+  @spec execute_once(event_name(), map(), metadata(), term()) :: :ok | :duplicate
+  def execute_once(event, measurements, metadata, dedup_key) when is_map(measurements) do
+    validate!(event)
+    table = ensure_dedup_table()
+
+    if :ets.info(table, :size) >= @max_dedup_entries do
+      :ets.delete_all_objects(table)
+    end
+
+    case :ets.insert_new(table, {dedup_key, true}) do
+      true ->
+        meta =
+          metadata
+          |> with_context()
+          |> Map.put_new(:event_id, dedup_key)
+
+        :telemetry.execute(event, measurements, meta)
+        :ok
+
+      false ->
+        :duplicate
+    end
+  end
+
+  @doc "Clears the bounded exactly-once telemetry deduplication table (for tests)."
+  @spec reset_dedup() :: :ok
+  def reset_dedup do
+    case :ets.whereis(@dedup_table) do
+      :undefined ->
+        :ok
+
+      table ->
+        :ets.delete_all_objects(table)
+        :ok
+    end
+  end
+
+  defp ensure_dedup_table do
+    case :ets.whereis(@dedup_table) do
+      :undefined ->
+        try do
+          :ets.new(@dedup_table, [:named_table, :public, :set, {:write_concurrency, true}])
+        rescue
+          ArgumentError -> @dedup_table
+        end
+
+      table ->
+        table
+    end
+  end
+
   @doc """
   Returns true for a valid event name: a list of at least two atoms that
   starts with `:ab`.
