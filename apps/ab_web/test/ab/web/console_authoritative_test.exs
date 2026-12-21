@@ -148,8 +148,8 @@ defmodule AB.Web.ConsoleAuthoritativeTest do
     Process.exit(hub_pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^hub_pid, :killed}, 1_000
 
-    # Wait for supervisor restart without Process.sleep
-    new_hub = wait_for_restart(Hub, hub_pid, 50)
+    # Supervisor.which_children/1 synchronizes with AB.Web.Supervisor after restart
+    new_hub = wait_for_restart(Hub, hub_pid, 200)
     assert is_pid(new_hub) and new_hub != hub_pid
 
     # Factory dispatcher and durable ledger are completely unaffected
@@ -188,6 +188,8 @@ defmodule AB.Web.ConsoleAuthoritativeTest do
   end
 
   defp wait_for_restart(name, old_pid, attempts) when attempts > 0 do
+    _ = Supervisor.which_children(AB.Web.Supervisor)
+
     case Process.whereis(name) do
       pid when is_pid(pid) and pid != old_pid ->
         pid

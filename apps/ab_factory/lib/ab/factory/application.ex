@@ -11,7 +11,6 @@ defmodule AB.Factory.Application do
           start: {__MODULE__, :start_registry, []}
         ),
         {Task.Supervisor, name: AB.Factory.Tasks, max_children: 32},
-        {Task.Supervisor, name: AB.Factory.PortfolioTasks, max_children: 8},
         {Task.Supervisor, name: AB.Factory.DispatchTasks, max_children: 16},
         {DynamicSupervisor, name: AB.Factory.Issues, max_children: 16},
         {DynamicSupervisor, name: AB.Factory.Dispatchers, max_children: 8}

@@ -14,7 +14,8 @@ defmodule AB.Observe.Application do
 
     children = [
       AB.Observe.Fault.Server,
-      {Task.Supervisor, name: AB.Observe.TaskSupervisor}
+      {Task.Supervisor, name: AB.Observe.TaskSupervisor},
+      AB.Release.Drain
     ]
 
     Supervisor.start_link(children,

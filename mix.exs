@@ -1,7 +1,7 @@
 defmodule AgentBuilder.MixProject do
   use Mix.Project
 
-  @audit_source "apps/ab_policy/lib/ab/policy/native_audit.ex"
+  @audit_source "rel/native_audit.ex"
 
   def project do
     [
@@ -10,7 +10,7 @@ defmodule AgentBuilder.MixProject do
       start_permanent: Mix.env() == :prod,
       deps: [],
       aliases: aliases(),
-      default_release: :agent_builder,
+      default_release: :ab_agent,
       releases: releases()
     ]
   end
@@ -38,13 +38,9 @@ defmodule AgentBuilder.MixProject do
 
   defp releases do
     [
-      agent_builder: [
-        applications: [ab_policy: :permanent],
-        include_executables_for: [:unix, :windows]
-      ],
-      agent_builder_full: [
+      # 11-app headless coding agent core release
+      ab_agent: [
         applications: [
-          ab_policy: :permanent,
           ab_platform: :permanent,
           ab_process: :permanent,
           ab_data: :permanent,
@@ -54,26 +50,53 @@ defmodule AgentBuilder.MixProject do
           ab_provider: :permanent,
           ab_tools: :permanent,
           ab_workspace: :permanent,
-          ab_agent: :permanent,
-          ab_harness: :permanent,
-          ab_forge: :permanent,
-          ab_factory: :permanent,
-          ab_team: :permanent,
-          ab_http: :permanent,
           ab_index: :permanent,
-          ab_source: :permanent,
-          ab_summary: :permanent,
-          ab_lsp: :permanent,
-          ab_graph: :permanent,
-          ab_mcp: :permanent,
-          ab_web: :permanent,
-          ab_desktop: :permanent,
-          ab_release: :permanent
+          ab_agent: :permanent,
+          ab_mcp: :none
         ],
         include_executables_for: [:unix, :windows]
       ],
-      ab_agent: [
-        applications: [ab_agent: :permanent],
+      # 13-app autonomous factory release (11 agent core + ab_forge + ab_factory)
+      ab_factory: [
+        applications: [
+          ab_platform: :permanent,
+          ab_process: :permanent,
+          ab_data: :permanent,
+          ab_journal: :permanent,
+          ab_observe: :permanent,
+          ab_httpc: :permanent,
+          ab_provider: :permanent,
+          ab_tools: :permanent,
+          ab_workspace: :permanent,
+          ab_index: :permanent,
+          ab_agent: :permanent,
+          ab_forge: :permanent,
+          ab_factory: :permanent,
+          ab_mcp: :none
+        ],
+        include_executables_for: [:unix, :windows]
+      ],
+      # Full local product release: factory + LiveView console + code explorer + MCP
+      ab_console: [
+        applications: [
+          ab_platform: :permanent,
+          ab_process: :permanent,
+          ab_data: :permanent,
+          ab_journal: :permanent,
+          ab_observe: :permanent,
+          ab_httpc: :permanent,
+          ab_provider: :permanent,
+          ab_tools: :permanent,
+          ab_workspace: :permanent,
+          ab_index: :permanent,
+          ab_agent: :permanent,
+          ab_forge: :permanent,
+          ab_factory: :permanent,
+          ab_http: :permanent,
+          ab_graph: :permanent,
+          ab_mcp: :permanent,
+          ab_web: :permanent
+        ],
         include_executables_for: [:unix, :windows]
       ]
     ]
@@ -104,7 +127,7 @@ defmodule AgentBuilder.MixProject do
 
   defp run_audit do
     config = Config.Reader.read!(Path.join(__DIR__, "config/config.exs"), env: Mix.env())
-    allowlist = get_in(config, [:ab_policy, :native_allowlist]) || []
+    allowlist = get_in(config, [:ab_platform, :native_allowlist]) || []
     project = Mix.Project.config()
 
     findings =
