@@ -1,7 +1,7 @@
 defmodule AB.Agent.Engine do
   @moduledoc false
 
-  alias AB.Agent.{Cascade, Options, Result, Store}
+  alias AB.Agent.{Cascade, Completion, Observation, Options, Result, Store}
   alias AB.Observe.Clock
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
@@ -14,6 +14,13 @@ defmodule AB.Agent.Engine do
     AB.Agent.Tools.FreehandExec,
     AB.Agent.Tools.Write,
     AB.Agent.Tools.List
+  ]
+  @flagship_native_tools [
+    AB.Tools.Native.ReadFile,
+    AB.Tools.Native.Search,
+    AB.Tools.Native.EditFile,
+    AB.Tools.Native.CreateFile,
+    AB.Agent.Tools.FreehandExec
   ]
   @docker_native_tools [
     AB.Agent.Tools.DockerNative.ReadFile,
@@ -223,7 +230,10 @@ defmodule AB.Agent.Engine do
       turns: snapshot["turns"] || 0,
       tokens: snapshot["tokens"] || 0,
       input_tokens: snapshot["input_tokens"] || 0,
+      uncached_input_tokens: snapshot["uncached_input_tokens"] || 0,
+      output_tokens: snapshot["output_tokens"] || 0,
       cache_read_tokens: snapshot["cache_read_tokens"] || 0,
+      cache_write_tokens: snapshot["cache_write_tokens"] || 0,
       cost_nano_usd: snapshot["cost"],
       target: snapshot["target"]
     }
@@ -242,7 +252,7 @@ defmodule AB.Agent.Engine do
     with {:ok, context} <- context(store, snapshot, runtime),
          {:ok, tools} <-
            if(kind == :turn,
-             do: definitions(:turn, context, snapshot["mode"]),
+             do: definitions(:turn, context, snapshot["mode"], snapshot["tool_preset"]),
              else: definitions(kind, context)
            ),
          {:ok, intent, seq} <- Store.intent(store, operation) do
@@ -259,11 +269,17 @@ defmodule AB.Agent.Engine do
           model: snapshot["model"],
           messages: messages(snapshot, kind),
           tools: tools,
-          max_tokens: min(max_output, snapshot["limits"]["max_tokens"] - snapshot["tokens"]),
+          max_tokens:
+            case snapshot["limits"]["max_tokens"] do
+              cap when is_integer(cap) -> min(max_output, max(cap - snapshot["tokens"], 1))
+              _ -> max_output
+            end,
           reasoning_effort: reasoning_effort
         }
 
         emit(runtime, {:model_started, %{turn: (snapshot["turns"] || 0) + 1, kind: kind}})
+        model_started_ms = System.monotonic_time(:millisecond)
+        Process.delete(:ab_first_delta_ms)
 
         outcome =
           with {:ok, adapter, options} <-
@@ -277,6 +293,14 @@ defmodule AB.Agent.Engine do
             adapter.turn(request, options)
           end
 
+        model_ms = max(System.monotonic_time(:millisecond) - model_started_ms, 0)
+
+        ttft_ms =
+          case Process.delete(:ab_first_delta_ms) do
+            first when is_integer(first) -> max(first - model_started_ms, 0)
+            _ -> nil
+          end
+
         handle_model_outcome(
           outcome,
           request,
@@ -285,7 +309,8 @@ defmodule AB.Agent.Engine do
           {intent, seq},
           runtime,
           kind,
-          deadline
+          deadline,
+          %{model_ms: model_ms, ttft_ms: ttft_ms}
         )
       end
     end
@@ -299,7 +324,8 @@ defmodule AB.Agent.Engine do
          {intent, _},
          runtime,
          kind,
-         _deadline
+         _deadline,
+         timing
        ) do
     secrets = Options.secrets()
 
@@ -314,9 +340,19 @@ defmodule AB.Agent.Engine do
       |> apply_response(response, secrets, kind)
       |> maybe_write_transcript(store)
 
+    journal_started_ms = System.monotonic_time(:millisecond)
+
     with {:ok, _, _, _} = checkpoint <- record_model(store, intent, :succeeded, updated, target) do
+      journal_ms = max(System.monotonic_time(:millisecond) - journal_started_ms, 0)
       emit(runtime, {:model_finished, target})
-      emit_turn_usage(runtime, updated["turns"], response)
+
+      emit_turn_usage(
+        runtime,
+        updated["turns"],
+        response,
+        Map.put(timing, :journal_ms, journal_ms)
+      )
+
       checkpoint
     end
   end
@@ -329,7 +365,8 @@ defmodule AB.Agent.Engine do
          {intent, seq},
          runtime,
          _kind,
-         deadline
+         deadline,
+         _timing
        )
        when type in @retryable_model_errors do
     max_retries = max_model_retries(snapshot)
@@ -384,6 +421,7 @@ defmodule AB.Agent.Engine do
          {intent, _},
          _,
          _,
+         _,
          _
        ) do
     updated = snapshot |> Map.update!("turns", &(&1 + 1)) |> finish(:provider_failed)
@@ -416,25 +454,30 @@ defmodule AB.Agent.Engine do
   end
 
   defp account(snapshot, response, request) do
-    {tokens, cost, in_tok, cache_tok} =
+    {tokens, cost, total_in, uncached_in, out_tok, cache_read, cache_write} =
       case response.usage do
         %Usage{} = usage ->
-          total =
-            usage.input_tokens + usage.output_tokens + usage.cache_read_tokens +
-              usage.cache_write_tokens
+          uncached = max(usage.input_tokens || 0, 0)
+          out = max(usage.output_tokens || 0, 0)
+          c_read = max(usage.cache_read_tokens || 0, 0)
+          c_write = max(usage.cache_write_tokens || 0, 0)
+          total = uncached + out + c_read + c_write
 
-          {total, usage_cost_nano_usd(usage), usage.input_tokens + usage.cache_read_tokens,
-           usage.cache_read_tokens}
+          {total, usage_cost_nano_usd(usage), uncached + c_read + c_write, uncached, out, c_read,
+           c_write}
 
         nil ->
-          {estimate([wire(request.messages), response.content]), nil, 0, 0}
+          {estimate([wire(request.messages), response.content]), nil, 0, 0, 0, 0, 0}
       end
 
     snapshot
     |> Map.update!("turns", &(&1 + 1))
     |> Map.update!("tokens", &(&1 + tokens))
-    |> Map.update("input_tokens", in_tok, &(&1 + in_tok))
-    |> Map.update("cache_read_tokens", cache_tok, &(&1 + cache_tok))
+    |> Map.update("input_tokens", total_in, &(&1 + total_in))
+    |> Map.update("uncached_input_tokens", uncached_in, &(&1 + uncached_in))
+    |> Map.update("output_tokens", out_tok, &(&1 + out_tok))
+    |> Map.update("cache_read_tokens", cache_read, &(&1 + cache_read))
+    |> Map.update("cache_write_tokens", cache_write, &(&1 + cache_write))
     |> Map.update!("cost", fn total ->
       if is_integer(total) and is_integer(cost), do: total + cost
     end)
@@ -449,7 +492,8 @@ defmodule AB.Agent.Engine do
       snapshot["limits"]["max_cost_nano_usd"] && is_nil(snapshot["cost"]) ->
         finish(snapshot, :cost_unavailable)
 
-      snapshot["tokens"] > snapshot["limits"]["max_tokens"] ->
+      is_integer(snapshot["limits"]["max_tokens"]) and
+          snapshot["tokens"] > snapshot["limits"]["max_tokens"] ->
         finish(snapshot, :token_budget)
 
       snapshot["limits"]["max_cost_nano_usd"] &&
@@ -469,10 +513,25 @@ defmodule AB.Agent.Engine do
         |> Map.put("pending", calls)
 
       stop in [:end_turn, :stop_sequence] and calls == [] and non_empty_content?(content) ->
-        snapshot
-        |> Map.put("incomplete_retries", 0)
-        |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
-        |> finish(:completed)
+        remaining_ms =
+          case snapshot["expires_at"] do
+            exp when is_integer(exp) -> exp - Clock.system_time(Clock.system())
+            _ -> nil
+          end
+
+        case Completion.evaluate(snapshot["completion"], remaining_ms) do
+          {:verify, updated_completion, nudge} ->
+            snapshot
+            |> Map.put("incomplete_retries", 0)
+            |> Map.put("completion", updated_completion)
+            |> Map.update!("groups", &(&1 ++ [[["assistant", content], ["user", nudge]]]))
+
+          :accept ->
+            snapshot
+            |> Map.put("incomplete_retries", 0)
+            |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
+            |> finish(:completed)
+        end
 
       true ->
         recover_incomplete_turn(snapshot, stop, content, calls)
@@ -487,7 +546,6 @@ defmodule AB.Agent.Engine do
   defp non_empty_content?(content) when is_list(content) do
     Enum.any?(content, fn
       text when is_binary(text) -> String.trim(text) != ""
-      %{"reasoning" => r} when is_binary(r) -> String.trim(r) != ""
       _ -> false
     end)
   end
@@ -536,24 +594,29 @@ defmodule AB.Agent.Engine do
     texts = Enum.filter(content, &is_binary/1)
 
     if stop in [:end_turn, :stop_sequence, :max_tokens] and texts != [] do
-      text = Enum.join(texts)
+      text = texts |> Enum.join() |> utf8_prefix(16_384)
 
-      if byte_size(text) <= 16_384 do
-        snapshot
-        |> Map.put("summary", Untrusted.wrap(text, "model summary") |> Untrusted.to_prompt_text())
-        |> Map.update!("groups", &[List.last(&1)])
-      else
-        finish(snapshot, :compaction_failed)
-      end
+      snapshot
+      |> Map.put("summary", Untrusted.wrap(text, "model summary") |> Untrusted.to_prompt_text())
+      |> Map.update!("groups", &[List.last(&1)])
     else
-      finish(snapshot, :compaction_failed)
+      # Graceful compaction fallback (PR 9): instead of bricking the session with
+      # :compaction_failed when the model returns an empty summary, drop the oldest
+      # group so the run can continue safely.
+      case snapshot["groups"] do
+        [_oldest | [_ | _] = remaining] ->
+          Map.put(snapshot, "groups", remaining)
+
+        _ ->
+          finish(snapshot, :compaction_failed)
+      end
     end
   end
 
   defp exhaustion(%{"turns" => turns, "tokens" => tokens, "cost" => cost, "limits" => limits}) do
     cond do
-      turns >= limits["max_turns"] -> :turn_budget
-      tokens >= limits["max_tokens"] -> :token_budget
+      is_integer(limits["max_turns"]) and turns >= limits["max_turns"] -> :turn_budget
+      is_integer(limits["max_tokens"]) and tokens >= limits["max_tokens"] -> :token_budget
       limits["max_cost_nano_usd"] && is_nil(cost) -> :cost_unavailable
       limits["max_cost_nano_usd"] && cost >= limits["max_cost_nano_usd"] -> :cost_budget
       true -> nil
@@ -564,7 +627,7 @@ defmodule AB.Agent.Engine do
   @prune_minimum_tokens 20_000
   @pruned_placeholder "[Old tool result content cleared]"
 
-  defp compact?(%{"editable_context" => true}), do: false
+  defp compact?(%{"auto_compact" => false}), do: false
 
   defp compact?(snapshot) do
     length(snapshot["groups"]) >= 2 and
@@ -684,13 +747,13 @@ defmodule AB.Agent.Engine do
 
   defp definitions(:compact, _), do: {:ok, []}
 
-  defp definitions(:turn, context, mode) do
+  defp definitions(:turn, context, mode, preset) do
     with :ok <- register_tools() do
       advertised =
         if mode == "freehand" do
           MapSet.new(Enum.map(@freehand_tools, & &1.name()))
         else
-          MapSet.new(Enum.map(active_native_tools(), & &1.name()))
+          MapSet.new(Enum.map(active_native_tools(preset), & &1.name()))
         end
 
       tools =
@@ -701,8 +764,12 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp active_native_tools do
-    if AB.Agent.Tools.DockerNative.enabled?(), do: @docker_native_tools, else: @native_tools
+  defp active_native_tools(preset \\ nil) do
+    cond do
+      AB.Agent.Tools.DockerNative.enabled?() -> @docker_native_tools
+      preset == "flagship" -> @flagship_native_tools
+      true -> @native_tools
+    end
   end
 
   defp register_tools do
@@ -759,33 +826,107 @@ defmodule AB.Agent.Engine do
         |> Task.Supervisor.async_stream_nolink(
           read_batch,
           fn call ->
-            {call, execute_read_only(call["tool"], call["arguments"], context, deadline)}
+            started = System.monotonic_time(:millisecond)
+            res = execute_read_only(call["tool"], call["arguments"], context, deadline)
+            dur = max(System.monotonic_time(:millisecond) - started, 0)
+            {call, res, dur}
           end,
           max_concurrency: @max_parallel_reads,
           ordered: true,
-          timeout: remaining + 5_000,
+          timeout: max(remaining, 1_000),
           on_timeout: :kill_task
         )
         |> Enum.zip(read_batch)
         |> Enum.map(fn
-          {{:ok, {call, {:ok, output}}}, _} ->
+          {{:ok, {call, {:ok, output}, dur}}, _} ->
             emit(runtime, {:tool_finished, call["tool"]})
-            format_live_output(output, spillover_opts(store, call["id"]))
 
-          {{:ok, {call, {:error, {:tool_failed, err}}}}, _} ->
+            emit(
+              runtime,
+              {:tool_done,
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "completed",
+                 duration_ms: dur,
+                 arguments: call["arguments"]
+               }}
+            )
+
+            {call, true, nil, format_live_output(output, spillover_opts(store, call["id"]))}
+
+          {{:ok, {call, {:error, {:tool_failed, err}}, dur}}, _} ->
             emit(runtime, {:tool_finished, call["tool"]})
-            format_live_error(err)
+            {ec, _} = classify_error(err)
 
-          {{:ok, {_call, {:error, reason}}}, _} ->
-            format_rejection(reason)
+            emit(
+              runtime,
+              {:tool_done,
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "error",
+                 duration_ms: dur,
+                 error_class: ec,
+                 arguments: call["arguments"]
+               }}
+            )
 
-          {{:exit, reason}, _call} ->
-            format_rejection({:tool_crashed, reason})
+            {call, false, ec, format_live_error(err, call["tool"])}
+
+          {{:ok, {call, {:error, reason}, dur}}, _} ->
+            {ec, _} = classify_error(reason)
+
+            emit(
+              runtime,
+              {:tool_done,
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "error",
+                 duration_ms: dur,
+                 error_class: ec,
+                 arguments: call["arguments"]
+               }}
+            )
+
+            {call, false, ec, format_rejection(reason, call)}
+
+          {{:exit, reason}, call} ->
+            emit(
+              runtime,
+              {:tool_done,
+               %{
+                 id: call["id"],
+                 tool: call["tool"],
+                 status: "error",
+                 duration_ms: 0,
+                 error_class: "tool_crashed",
+                 arguments: call["arguments"]
+               }}
+            )
+
+            {call, false, "tool_crashed", format_rejection({:tool_crashed, reason}, call)}
         end)
 
       updated =
-        Enum.reduce(results, snapshot, fn text, acc ->
-          add_tool_result(acc, text, runtime.clock)
+        Enum.reduce(results, snapshot, fn {call, ok?, ec, text}, acc ->
+          recent =
+            Cascade.record_tool_call(
+              acc["recent_tools"] || [],
+              call["tool"],
+              call["arguments"],
+              ok?,
+              ec
+            )
+
+          completion =
+            Completion.record_tool(acc["completion"], call["tool"], ok?, call["arguments"])
+
+          acc
+          |> Map.put("recent_tools", recent)
+          |> Map.put("completion", completion)
+          |> add_tool_result(text, runtime.clock)
         end)
         |> maybe_write_transcript(store)
 
@@ -841,39 +982,36 @@ defmodule AB.Agent.Engine do
 
       duration_ms = max(System.monotonic_time(:millisecond) - started, 0)
 
+      {status_str, exit_code, error_class, output_preview} = extract_tool_diagnostics(result)
+
       case result do
         {:ok, _} ->
           emit(runtime, {:tool_finished, call["tool"]})
 
-          emit(
-            runtime,
-            {:tool_done,
-             %{id: call["id"], tool: call["tool"], status: "completed", duration_ms: duration_ms}}
-          )
-
         {:error, _} ->
-          emit(
-            runtime,
-            {:tool_done,
-             %{id: call["id"], tool: call["tool"], status: "error", duration_ms: duration_ms}}
-          )
+          :ok
       end
 
+      emit(
+        runtime,
+        {:tool_done,
+         %{
+           id: call["id"],
+           tool: call["tool"],
+           status: status_str,
+           duration_ms: duration_ms,
+           exit_code: exit_code,
+           error_class: error_class,
+           arguments: call["arguments"],
+           output_preview: output_preview
+         }}
+      )
+
       ok? =
-        case result do
-          {:ok, %AB.Tools.Result{output: %Untrusted{content: %{"exit_code" => code}}}}
-          when is_integer(code) and code != 0 ->
-            false
-
-          {:ok, %AB.Tools.Result{output: %{"exit_code" => code}}}
-          when is_integer(code) and code != 0 ->
-            false
-
-          {:ok, _} ->
-            true
-
-          _ ->
-            false
+        case {result, exit_code} do
+          {{:ok, _}, code} when is_integer(code) and code != 0 -> false
+          {{:ok, _}, _} -> true
+          _ -> false
         end
 
       recent =
@@ -881,11 +1019,38 @@ defmodule AB.Agent.Engine do
           snapshot["recent_tools"] || [],
           call["tool"],
           call["arguments"],
-          ok?
+          ok?,
+          error_class
         )
 
-      snapshot = Map.put(snapshot, "recent_tools", recent)
-      nudge = if ok?, do: nil, else: Cascade.loop_nudge(recent, call["tool"], call["arguments"])
+      completion =
+        Completion.record_tool(
+          snapshot["completion"],
+          call["tool"],
+          ok?,
+          call["arguments"],
+          exit_code
+        )
+
+      snapshot =
+        snapshot
+        |> Map.put("recent_tools", recent)
+        |> Map.put("completion", completion)
+
+      nudge =
+        if ok? do
+          nil
+        else
+          infra = Cascade.infra_nudge(recent)
+          loop = Cascade.loop_nudge(recent, call["tool"], call["arguments"])
+
+          case {infra, loop} do
+            {nil, nil} -> nil
+            {a, nil} -> a
+            {nil, b} -> b
+            {a, b} -> a <> b
+          end
+        end
 
       with {:ok, projection} <- Store.projection(store, seq + 1) do
         recover_tool(store, snapshot, projection, result, call, runtime.clock, deadline, nudge)
@@ -894,6 +1059,51 @@ defmodule AB.Agent.Engine do
       false -> save(store, finish(snapshot, :deadline))
       error -> error
     end
+  end
+
+  defp extract_tool_diagnostics({:ok, %AB.Tools.Result{output: output}}) do
+    inner =
+      case output do
+        %Untrusted{content: content} -> content
+        other -> other
+      end
+
+    exit_code =
+      case inner do
+        %{"exit_code" => code} when is_integer(code) -> code
+        _ -> nil
+      end
+
+    preview =
+      case inner do
+        %{"output" => text} when is_binary(text) -> String.slice(text, 0, 512)
+        text when is_binary(text) -> String.slice(text, 0, 512)
+        other -> inspect(other, limit: 10, printable_limit: 256)
+      end
+
+    {"completed", exit_code, nil, preview}
+  end
+
+  defp extract_tool_diagnostics({:ok, other}) do
+    {"completed", nil, nil, inspect(other, limit: 10, printable_limit: 256)}
+  end
+
+  defp extract_tool_diagnostics({:error, reason}) do
+    {error_class, preview} = classify_error(reason)
+    {"error", nil, error_class, preview}
+  end
+
+  defp classify_error({:tool_failed, %Untrusted{content: inner}}), do: classify_error(inner)
+  defp classify_error({:tool_failed, inner}), do: classify_error(inner)
+  defp classify_error({:process_error, inner}), do: classify_error(inner)
+  defp classify_error(atom) when is_atom(atom), do: {Atom.to_string(atom), Atom.to_string(atom)}
+
+  defp classify_error({tag, detail}) when is_atom(tag) do
+    {Atom.to_string(tag), inspect(detail, limit: 10, printable_limit: 256)}
+  end
+
+  defp classify_error(other) do
+    {"error", inspect(other, limit: 10, printable_limit: 256)}
   end
 
   defp recover_tool(store, snapshot, %{intent: nil}, result, call, clock, _deadline, nudge) do
@@ -946,7 +1156,7 @@ defmodule AB.Agent.Engine do
     extra_hint = maybe_nearest_edit_snippet(err, call, snapshot["worktree"])
 
     snapshot
-    |> add_tool_result(format_live_error(err) <> extra_hint <> (nudge || ""), clock)
+    |> add_tool_result(format_live_error(err, call["tool"]) <> extra_hint <> (nudge || ""), clock)
     |> maybe_write_transcript_end_of_batch(store)
     |> then(&save(store, &1))
   end
@@ -1059,7 +1269,53 @@ defmodule AB.Agent.Engine do
           ""
       end
 
-    "[meter: turn #{turns}/#{max_turns} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}]"
+    wrap_up_part = wrap_up_warning(turns, max_turns, clock, snapshot)
+
+    turns_str =
+      if is_integer(max_turns) and max_turns > 0,
+        do: "#{turns}/#{max_turns}",
+        else: "#{turns}"
+
+    "[meter: turn #{turns_str} | ctx ~#{format_k(ctx_est)}/#{format_k(ctx_limit)}#{cache_part} | tokens #{format_k(tokens)}#{cost_part}#{elapsed_part}#{wrap_up_part}]"
+  end
+
+  defp wrap_up_warning(turns, max_turns, clock, snapshot) do
+    turns_low? = is_integer(max_turns) and max_turns > 0 and max_turns - turns <= 3
+
+    wall_low? =
+      case {clock, snapshot["expires_at"], get_in(snapshot, ["limits", "wall_ms"])} do
+        {clk, exp, wall}
+        when not is_nil(clk) and is_integer(exp) and is_integer(wall) and wall >= 30_000 ->
+          rem_ms = exp - Clock.system_time(clk)
+          rem_ms > 0 and rem_ms <= max(div(wall, 10), 20_000)
+
+        _ ->
+          false
+      end
+
+    tokens_low? =
+      case {snapshot["tokens"], get_in(snapshot, ["limits", "max_tokens"])} do
+        {tok, max_tok} when is_integer(tok) and is_integer(max_tok) and max_tok > 0 ->
+          max_tok - tok <= div(max_tok, 10)
+
+        _ ->
+          false
+      end
+
+    cost_low? =
+      case {snapshot["cost"], get_in(snapshot, ["limits", "max_cost_nano_usd"])} do
+        {cost, max_cost} when is_integer(cost) and is_integer(max_cost) and max_cost > 0 ->
+          max_cost - cost <= div(max_cost, 10)
+
+        _ ->
+          false
+      end
+
+    if turns_low? or wall_low? or tokens_low? or cost_low? do
+      " | BUDGET LOW: finish verification and emit your final answer now"
+    else
+      ""
+    end
   end
 
   defp format_k(n) when is_integer(n) and n >= 1_000,
@@ -1068,8 +1324,12 @@ defmodule AB.Agent.Engine do
   defp format_k(n) when is_integer(n), do: Integer.to_string(n)
   defp format_k(_), do: "0"
 
+  defp spillover_dir(store) do
+    Path.join([Path.dirname(Path.dirname(store.log_path)), "outputs", store.run.id])
+  end
+
   defp spillover_opts(store, call_id) do
-    dir = Path.join([Path.dirname(Path.dirname(store.log_path)), "outputs", store.run.id])
+    dir = spillover_dir(store)
     safe_id = String.replace(to_string(call_id || "call"), ~r/[^A-Za-z0-9._-]/, "_")
     %{spillover_path: Path.join(dir, safe_id <> ".txt")}
   end
@@ -1131,20 +1391,15 @@ defmodule AB.Agent.Engine do
 
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
-    body = middle_truncate(output, 8_192, 3_500, 4_000, nil, opts)
+    cleaned = Observation.clean_shell_output(output)
+    body = middle_truncate(cleaned, 6_000, 1_500, 3_800, nil, opts)
     "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
   end
 
   defp format_tool_payload(%{"matches" => matches} = map, opts) when is_list(matches) do
-    lines =
-      Enum.map(matches, fn
-        %{"path" => p, "line" => l, "text" => t} -> "#{p}:#{l}: #{t}"
-        other -> JSON.encode!(other)
-      end)
-
     truncated_note = if Map.get(map, "truncated"), do: "\n[search truncated]", else: ""
-    text = Enum.join(lines, "\n") <> truncated_note
-    middle_truncate(text, 12_000, 6_000, 4_000, nil, opts)
+    text = Observation.format_grouped_matches(matches) <> truncated_note
+    middle_truncate(text, 6_000, 3_000, 2_500, nil, opts)
   end
 
   defp format_tool_payload(output, opts),
@@ -1275,20 +1530,25 @@ defmodule AB.Agent.Engine do
     end
   end
 
-  defp format_live_error(%Untrusted{} = envelope) do
-    text = format_error_value(Redact.redact(envelope.content, Options.secrets()))
+  defp format_live_error(%Untrusted{} = envelope, tool_name) do
+    text = format_error_value(Redact.redact(envelope.content, Options.secrets()), tool_name)
     "Tool error: " <> Untrusted.to_prompt_text(%Untrusted{envelope | content: text})
   end
 
-  defp format_live_error(other) do
-    "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()))
+  defp format_live_error(other, tool_name) do
+    "Tool error: " <> format_error_value(Redact.redact(other, Options.secrets()), tool_name)
   end
 
-  defp format_error_value(%{
-         "error" => "command_timeout",
-         "timeout_ms" => ms,
-         "output" => output
-       })
+  defp format_error_value(value, tool_name \\ nil)
+
+  defp format_error_value(
+         %{
+           "error" => "command_timeout",
+           "timeout_ms" => ms,
+           "output" => output
+         },
+         _tool_name
+       )
        when is_integer(ms) and is_binary(output) do
     body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
 
@@ -1299,10 +1559,13 @@ defmodule AB.Agent.Engine do
     if body == "", do: header, else: header <> "\n" <> body
   end
 
-  defp format_error_value(%{
-         "error" => "output_limit_exceeded",
-         "output" => output
-       })
+  defp format_error_value(
+         %{
+           "error" => "output_limit_exceeded",
+           "output" => output
+         },
+         _tool_name
+       )
        when is_binary(output) do
     body = middle_truncate(output, 4_096, 2_000, 2_000, nil, %{})
 
@@ -1313,53 +1576,61 @@ defmodule AB.Agent.Engine do
     if body == "", do: header, else: header <> "\n" <> body
   end
 
-  defp format_error_value(:invalid_edit_mode) do
+  defp format_error_value(:invalid_edit_mode, _tool_name) do
     "invalid_edit_mode: provide one of: (1) old_string + new_string, " <>
       "(2) start_anchor (+ optional end_anchor) + new_string, " <>
       "(3) start_line (+ optional end_line) + new_string, or " <>
       "(4) edits: [{old_string, new_string}]."
   end
 
-  defp format_error_value(:not_found) do
+  defp format_error_value(:not_found, _tool_name) do
     "not_found: old_string did not match the file. Re-read the target lines with read_file " <>
       "and either pass exact old_string/new_string or use start_anchor/end_anchor from the read_file output."
   end
 
-  defp format_error_value(:ambiguous_match) do
+  defp format_error_value(:ambiguous_match, _tool_name) do
     "ambiguous_match: old_string matched multiple locations. Include 2-3 more surrounding lines " <>
       "of context, set replace_all: true, or use start_anchor/end_anchor."
   end
 
-  defp format_error_value({:stale_anchor, line_no, expected, actual}) do
+  defp format_error_value({:stale_anchor, line_no, expected, actual}, _tool_name) do
     "stale_anchor: line #{line_no} hash changed (expected #{expected}, actual #{actual}). " <>
       "Re-read the file with read_file to get current anchors."
   end
 
-  defp format_error_value({:unsupported_shell_syntax, tag}) do
+  defp format_error_value({:unsupported_shell_syntax, tag}, _tool_name) do
     "unsupported_shell_syntax (#{tag}): shell supports safe commands, inline KEY=VAL, cd, " <>
       "&&, ||, ;, 2>&1, and | head/tail/grep/wc/sort/uniq/cat. Avoid $(...), backticks, or > redirects."
   end
 
-  defp format_error_value(:command_must_be_executable_name) do
+  defp format_error_value(:command_must_be_executable_name, _tool_name) do
     "command_must_be_executable_name: \"command\" must be a single executable name without spaces or " <>
       "shell operators (&&, ||, |, ;). Pass flags/arguments in \"args\" and chain sequential commands with \"then\"."
   end
 
-  defp format_error_value(:enoent) do
+  defp format_error_value(:enoent, "shell") do
     "enoent: file or executable not found. For shell, pass only the program name in \"command\" " <>
       "(no spaces or shell operators like &&/|) and pass arguments in \"args\" (or chain commands with \"then\")."
   end
 
-  defp format_error_value(value) when is_binary(value), do: value
-  defp format_error_value(value) when is_atom(value), do: Atom.to_string(value)
+  defp format_error_value(:enoent, tool_name) when is_binary(tool_name) do
+    "enoent: target path or parent directory does not exist for #{tool_name}. Verify the relative path inside the worktree."
+  end
 
-  defp format_error_value(value) when is_map(value) or is_list(value) do
+  defp format_error_value(:enoent, _tool_name) do
+    "enoent: file, directory, or executable not found."
+  end
+
+  defp format_error_value(value, _tool_name) when is_binary(value), do: value
+  defp format_error_value(value, _tool_name) when is_atom(value), do: Atom.to_string(value)
+
+  defp format_error_value(value, _tool_name) when is_map(value) or is_list(value) do
     JSON.encode!(value)
   rescue
     _ -> inspect(value, limit: 20, printable_limit: 512)
   end
 
-  defp format_error_value(value), do: inspect(value, limit: 20, printable_limit: 512)
+  defp format_error_value(value, _tool_name), do: inspect(value, limit: 20, printable_limit: 512)
 
   defp format_hashline_content("", _start_line), do: ""
 
@@ -1382,16 +1653,16 @@ defmodule AB.Agent.Engine do
     with {:ok, resolved} <- AB.Platform.Path.resolve_within(worktree, raw_path),
          {:ok, bytes} <- AB.Tools.FileCache.read_bounded(resolved, 2 * 1024 * 1024),
          snippet when is_binary(snippet) <- AB.Tools.Native.Lines.nearest_region(bytes, old_str) do
+      safe_snippet = Redact.redact_string(snippet, Options.secrets())
+
       "\nClosest matching lines in #{raw_path} (use these exact lines or start_anchor/end_anchor):\n" <>
-        snippet
+        safe_snippet
     else
       _ -> ""
     end
   end
 
   defp maybe_nearest_edit_snippet(_, _, _), do: ""
-
-  defp format_rejection(reason, call \\ nil)
 
   defp format_rejection(
          {:invalid_input, :schema_validation_failed},
@@ -1408,7 +1679,7 @@ defmodule AB.Agent.Engine do
   end
 
   defp describe_schema_errors(tool_name, args) do
-    with {:ok, entry} <- Registry.fetch(AB.Agent.Tools, tool_name),
+    with {:ok, entry} <- Registry.fetch(tool_name),
          {:error, errors} when is_list(errors) and errors != [] <-
            AB.Data.Schema.validate(entry.input_schema, args, max_errors: 5) do
       Enum.map_join(errors, "; ", fn err ->
@@ -1464,17 +1735,25 @@ defmodule AB.Agent.Engine do
 
   defp context(store, snapshot, runtime) do
     path = snapshot["worktree"]
-    tools = if snapshot["mode"] == "freehand", do: @freehand_tools, else: active_native_tools()
+
+    tools =
+      if snapshot["mode"] == "freehand",
+        do: @freehand_tools,
+        else: active_native_tools(snapshot["tool_preset"])
+
     base_names = Enum.map(tools, & &1.name())
 
     tool_names =
       if snapshot["mode"] == "freehand", do: base_names, else: Enum.uniq(["shell" | base_names])
 
+    spill_dir = spillover_dir(store)
+    _ = File.mkdir_p(spill_dir)
+
     with {:ok, role} <-
            Policy.role(:worker,
              allowed_tools: tool_names,
              allowed_effects: [:read, :write, :shell],
-             path_scopes: [path]
+             path_scopes: [path, spill_dir]
            ),
          {:ok, actor} <- Policy.new_actor(store.run.id, role),
          {:ok, context} <-
@@ -1484,7 +1763,7 @@ defmodule AB.Agent.Engine do
              worktree: path,
              clock: runtime.clock,
              metadata: %{
-               agent_owner: self(),
+               agent_owner: Map.get(runtime, :agent_owner, self()),
                shell_backend: snapshot["shell_backend"] || "elish"
              }
            ) do
@@ -1494,20 +1773,45 @@ defmodule AB.Agent.Engine do
 
   defp event_callback(runtime) do
     fn
-      {:text_delta, _} -> emit(runtime, {:provider, :text_delta})
-      {:reasoning_delta, _} -> emit(runtime, {:provider, :reasoning_delta})
-      {:tool_input_delta, _, _} -> emit(runtime, {:provider, :tool_input_delta})
-      {:gateway_rejected, _, _, _} = event -> emit(runtime, event)
-      {kind, _} -> emit(runtime, {:provider, kind})
-      {:tool_use_start, _, _, _} -> emit(runtime, {:provider, :tool_use_start})
-      {:tool_use_stop, _, _} -> emit(runtime, {:provider, :tool_use_stop})
+      {:text_delta, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :text_delta})
+
+      {:reasoning_delta, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :reasoning_delta})
+
+      {:tool_input_delta, _, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :tool_input_delta})
+
+      {:gateway_rejected, _, _, _} = event ->
+        emit(runtime, event)
+
+      {kind, _} ->
+        emit(runtime, {:provider, kind})
+
+      {:tool_use_start, _, _, _} ->
+        mark_first_delta()
+        emit(runtime, {:provider, :tool_use_start})
+
+      {:tool_use_stop, _, _} ->
+        emit(runtime, {:provider, :tool_use_stop})
     end
   end
 
-  defp emit_turn_usage(runtime, turn, response) do
+  defp mark_first_delta do
+    if is_nil(Process.get(:ab_first_delta_ms)) do
+      Process.put(:ab_first_delta_ms, System.monotonic_time(:millisecond))
+    end
+  end
+
+  defp emit_turn_usage(runtime, turn, response, timing) do
     case response.usage do
       %Usage{} = usage ->
-        uncached_in = max((usage.input_tokens || 0) - (usage.cache_read_tokens || 0), 0)
+        # Provider adapters (OpenAICompatible, Anthropic) already normalize
+        # usage.input_tokens as uncached input tokens; do not subtract cache_read_tokens again.
+        uncached_in = max(usage.input_tokens || 0, 0)
 
         cost_nano =
           cond do
@@ -1528,9 +1832,13 @@ defmodule AB.Agent.Engine do
             stop_reason: response.stop_reason,
             input_tokens: uncached_in,
             output_tokens: usage.output_tokens || 0,
+            reasoning_tokens: usage.reasoning_tokens,
             cache_read_tokens: usage.cache_read_tokens || 0,
             cache_write_tokens: usage.cache_write_tokens || 0,
-            cost_nano_usd: cost_nano
+            cost_nano_usd: cost_nano,
+            model_ms: Map.get(timing, :model_ms),
+            ttft_ms: Map.get(timing, :ttft_ms),
+            journal_ms: Map.get(timing, :journal_ms)
           }
         })
 

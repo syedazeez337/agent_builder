@@ -49,8 +49,8 @@ defmodule AB.Web.ConsoleLiveTest do
     {:ok, _} = Hub.update_budget("run-live-1", %{turns: 6, tokens: 42_000})
     assert_receive {:console_event, {:run_updated, updated3}}, 1_000
     view = LiveHarness.info(view, {:console_event, {:run_updated, updated3}})
-    assert LiveHarness.html(view) =~ "6 / 48"
-    assert LiveHarness.html(view) =~ "42000 / 2000000"
+    assert LiveHarness.html(view) =~ "6 / 200"
+    assert LiveHarness.html(view) =~ "42000 / 4000000"
 
     # Pause and resume from the browser UI
     view = LiveHarness.event(view, "pause_run", %{"id" => "run-live-1"})

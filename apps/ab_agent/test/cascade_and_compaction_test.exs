@@ -3,7 +3,7 @@ defmodule AB.Agent.CascadeAndCompactionTest do
 
   alias AB.Agent.Cascade
 
-  test "Cascade defaults normal turns to :none for cache/cost parity and escalates on errors/loops" do
+  test "Cascade defaults normal turns to :low on openrouter/freehand and :none on generic gateways, escalating on errors/loops" do
     base = %{
       "provider" => "failover",
       "adaptive_reasoning" => true,
@@ -14,6 +14,10 @@ defmodule AB.Agent.CascadeAndCompactionTest do
 
     assert {:none, :exec_turn} = Cascade.route(base, :turn)
     assert {:none, :exec_turn} = Cascade.route(%{base | "turns" => 3}, :turn)
+
+    openrouter_base = Map.put(base, "failover_models", %{"openrouter" => "deepseek/v4"})
+    assert {:low, :exec_turn} = Cascade.route(openrouter_base, :turn)
+    assert {:low, :exec_turn} = Cascade.route(%{openrouter_base | "turns" => 3}, :turn)
     assert Cascade.max_output_tokens(base, :none) == 32_768
     assert Cascade.max_output_tokens(base, :medium) == 32_768
 
@@ -43,5 +47,22 @@ defmodule AB.Agent.CascadeAndCompactionTest do
   test "mock provider keeps reasoning_effort nil by default" do
     snap = %{"provider" => "mock", "turns" => 0, "recent_tools" => []}
     assert {nil, :disabled} = Cascade.route(snap, :turn)
+  end
+
+  test "adaptive reasoning_effort routes initial diagnosis and errors to :low and routine turns to :minimal" do
+    snap = %{
+      "provider" => "openai_compatible",
+      "reasoning_effort" => "adaptive",
+      "turns" => 0,
+      "recent_tools" => []
+    }
+
+    assert {:low, :initial_diagnosis} = Cascade.route(snap, :turn)
+    assert {:minimal, :exec_turn} = Cascade.route(%{snap | "turns" => 2}, :turn)
+
+    failed = Cascade.record_tool_call([], "edit_file", %{"path" => "a.py"}, false)
+
+    assert {:low, :single_error_recovery} =
+             Cascade.route(%{snap | "turns" => 3, "recent_tools" => failed}, :turn)
   end
 end

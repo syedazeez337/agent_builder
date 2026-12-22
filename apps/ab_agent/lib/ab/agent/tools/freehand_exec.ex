@@ -20,11 +20,13 @@ defmodule AB.Agent.Tools.FreehandExec do
   @behaviour AB.Tools.Tool
 
   alias AB.Agent.MCPBridge
-  alias AB.Tools.{Context, Elish, Redact}
+  alias AB.Tools.{AsyncJob, Context, Elish, Redact}
 
   @default_timeout_s 120
+  @default_test_timeout_s 25
   @max_timeout_s 86_400
   @max_output_bytes 65_536
+  @test_runner_re ~r/(?:^|[;&|]\s*|\s)(?:pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|mix\s+test|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|jest|vitest|rspec|phpunit)(?:\s|$)/i
 
   @type backend :: :elish | :elish_mcp | :fastsh
 
@@ -38,7 +40,9 @@ defmodule AB.Agent.Tools.FreehandExec do
   @impl AB.Tools.Tool
   def description do
     "Run a command in the worktree (powered by elish across Windows, macOS, and Linux). " <>
-      "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default."
+      "Returns combined stdout+stderr and exit_code. Pass timeout_s (1-86400) to override the 120s default. " <>
+      "For long downloads, builds, or training runs, pass background: true to receive a job_id and continue working, " <>
+      "then pass job_id with job_action (status, wait, kill) and optional wait_pattern (regex) to wake immediately on matching output."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `bash`."
@@ -47,12 +51,16 @@ defmodule AB.Agent.Tools.FreehandExec do
   def input_schema do
     %{
       "type" => "object",
-      "required" => ["command"],
       "additionalProperties" => false,
       "properties" => %{
-        "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 16_384},
+        "command" => %{"type" => "string", "minLength" => 1, "maxLength" => 65_536},
         "timeout_s" => %{"type" => "integer", "minimum" => 1, "maximum" => @max_timeout_s},
-        "description" => %{"type" => "string", "maxLength" => 512}
+        "description" => %{"type" => "string", "maxLength" => 512},
+        "background" => %{"type" => "boolean"},
+        "job_id" => %{"type" => "string", "minLength" => 1, "maxLength" => 64},
+        "job_action" => %{"type" => "string", "enum" => ["status", "wait", "kill"]},
+        "wait_s" => %{"type" => "integer", "minimum" => 1, "maximum" => 300},
+        "wait_pattern" => %{"type" => "string", "minLength" => 1, "maxLength" => 256}
       }
     }
   end
@@ -88,20 +96,100 @@ defmodule AB.Agent.Tools.FreehandExec do
   @doc "Executes `command` in `context.worktree` using the selected backend (first-class `:elish` by default)."
   @spec call(map(), Context.t(), AB.Tools.Tool.deadline_ms()) :: AB.Tools.Tool.call_result()
   @impl AB.Tools.Tool
-  def call(input, %Context{} = context, deadline) do
-    command = Map.fetch!(input, "command")
-    timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
+  def call(%{"command" => _, "job_id" => _}, _context, _deadline) do
+    {:error, :ambiguous_command_and_job_id}
+  end
 
-    case {backend(context), mcp_bridge(context)} do
-      {:elish_mcp, bridge} when not is_nil(bridge) ->
-        call_via_mcp(bridge, "elish", command, timeout_ms, context, deadline)
+  def call(%{"job_id" => job_id} = input, %Context{} = context, deadline)
+      when is_binary(job_id) do
+    case Map.get(input, "job_action", "wait") do
+      "status" ->
+        AsyncJob.status(job_id, context.run_id)
 
-      {:fastsh, bridge} when not is_nil(bridge) ->
-        call_via_mcp(bridge, "fastsh", command, timeout_ms, context, deadline)
+      "kill" ->
+        AsyncJob.kill_job(job_id, context.run_id)
 
       _ ->
-        call_in_process_elish(command, timeout_ms, context, deadline)
+        requested_ms = Map.get(input, "wait_s", 30) * 1_000
+
+        clamped_ms =
+          if is_integer(deadline) do
+            remaining = max(deadline - System.monotonic_time(:millisecond) - 1_000, 500)
+            min(requested_ms, remaining)
+          else
+            requested_ms
+          end
+
+        wait_opts =
+          case Map.get(input, "wait_pattern") do
+            pat when is_binary(pat) and pat != "" -> [pattern: pat]
+            _ -> []
+          end
+
+        AsyncJob.await(job_id, clamped_ms, context.run_id, wait_opts)
     end
+  end
+
+  def call(%{"command" => command, "background" => true} = input, %Context{} = context, deadline)
+      when is_binary(command) do
+    timeout_ms = Map.get(input, "timeout_s", @default_timeout_s) * 1_000
+
+    with {:ok, job_id} <-
+           AsyncJob.start_job(command, context.worktree, context,
+             timeout_ms: timeout_ms,
+             deadline: deadline,
+             max_output_bytes: @max_output_bytes,
+             session_key:
+               {:bg, context.worktree, context.actor, System.unique_integer([:positive])}
+           ) do
+      {:ok, %{"job_id" => job_id, "status" => "running", "cwd" => context.worktree}}
+    end
+  end
+
+  def call(%{"command" => command} = input, %Context{} = context, deadline)
+      when is_binary(command) do
+    explicit_timeout? = Map.has_key?(input, "timeout_s")
+    test_runner? = not explicit_timeout? and exploratory_test_command?(command)
+
+    timeout_s =
+      cond do
+        explicit_timeout? -> Map.get(input, "timeout_s")
+        test_runner? -> @default_test_timeout_s
+        true -> @default_timeout_s
+      end
+
+    timeout_ms = timeout_s * 1_000
+
+    result =
+      case {backend(context), mcp_bridge(context)} do
+        {:elish_mcp, bridge} when not is_nil(bridge) ->
+          call_via_mcp(bridge, "elish", command, timeout_ms, context, deadline)
+
+        {:fastsh, bridge} when not is_nil(bridge) ->
+          call_via_mcp(bridge, "fastsh", command, timeout_ms, context, deadline)
+
+        _ ->
+          call_in_process_elish(command, timeout_ms, context, deadline)
+      end
+
+    case result do
+      {:error, %{"error" => "command_timeout"} = err} when test_runner? ->
+        hint =
+          "\n[verification_timeout: exploratory test command timed out after #{timeout_s}s. " <>
+            "Run a focused test file or filter (e.g. -k / -m 'not remote'), or pass timeout_s explicitly if a full suite is required.]"
+
+        {:error, Map.update(err, "output", hint, &(&1 <> hint))}
+
+      other ->
+        other
+    end
+  end
+
+  def call(_input, _context, _deadline), do: {:error, :missing_command_or_job_id}
+
+  defp exploratory_test_command?(command) do
+    Regex.match?(@test_runner_re, command) and
+      not Regex.match?(~r/(?:^|[;&|]\s*|\s)timeout\s+\d+/, command)
   end
 
   defp call_in_process_elish(command, timeout_ms, %Context{} = context, deadline) do
@@ -173,9 +261,11 @@ defmodule AB.Agent.Tools.FreehandExec do
     end
   end
 
-  defp extract_mcp_exit_code(other), do: {0, inspect(other)}
+  defp extract_mcp_exit_code(other), do: {nil, inspect(other)}
 
   defp mcp_bridge(%Context{metadata: metadata}) when is_map(metadata) do
-    Map.get(metadata, :mcp_bridge) || Map.get(metadata, "mcp_bridge")
+    Map.get(metadata, :mcp_bridge) ||
+      Map.get(metadata, "mcp_bridge") ||
+      Application.get_env(:ab_agent, :mcp_bridge)
   end
 end

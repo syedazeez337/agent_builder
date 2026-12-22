@@ -105,10 +105,90 @@ start_time() {
     printf '%s\n' "$pm_start"
 }
 
+proc_cmd() {
+    local pid=$1 part= out= comm=
+    if [[ -n $linux_boot_id && $ps_bin == /bin/ps ]]; then
+        [[ -r /proc/$pid/cmdline ]] || return 1
+        while IFS= read -r -d '' part; do
+            if [[ -n $out ]]; then
+                out+=" $part"
+            else
+                out=$part
+            fi
+        done < "/proc/$pid/cmdline" 2>/dev/null || :
+        if [[ -n $part ]]; then
+            if [[ -n $out ]]; then
+                out+=" $part"
+            else
+                out=$part
+            fi
+        fi
+        if [[ -z $out && -r /proc/$pid/comm ]]; then
+            IFS= read -r comm < "/proc/$pid/comm" 2>/dev/null || comm=
+            [[ -n $comm ]] && out="[$comm]"
+        fi
+        out=${out//$'\n'/ }
+        [[ -n $out ]] || return 1
+        printf '%s\n' "$out"
+        return 0
+    fi
+    LC_ALL=C "$ps_bin" -ww -p "$pid" -o command= 2>/dev/null
+}
+
+proc_pgid() {
+    local pid=$1 pm_pp pm_pg pm_start pm_state
+    if [[ -n $linux_boot_id && $ps_bin == /bin/ps ]]; then
+        proc_meta_into "$pid" || return 1
+        printf '%s\n' "$pm_pg"
+        return 0
+    fi
+    LC_ALL=C "$ps_bin" -p "$pid" -o pgid= 2>/dev/null
+}
+
+proc_stat() {
+    local pid=$1 pm_pp pm_pg pm_start pm_state
+    if [[ -n $linux_boot_id && $ps_bin == /bin/ps ]]; then
+        proc_meta_into "$pid" || return 1
+        printf '%s\n' "$pm_state"
+        return 0
+    fi
+    LC_ALL=C "$ps_bin" -p "$pid" -o stat= 2>/dev/null
+}
+
+proc_list_pgid_stat() {
+    local stat_file pid pm_pp pm_pg pm_start pm_state
+    if [[ -n $linux_boot_id && $ps_bin == /bin/ps ]]; then
+        for stat_file in /proc/[0-9]*/stat; do
+            pid=${stat_file#/proc/}
+            pid=${pid%/stat}
+            valid_pid "$pid" || continue
+            proc_meta_into "$pid" 2>/dev/null || continue
+            printf '%s %s\n' "$pm_pg" "$pm_state"
+        done
+        return 0
+    fi
+    LC_ALL=C "$ps_bin" -axo pgid=,stat=
+}
+
+proc_list_all() {
+    local stat_file pid pm_pp pm_pg pm_start pm_state
+    if [[ -n $linux_boot_id && $ps_bin == /bin/ps ]]; then
+        for stat_file in /proc/[0-9]*/stat; do
+            pid=${stat_file#/proc/}
+            pid=${pid%/stat}
+            valid_pid "$pid" || continue
+            proc_meta_into "$pid" 2>/dev/null || continue
+            printf '%s %s %s %s\n' "$pid" "$pm_pp" "$pm_pg" "$pm_state"
+        done
+        return 0
+    fi
+    LC_ALL=C "$ps_bin" -axo pid=,ppid=,pgid=,stat= 2>/dev/null
+}
+
 identity() {
     local pid=$1 start command
     start=$(start_time "$pid") || return 1
-    command=$(LC_ALL=C /bin/ps -ww -p "$pid" -o command= 2>/dev/null) || return 1
+    command=$(proc_cmd "$pid") || return 1
     [[ -n $start && -n $command && $command != *$'\n'* ]] || return 1
     printf '%s\n%s\n%s\n' "$pid" "$start" "$command"
 }
@@ -137,7 +217,7 @@ matches_parts() {
     fi
     proc_meta_into "$pid" || return 1
     [[ $pm_start == "$expected_start" ]] || return 1
-    command=$(LC_ALL=C /bin/ps -ww -p "$pid" -o command= 2>/dev/null) || return 1
+    command=$(proc_cmd "$pid") || return 1
     [[ -n $command && $command != *$'\n'* && $command == "$expected_cmd" ]]
 }
 
@@ -163,7 +243,7 @@ owner_status() {
     [[ $pm_state != Z* ]] || return 1
     [[ $pm_start == "$lease_start" ]] || return 1
     ps_rc=0
-    command=$(LC_ALL=C "$ps_bin" -ww -p "$lease_pid" -o command= 2>/dev/null) || ps_rc=$?
+    command=$(proc_cmd "$lease_pid") || ps_rc=$?
     (( ps_rc == 0 )) && [[ -n $command && $command != *$'\n'* ]] || return 2
     [[ $command == "$lease_cmd" ]] && return 0
     return 1
@@ -189,7 +269,7 @@ lock_holder_status() {
         if [[ -n $cur_st && $cur_st != "$lease_start" ]]; then
             return 1
         fi
-        st=$(LC_ALL=C /bin/ps -p "$lease_pid" -o stat= 2>/dev/null || :)
+        st=$(proc_stat "$lease_pid" || :)
         [[ ${st// /} != Z* ]] || return 1
         return 0
     fi
@@ -464,7 +544,7 @@ group_present() {
     local wanted=$1 listing pgid status
     kill -0 -- "-$wanted" 2>/dev/null || return 1
     # A zombie can retain the group number after every member has stopped.
-    listing=$(LC_ALL=C /bin/ps -axo pgid=,stat=) || return 0
+    listing=$(proc_list_pgid_stat) || return 0
     while read -r pgid status; do
         if [[ $pgid == "$wanted" && $status != Z* ]]; then return 0; fi
     done <<< "$listing"
@@ -627,7 +707,7 @@ freeze_and_kill_tree() {
 
     valid_pid "$root" || return 1
     (( root != $$ )) || return 1
-    my_pgid=$(LC_ALL=C /bin/ps -p "$$" -o pgid= 2>/dev/null) || return 1
+    my_pgid=$(proc_pgid "$$") || return 1
     my_pgid=${my_pgid// /}
     [[ -n $my_pgid && $my_pgid != "$root" ]] || return 1
 
@@ -678,7 +758,7 @@ freeze_and_kill_tree() {
         listing=
         ps_ok=0
         for ((retry = 0; retry < 3; retry++)); do
-            if listing=$(LC_ALL=C /bin/ps -axo pid=,ppid=,pgid=,stat= 2>/dev/null) && [[ -n $listing ]]; then
+            if listing=$(proc_list_all) && [[ -n $listing ]]; then
                 ps_ok=1
                 break
             fi
@@ -767,7 +847,7 @@ freeze_and_kill_tree() {
         listing=
         ps_ok=0
         for ((retry = 0; retry < 3; retry++)); do
-            if listing=$(LC_ALL=C /bin/ps -axo pid=,ppid=,pgid=,stat= 2>/dev/null) && [[ -n $listing ]]; then
+            if listing=$(proc_list_all) && [[ -n $listing ]]; then
                 ps_ok=1
                 break
             fi
@@ -898,7 +978,7 @@ freeze_and_kill_tree() {
         alive_descendants=0
         cur_st=$(start_time "$root" 2>/dev/null || :)
         if [[ -n $root_start && $cur_st == "$root_start" ]]; then
-            listing=$(LC_ALL=C /bin/ps -p "$root" -o stat= 2>/dev/null || :)
+            listing=$(proc_stat "$root" || :)
             listing=${listing// /}
             if [[ -n $listing && $listing != Z* ]]; then
                 alive_descendants=1
@@ -1064,7 +1144,7 @@ freeze_and_kill_orphaned_group() {
 
     valid_pid "$root" || return 1
     (( root != $$ )) || return 1
-    my_pgid=$(LC_ALL=C /bin/ps -p "$$" -o pgid= 2>/dev/null) || return 1
+    my_pgid=$(proc_pgid "$$") || return 1
     my_pgid=${my_pgid// /}
     [[ -n $my_pgid && $my_pgid != "$root" ]] || return 1
 
@@ -1175,7 +1255,7 @@ freeze_and_kill_orphaned_group() {
         listing=
         ps_ok=0
         for ((retry = 0; retry < 3; retry++)); do
-            if listing=$(LC_ALL=C /bin/ps -axo pid=,ppid=,pgid=,stat= 2>/dev/null) && [[ -n $listing ]]; then
+            if listing=$(proc_list_all) && [[ -n $listing ]]; then
                 ps_ok=1
                 break
             fi
@@ -1270,7 +1350,7 @@ freeze_and_kill_orphaned_group() {
         listing=
         ps_ok=0
         for ((retry = 0; retry < 3; retry++)); do
-            if listing=$(LC_ALL=C /bin/ps -axo pid=,ppid=,pgid=,stat= 2>/dev/null) && [[ -n $listing ]]; then
+            if listing=$(proc_list_all) && [[ -n $listing ]]; then
                 ps_ok=1
                 break
             fi
@@ -1416,7 +1496,7 @@ freeze_and_kill_orphaned_group() {
             p=${anchor_pids[i]}
             cur_st=$(start_time "$p" 2>/dev/null || :)
             if [[ $cur_st == "${anchor_starts[i]}" ]]; then
-                listing=$(LC_ALL=C /bin/ps -p "$p" -o stat= 2>/dev/null || :)
+                listing=$(proc_stat "$p" || :)
                 listing=${listing// /}
                 if [[ -n $listing && $listing != Z* ]]; then
                     alive_anchors=1
@@ -1500,7 +1580,7 @@ reap_session() {
                         elif read_lease "$lease" && [[ $lease_cmd == *"/process.sh group $id" ]]; then
                             pid=$lease_pid
                             if matches_parts "$lease_pid" "$lease_start" "$lease_cmd"; then
-                                group=$(LC_ALL=C /bin/ps -p "$pid" -o pgid= 2>/dev/null)
+                                group=$(proc_pgid "$pid")
                                 if [[ ${group// /} == "$pid" ]] && matches "$lease" &&
                                     freeze_and_kill_tree "$pid" "$lease"; then
                                     remove_lease "$lease" || pending=yes
@@ -1647,7 +1727,7 @@ reap_single_lease() {
     elif read_lease "$lease" && [[ $lease_cmd == *"/process.sh group $id" ]]; then
         pid=$lease_pid
         if matches_parts "$lease_pid" "$lease_start" "$lease_cmd"; then
-            group=$(LC_ALL=C /bin/ps -p "$pid" -o pgid= 2>/dev/null)
+            group=$(proc_pgid "$pid")
             if [[ ${group// /} == "$pid" ]] && matches "$lease" &&
                 freeze_and_kill_tree "$pid" "$lease"; then
                 remove_lease "$lease" && rc=0
@@ -1891,7 +1971,7 @@ worker() {
     local m_pid= m_start= pump_seen=0 target_seen=0 input_sent=0
     local env_bin= plain_env_bin= nice_bin= true_bin= nice_out= perl_bin= python_bin=
     local -a command overrides members=()
-    group=$(LC_ALL=C /bin/ps -p "$$" -o pgid= 2>/dev/null)
+    group=$(proc_pgid "$$")
     [[ ${group// /} == "$$" ]] || exit 125
     # Publish verified group identity to run_worker before registering with BEAM
     # so cancellation can never see an empty group_start for a registered worker.
@@ -2081,7 +2161,7 @@ worker() {
         done
         if [[ -n $status || $spawn_failed -eq 1 ]]; then
             if [[ -z $pump_done && -n $pump_pid ]]; then
-                pg=$(LC_ALL=C /bin/ps -p "$pump_pid" -o pgid= 2>/dev/null)
+                pg=$(proc_pgid "$pump_pid")
                 if [[ ${pg// /} == "$$" ]]; then
                     kill -USR1 "$pump_pid" 2>/dev/null || :
                     while IFS= read -r -t 1 line; do
@@ -2127,7 +2207,7 @@ stop_controller() {
     valid_pid "$ctrl_pid" || return 0
     proc_meta_into "$ctrl_pid" 2>/dev/null || return 0
     [[ $pm_pp == "$coord_pid" && $pm_start == "$ctrl_start" && $pm_state != Z* ]] || return 0
-    cur_cmd=$(LC_ALL=C "$ps_bin" -ww -p "$ctrl_pid" -o command= 2>/dev/null || :)
+    cur_cmd=$(proc_cmd "$ctrl_pid" || :)
     [[ -n $cur_cmd && $cur_cmd == "$ctrl_cmd" ]] || return 0
     # Residual check-to-signal race: pure Bash has no atomic pidfd_send_signal.
     # If ctrl_pid exits, Bash reaps it via SIGCHLD, and the OS recycles that PID
@@ -2167,7 +2247,7 @@ run_worker() {
         for retry in 1 2 3; do
             ctrl_start=$(start_time "$ctrl_pid" 2>/dev/null || :)
             if [[ -n $ctrl_start ]]; then
-                ctrl_cmd=$(LC_ALL=C /bin/ps -ww -p "$ctrl_pid" -o command= 2>/dev/null || :)
+                ctrl_cmd=$(proc_cmd "$ctrl_pid" || :)
                 [[ -n $ctrl_cmd ]] && break
             fi
             /bin/sleep 0.02 2>/dev/null || :

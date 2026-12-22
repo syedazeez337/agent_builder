@@ -5,7 +5,9 @@ defmodule AB.Tools.Native.HashlineTest do
   alias AB.Tools.Native.Hashline
 
   property "line_hash is always 2 lowercase hex chars and format_lines round-trips anchors" do
-    check all(lines <- list_of(string(:printable, max_length: 80), min_length: 1, max_length: 20)) do
+    line_gen = map(string(:printable, max_length: 80), &String.replace(&1, ["\r", "\n"], " "))
+
+    check all(lines <- list_of(line_gen, min_length: 1, max_length: 20)) do
       formatted = Hashline.format_lines(lines, 1)
       out_lines = String.split(formatted, "\n")
       assert length(out_lines) == length(lines)

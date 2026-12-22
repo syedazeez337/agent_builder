@@ -3,8 +3,7 @@ defmodule AB.Agent.Options do
 
   require Logger
 
-  alias AB.Agent.Gateway
-  alias AB.Agent.Files
+  alias AB.Agent.{Completion, Files, Gateway, RepoGrounding}
   alias AB.Observe.Clock
   alias AB.Platform.Path, as: ScopedPath
   alias AB.Provider.{Failover, OpenAICompatible}
@@ -21,20 +20,38 @@ defmodule AB.Agent.Options do
   defstruct [:initial, :runtime]
 
   @limits [
-    max_turns: {1, 48, 1_000},
-    max_tokens: {1, 2_000_000, 100_000_000},
-    context_tokens: {1, 200_000, 1_000_000},
-    wall_ms: {1, 900_000, 86_400_000},
+    max_turns: {1, 200, 100_000},
+    max_tokens: {1, 20_000_000, 2_000_000_000},
+    context_tokens: {1, 200_000, 2_097_152},
+    wall_ms: {1, 1_800_000, 86_400_000},
     turn_timeout_ms: {1, 180_000, 600_000},
-    max_output_tokens: {1, 32_768, 65_536},
+    max_output_tokens: {1, 32_768, 131_072},
     chunk_timeout_ms: {1, 120_000, 600_000},
     max_retries: {0, 2, 5},
     max_model_retries: {0, 4, 15}
   ]
+  @unlimited_allowed [:max_turns, :max_tokens]
   @keys Keyword.keys(@limits) ++
-          ~w(root worktree task provider model mode shell_backend editable_context adaptive_reasoning
-             reasoning_effort repo_map_context instruction_files skill_files
-             system_prompt max_cost_nano_usd clock notify on_event adapter provider_options)a
+          ~w(root worktree task provider model endpoint mode tool_preset shell_backend
+             editable_context auto_compact verify_completion adversarial_audit
+             completion_max_nudges adaptive_reasoning reasoning_effort repo_map_context
+             instruction_files skill_files system_prompt max_cost_nano_usd clock notify on_event
+             adapter provider_options)a
+
+  @doc """
+  Validates a reusable provider profile (for example from `AB.Factory.Config`)
+  using the same option rules as `prepare/1` and `with_initial/3`.
+  """
+  @spec validate_profile(keyword()) :: :ok | {:error, term()}
+  def validate_profile(profile) when is_list(profile) do
+    with {:ok, _session} <- prepare(profile),
+         provider = Keyword.get(profile, :provider, :mock),
+         {:ok, _model, _failover} <- models(provider, profile) do
+      :ok
+    end
+  end
+
+  def validate_profile(_), do: {:error, :invalid_options}
 
   def prepare(opts) do
     with true <- Keyword.keyword?(opts),
@@ -47,8 +64,15 @@ defmodule AB.Agent.Options do
          true <- is_function(callback, 1),
          adapter = Keyword.get(opts, :adapter),
          true <- is_nil(adapter) or exports?(adapter, turn: 2),
+         endpoint = Keyword.get(opts, :endpoint),
+         true <- is_nil(endpoint) or text?(endpoint, 512),
          provider_options = Keyword.get(opts, :provider_options, []),
          true <- Keyword.keyword?(provider_options),
+         provider_options =
+           if(is_binary(endpoint),
+             do: Keyword.put_new(provider_options, :endpoint, endpoint),
+             else: provider_options
+           ),
          {timeouts, provider_options} <-
            Keyword.pop(
              provider_options,
@@ -104,18 +128,27 @@ defmodule AB.Agent.Options do
     task = Keyword.get(opts, :task)
     provider = Keyword.get(opts, :provider, :mock)
     mode = Keyword.get(opts, :mode, :native)
-    shell_backend = Keyword.get(opts, :shell_backend, :elish)
+    tool_preset = Keyword.get(opts, :tool_preset, :full)
+
+    shell_backend =
+      Keyword.get(opts, :shell_backend, Application.get_env(:ab_agent, :shell_backend, :elish))
+
     editable_context = Keyword.get(opts, :editable_context, mode == :freehand)
+    auto_compact = Keyword.get(opts, :auto_compact, true)
+    verify_completion = Keyword.get(opts, :verify_completion, false)
     instructions = configured_files(opts, :instruction_files)
     skills = configured_files(opts, :skill_files)
     system_prompt = Keyword.get(opts, :system_prompt)
     cost = Keyword.get(opts, :max_cost_nano_usd)
 
-    with true <- text?(task, 16_384),
+    with true <- text?(task, 65_536),
          true <- mode in [:native, :freehand],
+         true <- tool_preset in [:full, :flagship, "full", "flagship"],
          true <- shell_backend in [:elish, :elish_mcp, :fastsh],
          true <- is_boolean(editable_context),
-         true <- is_nil(system_prompt) or text?(system_prompt, 8_192),
+         true <- is_boolean(auto_compact),
+         true <- is_boolean(verify_completion),
+         true <- is_nil(system_prompt) or text?(system_prompt, 32_768),
          {:ok, model, failover_models} <- models(provider, opts),
          true <- is_nil(cost) or (is_integer(cost) and cost in 1..1_000_000_000_000_000),
          true <- paths?(instructions) and paths?(skills),
@@ -144,25 +177,65 @@ defmodule AB.Agent.Options do
 
       reasoning_effort =
         case Keyword.get(opts, :reasoning_effort) do
-          e when e in [:none, :minimal, :low, :medium, :high] -> Atom.to_string(e)
-          e when is_binary(e) and e in ["none", "minimal", "low", "medium", "high"] -> e
-          _ -> nil
+          e when e in [:none, :minimal, :low, :medium, :high, :adaptive] ->
+            Atom.to_string(e)
+
+          e
+          when is_binary(e) and
+                 e in [
+                   "none",
+                   "minimal",
+                   "low",
+                   "medium",
+                   "high",
+                   "adaptive",
+                   "fixed:none",
+                   "fixed:minimal",
+                   "fixed:low",
+                   "fixed:medium",
+                   "fixed:high"
+                 ] ->
+            e
+
+          _ ->
+            nil
         end
 
       adaptive_reasoning =
         Keyword.get(opts, :adaptive_reasoning, provider == :failover) == true
+
+      env_msg =
+        if is_nil(runtime.adapter),
+          do: [["system", environment_context(worktree, shell_backend)]],
+          else: []
+
+      adversarial_audit = Keyword.get(opts, :adversarial_audit, false) == true
+
+      completion_max_nudges =
+        case Keyword.get(opts, :completion_max_nudges) do
+          n when is_integer(n) and n in 1..4 -> n
+          _ -> if(adversarial_audit, do: 2, else: 1)
+        end
 
       {:ok,
        %{
          "version" => 1,
          "base" =>
            system_msgs ++
+             env_msg ++
              repo_map_msgs ++ context ++ [["user", Redact.redact_string(task, secrets)]],
          "worktree" => worktree,
          "provider" => Atom.to_string(provider),
          "mode" => Atom.to_string(mode),
+         "tool_preset" => to_string(tool_preset),
          "shell_backend" => Atom.to_string(shell_backend),
          "editable_context" => editable_context,
+         "auto_compact" => auto_compact,
+         "completion" =>
+           Completion.initial(verify_completion,
+             max_nudges: completion_max_nudges,
+             adversarial_audit: adversarial_audit
+           ),
          "adaptive_reasoning" => adaptive_reasoning,
          "reasoning_effort" => reasoning_effort,
          "recent_tools" => [],
@@ -276,15 +349,64 @@ defmodule AB.Agent.Options do
   defp preset("mock", _), do: {AB.Provider.Mock, []}
 
   defp preset("openai_compatible", runtime) do
+    explicit_endpoint = Keyword.get(runtime.provider_options, :endpoint)
+
+    endpoint =
+      cond do
+        is_binary(explicit_endpoint) and explicit_endpoint != "" ->
+          explicit_endpoint
+
+        base = first_non_empty_env(~w(OPENAI_BASE_URL)) ->
+          trimmed = String.trim_trailing(base, "/")
+
+          if String.ends_with?(trimmed, "/chat/completions"),
+            do: trimmed,
+            else: trimmed <> "/chat/completions"
+
+        true ->
+          runtime.numes_endpoint
+      end
+
+    api_key = api_key_for_endpoint(endpoint)
+
     {AB.Provider.OpenAICompatible,
      [
-       endpoint: runtime.numes_endpoint,
-       api_key: System.get_env("NUMES_API_KEY")
+       endpoint: endpoint,
+       api_key: api_key
      ]}
   end
 
   defp preset("anthropic", _),
     do: {AB.Provider.Anthropic, [api_key: System.get_env("ANTHROPIC_API_KEY")]}
+
+  defp api_key_for_endpoint(endpoint) when is_binary(endpoint) do
+    preferred =
+      cond do
+        String.contains?(endpoint, "openrouter.ai") ->
+          ~w(OPENROUTER_API_KEY OPENAI_API_KEY AB_PROVIDER_API_KEY NUMES_API_KEY)
+
+        String.contains?(endpoint, "api.openai.com") ->
+          ~w(OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY NUMES_API_KEY)
+
+        true ->
+          ~w(NUMES_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY)
+      end
+
+    first_non_empty_env(preferred)
+  end
+
+  defp api_key_for_endpoint(_),
+    do:
+      first_non_empty_env(~w(NUMES_API_KEY OPENAI_API_KEY OPENROUTER_API_KEY AB_PROVIDER_API_KEY))
+
+  defp first_non_empty_env(vars) do
+    Enum.find_value(vars, fn var ->
+      case System.get_env(var) do
+        val when is_binary(val) and val != "" -> val
+        _ -> nil
+      end
+    end)
+  end
 
   defp target("openrouter", model, runtime, session_id) do
     {OpenAICompatible, opts} = OpenAICompatible.openrouter_target(model)
@@ -413,6 +535,43 @@ defmodule AB.Agent.Options do
   defp paths?(paths),
     do: is_list(paths) and length(paths) <= 8 and Enum.all?(paths, &text?(&1, 512))
 
+  defp environment_context(worktree, shell_backend) do
+    os_name =
+      case :os.type() do
+        {:win32, _} -> "Windows (native)"
+        {:unix, :darwin} -> "macOS"
+        {:unix, name} -> "Linux/#{name}"
+      end
+
+    shell_desc =
+      case {:os.type(), shell_backend} do
+        {{:win32, _}, :elish} ->
+          "elish (pure-Elixir builtins + AB.Process + persistent PowerShell)"
+
+        {{:win32, _}, backend} ->
+          "#{backend} (Windows native)"
+
+        {_, :elish} ->
+          "elish (pure-Elixir builtins + AB.Process + bash -lc)"
+
+        {_, backend} ->
+          "#{backend}"
+      end
+
+    grounding = RepoGrounding.summarize(worktree)
+    grounding_block = if is_binary(grounding), do: "\n" <> grounding, else: ""
+
+    """
+    <environment>
+    cwd: #{worktree}
+    os: #{os_name}
+    shell: #{shell_desc}
+    git_worktree: #{worktree}#{grounding_block}
+    </environment>
+    """
+    |> String.trim()
+  end
+
   defp maybe_put_opt(opts, _key, nil), do: opts
   defp maybe_put_opt(opts, key, value), do: Keyword.put(opts, key, value)
 
@@ -420,10 +579,15 @@ defmodule AB.Agent.Options do
     Enum.reduce_while(@limits, {:ok, %{}}, fn {key, {minimum, default, maximum}}, {:ok, limits} ->
       value = Keyword.get(opts, key, default)
 
-      if is_integer(value) and value in minimum..maximum do
-        {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
-      else
-        {:halt, {:error, {:invalid_budget, key}}}
+      cond do
+        key in @unlimited_allowed and value in [:infinity, "infinity", nil] ->
+          {:cont, {:ok, Map.put(limits, Atom.to_string(key), nil)}}
+
+        is_integer(value) and value in minimum..maximum ->
+          {:cont, {:ok, Map.put(limits, Atom.to_string(key), value)}}
+
+        true ->
+          {:halt, {:error, {:invalid_budget, key}}}
       end
     end)
   end

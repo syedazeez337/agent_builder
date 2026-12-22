@@ -15,7 +15,7 @@ defmodule AB.Factory.Delivery do
   def open(ctx, issue, journal, id) do
     params = %{
       title: issue.fields["title"],
-      body: issue.fields["body"],
+      body: pr_body(issue),
       head: branch(issue.id),
       base: issue.fields["base"]
     }
@@ -23,6 +23,34 @@ defmodule AB.Factory.Delivery do
     write(ctx, fn writer ->
       Forge.create_pull_request(writer, ctx.repo, params, write_opts(journal, id))
     end)
+  end
+
+  defp pr_body(issue) do
+    base_body = issue.fields["body"] || ""
+
+    case get_in(issue.fields, ["receipt", "proof"]) do
+      %{"digest" => digest, "entries" => [_ | _] = entries} ->
+        lines =
+          Enum.map(entries, fn entry ->
+            cmd = entry |> Map.get("command", []) |> Enum.join(" ")
+
+            "- `#{cmd}` (exit `#{Map.get(entry, "exit_status")}`, #{Map.get(entry, "duration_ms")} ms)"
+          end)
+
+        """
+        #{base_body}
+
+        ---
+        ### Verification Proof
+        - Candidate SHA: `#{issue.fields["head"]}`
+        - Proof SHA-256: `#{digest}`
+        #{Enum.join(lines, "\n")}
+        """
+        |> String.trim()
+
+      _ ->
+        base_body
+    end
   end
 
   @spec merge(map(), map(), AB.Journal.t(), String.t()) :: {:ok, term()} | {:error, term()}

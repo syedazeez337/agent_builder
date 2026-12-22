@@ -34,8 +34,9 @@ defmodule AB.Tools.Native.EditFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Edit an existing UTF-8 file by exact string match, 1-based line range, hashline anchors " <>
-      "(start_anchor/end_anchor), or an atomic list of string edits (edits). Preserves line endings."
+    "Edit an existing UTF-8 file. Prefer exact string replacement (path + old_string + new_string) " <>
+      "or an atomic edits list (path + edits: [{old_string, new_string}]) for multiple changes in one file. " <>
+      "Omit snapshot unless you copied the exact snapshot tag from read_file. Preserves line endings."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `edit_file`."
@@ -145,13 +146,20 @@ defmodule AB.Tools.Native.EditFile do
   end
 
   defp multi_file_edits?(edits, default_path) do
+    explicit_paths =
+      edits
+      |> Enum.map(&Map.get(&1, "path"))
+      |> Enum.reject(&is_nil/1)
+
     paths =
       edits
       |> Enum.map(fn e -> Map.get(e, "path") || default_path end)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
-    length(paths) > 1 or (is_nil(default_path) and paths != [])
+    length(paths) > 1 or
+      (is_nil(default_path) and paths != []) or
+      (explicit_paths != [] and Enum.any?(explicit_paths, &(&1 != default_path)))
   end
 
   defp perform_multi_file_edit(edits, default_path, max_bytes, context, deadline) do
@@ -207,7 +215,7 @@ defmodule AB.Tools.Native.EditFile do
                apply_edit(current_bytes, {:multi, file_edits}, max_bytes),
              :ok <- check_size(byte_size(updated_bytes), max_bytes),
              :ok <- check_syntax_gate(canonical, current_bytes, updated_bytes, context.worktree) do
-          {:cont, {:ok, [{canonical, updated_bytes, count} | acc]}}
+          {:cont, {:ok, [{canonical, current_bytes, updated_bytes, count} | acc]}}
         else
           err -> {:halt, err}
         end
@@ -216,10 +224,12 @@ defmodule AB.Tools.Native.EditFile do
     with {:ok, ready_rev} <- staged do
       ready = Enum.reverse(ready_rev)
 
-      Enum.reduce_while(ready, {:ok, []}, fn {canonical, updated_bytes, count}, {:ok, acc} ->
+      Enum.reduce_while(ready, {:ok, [], []}, fn {canonical, orig_bytes, updated_bytes, count},
+                                                 {:ok, acc, written} ->
         case Files.write(canonical, updated_bytes) do
           {:ok, _} ->
             FileCache.invalidate(canonical)
+            _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
 
             entry = %{
               "path" => PathGuard.display_path(canonical, context.worktree),
@@ -228,14 +238,23 @@ defmodule AB.Tools.Native.EditFile do
               "replacements" => count
             }
 
-            {:cont, {:ok, [maybe_attach_diagnostics(entry, canonical) | acc]}}
+            {:cont,
+             {:ok, [maybe_attach_diagnostics(entry, canonical) | acc],
+              [{canonical, orig_bytes} | written]}}
 
           err ->
+            # Best-effort transactional rollback of any files already committed in this batch.
+            Enum.each(written, fn {prev_path, prev_bytes} ->
+              _ = Files.write(prev_path, prev_bytes)
+              FileCache.invalidate(prev_path)
+              _ = AB.Index.Store.invalidate_path(context.worktree, prev_path)
+            end)
+
             {:halt, err}
         end
       end)
       |> case do
-        {:ok, results} ->
+        {:ok, results, _written} ->
           files = Enum.reverse(results)
           total_rep = Enum.reduce(files, 0, &(&1["replacements"] + &2))
           {:ok, %{"files" => files, "replacements" => total_rep}}
@@ -259,6 +278,7 @@ defmodule AB.Tools.Native.EditFile do
          :ok <- Lines.verify_snapshot(recheck_bytes, effective_snapshot),
          {:ok, _written_path} <- Files.write(canonical, updated_bytes) do
       FileCache.invalidate(canonical)
+      _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
 
       base_result = %{
         "path" => PathGuard.display_path(canonical, context.worktree),

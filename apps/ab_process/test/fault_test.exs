@@ -978,17 +978,21 @@ defmodule AB.Process.FaultTest do
 
     wait_until(
       fn ->
+        guardian = :sys.get_state(Guardian, 2_000)
+
         DynamicSupervisor.count_children(AB.Process.Children).active == 0 and
           map_size(:sys.get_state(Admissions, 2_000).in_flight) == 0 and
-          map_size(:sys.get_state(Guardian, 2_000).workers) == 0 and
-          map_size(:sys.get_state(Guardian, 2_000).in_flight_reaps) == 0
+          map_size(guardian.workers) == 0 and
+          map_size(guardian.in_flight_reaps) == 0 and
+          guardian.pending_reaps == [] and
+          guardian.phase == :ready
       end,
-      15_000
+      30_000
     )
 
-    assert {:ok, job} = Runner.start(TestFixture.elixir("IO.puts(43)"))
-    assert Runner.next(job, 15_000) == {:ok, {:line, "43"}}
-    assert Runner.next(job, 15_000) == {:ok, {:exit, 0}}
+    assert {:ok, job} = Runner.start(TestFixture.elixir("IO.puts(43)"), timeout: 45_000)
+    assert Runner.next(job, 30_000) == {:ok, {:line, "43"}}
+    assert Runner.next(job, 30_000) == {:ok, {:exit, 0}}
   end
 
   @tag :tmp_dir

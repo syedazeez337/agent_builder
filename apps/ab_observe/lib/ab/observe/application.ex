@@ -10,9 +10,12 @@ defmodule AB.Observe.Application do
 
   @impl Application
   def start(_type, _args) do
+    ensure_dedup_table()
+
     children = [
       AB.Observe.Fault.Server,
-      {Task.Supervisor, name: AB.Observe.TaskSupervisor}
+      {Task.Supervisor, name: AB.Observe.TaskSupervisor},
+      AB.Release.Drain
     ]
 
     Supervisor.start_link(children,
@@ -21,5 +24,20 @@ defmodule AB.Observe.Application do
       max_seconds: 5,
       name: AB.Observe.Supervisor
     )
+  end
+
+  defp ensure_dedup_table do
+    case :ets.whereis(:ab_observe_telemetry_dedup) do
+      :undefined ->
+        :ets.new(:ab_observe_telemetry_dedup, [
+          :named_table,
+          :public,
+          :set,
+          {:write_concurrency, true}
+        ])
+
+      _ ->
+        :ok
+    end
   end
 end

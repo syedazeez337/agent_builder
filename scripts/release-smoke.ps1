@@ -1,9 +1,11 @@
-# Release smoke test: build a fresh release, start it, confirm the app is running, stop it.
+# Release smoke test: build a fresh OTP release, start it, verify apps + task + drain over RPC, stop and uninstall cleanly.
 # Works on Windows, macOS and Linux with PowerShell 7.
-#   ./scripts/release-smoke.ps1 [-Path <new dir>] [-TimeoutSeconds 60]
+#   ./scripts/release-smoke.ps1 [-Release ab_agent|ab_factory|ab_console] [-Path <new dir>] [-TimeoutSeconds 60]
 # -Path must not exist yet: the script creates it and removes only what it created.
 param(
-    [string]$Path = (Join-Path ([IO.Path]::GetTempPath()) "agent_builder-release-$([guid]::NewGuid().ToString('N'))"),
+    [ValidateSet('ab_agent', 'ab_factory', 'ab_console')]
+    [string]$Release = 'ab_agent',
+    [string]$Path = (Join-Path ([IO.Path]::GetTempPath()) "ab-$Release-$([guid]::NewGuid().ToString('N'))"),
     [int]$TimeoutSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
@@ -28,19 +30,20 @@ function Invoke-Bounded([string]$file, [string[]]$arguments, [int]$seconds) {
     @{ Code = $p.ExitCode; Output = ($out.Result + $err.Result) }
 }
 
+$prevMixEnv = $env:MIX_ENV
 $env:MIX_ENV = 'prod'
 # A unique node name and cookie per run, so parallel runs never meet.
-$env:RELEASE_NODE = "ab_smoke_$([guid]::NewGuid().ToString('N').Substring(0, 12))"
+$env:RELEASE_NODE = "ab_smoke_${Release}_$([guid]::NewGuid().ToString('N').Substring(0, 10))"
 $env:RELEASE_COOKIE = [guid]::NewGuid().ToString('N')
 
 $created = $false
 $proc = $null
 try {
-    mix release --overwrite --path $Path
-    if ($LASTEXITCODE -ne 0) { throw "mix release failed with exit code $LASTEXITCODE" }
+    mix release $Release --overwrite --path $Path
+    if ($LASTEXITCODE -ne 0) { throw "mix release $Release failed with exit code $LASTEXITCODE" }
     $created = $true
 
-    $bin = Join-Path $Path ($IsWindows ? 'bin/agent_builder.bat' : 'bin/agent_builder')
+    $bin = Join-Path $Path ($IsWindows ? "bin/$Release.bat" : "bin/$Release")
     if (-not (Test-Path $bin)) { throw "release launcher not found: $bin" }
 
     if ($IsWindows) {
@@ -56,10 +59,9 @@ try {
     $ready = $false
     while ($sw.Elapsed -lt $budget) {
         $remaining = [Math]::Max(1, [int][Math]::Ceiling(($budget - $sw.Elapsed).TotalSeconds))
-        $r = Invoke-Bounded $bin @('rpc', 'AB.Policy.smoke()') ([Math]::Min(15, $remaining))
-        if ($r.Code -eq 0 -and $r.Output -match 'agent_builder ok[^\r\n]*') {
+        $r = Invoke-Bounded $bin @('rpc', "AB.Release.Smoke.verify(:$Release)") ([Math]::Min(15, $remaining))
+        if ($r.Code -eq 0 -and $r.Output -match 'ab_release ok[^\r\n]*') {
             $line = $Matches[0]
-            # The node can answer RPC before ab_policy finishes booting; keep polling until started=true.
             if ($line -match 'started=true') {
                 $ready = $true
                 break
@@ -68,12 +70,12 @@ try {
         if ($proc -and $proc.HasExited) { throw "release exited early with code $($proc.ExitCode)" }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $line) { throw "release did not answer within $TimeoutSeconds s" }
+    if (-not $line) { throw "release $Release did not answer within $TimeoutSeconds s" }
     Write-Host $line
-    if (-not $ready) { throw "release is running but ab_policy did not start within $TimeoutSeconds s" }
+    if (-not $ready) { throw "release $Release is running but core verification failed: $line" }
 } finally {
     if ($created) {
-        $bin = Join-Path $Path ($IsWindows ? 'bin/agent_builder.bat' : 'bin/agent_builder')
+        $bin = Join-Path $Path ($IsWindows ? "bin/$Release.bat" : "bin/$Release")
         Invoke-Bounded $bin @('stop') 20 | Out-Null
         # Confirm the node is gone: RPC must stop answering.
         $stopBudget = [TimeSpan]::FromSeconds(20)
@@ -86,7 +88,8 @@ try {
         }
         if ($proc -and -not $proc.HasExited -and -not $proc.WaitForExit(10000)) { Stop-Process -Id $proc.Id -Force }
         Remove-Item -Recurse -Force $Path -ErrorAction SilentlyContinue
-        if (-not $stopped) { throw 'release did not stop within 20 s' }
+        if (-not $stopped) { throw "release $Release did not stop within 20 s" }
     }
+    if ($null -eq $prevMixEnv) { Remove-Item Env:MIX_ENV -ErrorAction SilentlyContinue } else { $env:MIX_ENV = $prevMixEnv }
 }
-Write-Host 'release smoke test passed'
+Write-Host "release smoke test passed ($Release)"

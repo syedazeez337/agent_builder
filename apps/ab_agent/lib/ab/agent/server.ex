@@ -4,6 +4,7 @@ defmodule AB.Agent.Server do
 
   alias AB.Agent.{Engine, Store}
   alias AB.Observe.Clock
+  require Logger
 
   @type stop_reason :: :cancelled | :deadline
   @type phase ::
@@ -121,8 +122,27 @@ defmodule AB.Agent.Server do
     {:keep_state, %{data | task: nil}, {:next_event, :internal, :schedule}}
   end
 
-  def handle_event(:info, {:DOWN, ref, :process, _, _}, _phase, %{task: %Task{ref: ref}} = data) do
-    {:stop, :worker_lost, %{data | task: nil}}
+  def handle_event(
+        :info,
+        {:DOWN, ref, :process, _, reason},
+        phase,
+        %{task: %Task{ref: ref}} = data
+      ) do
+    classified = classify_worker_exit(reason)
+    turns = if is_map(data.snapshot), do: data.snapshot["turns"] || 0, else: 0
+    heap_words = process_heap_words(self())
+
+    :telemetry.execute(
+      [:ab, :agent, :worker_down],
+      %{count: 1, turns: turns, heap_words: heap_words},
+      %{run_id: data.id, phase: phase_tag(phase), reason: classified}
+    )
+
+    Logger.warning(
+      "Agent step worker exited unexpectedly (phase=#{phase_tag(phase)}, turns=#{turns}, reason=#{classified}, heap_words=#{heap_words})"
+    )
+
+    {:stop, {:worker_lost, classified}, %{data | task: nil}}
   end
 
   def handle_event(:info, {:EXIT, _, _}, _phase, _data), do: :keep_state_and_data
@@ -149,22 +169,45 @@ defmodule AB.Agent.Server do
 
   defp spawn_worker(phase, data) do
     owner = self()
+    runtime = Map.put(data.runtime, :agent_owner, owner)
+    step_data = %{data | runtime: runtime}
 
     Task.Supervisor.async(AB.Agent.Tasks, fn ->
       Process.set_label({:ab_agent_step, data.id})
-      Process.flag(:max_heap_size, %{size: 2_000_000, kill: true, error_logger: false})
+      Process.flag(:max_heap_size, %{size: 2_000_000, kill: true, error_logger: true})
       Logger.metadata(rung: 10, run_id: data.id)
 
       try do
         Store.with_work(data.id, fn ->
-          if Process.alive?(owner), do: work(phase, data), else: {:error, :owner_stopped}
+          if Process.alive?(owner), do: work(phase, step_data), else: {:error, :owner_stopped}
         end)
       rescue
-        _ -> exit(:agent_step_raised)
+        exception ->
+          Logger.warning("Agent step raised #{inspect(exception.__struct__)}")
+          exit({:agent_step_raised, exception.__struct__})
       catch
-        _, _ -> exit(:agent_step_interrupted)
+        kind, _reason ->
+          exit({:agent_step_interrupted, kind})
       end
     end)
+  end
+
+  defp classify_worker_exit(:killed), do: :killed_or_max_heap
+  defp classify_worker_exit({:agent_step_raised, mod}) when is_atom(mod), do: {:raised, mod}
+  defp classify_worker_exit(:agent_step_raised), do: :raised
+
+  defp classify_worker_exit({:agent_step_interrupted, kind}) when is_atom(kind),
+    do: {:interrupted, kind}
+
+  defp classify_worker_exit(:agent_step_interrupted), do: :interrupted
+  defp classify_worker_exit(reason) when is_atom(reason), do: reason
+  defp classify_worker_exit(_), do: :worker_lost
+
+  defp process_heap_words(pid) do
+    case Process.info(pid, :total_heap_size) do
+      {:total_heap_size, words} when is_integer(words) -> words
+      _ -> 0
+    end
   end
 
   defp work(phase, data) when phase in [:booting] or elem(phase, 0) == :booting_stopping do

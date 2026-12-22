@@ -25,7 +25,7 @@ defmodule AB.Tools.Elish do
 
   alias AB.Observe.Clock
   alias AB.Platform.Executable
-  alias AB.Tools.{Context, PwshSession, Redact}
+  alias AB.Tools.{Context, PwshSession, Redact, UnixSession}
   alias AB.Tools.Elish.{Builtins, Parser}
   alias AB.Tools.Native.{Digest, PathGuard, Shell}
 
@@ -243,16 +243,25 @@ defmodule AB.Tools.Elish do
         end
 
       :fallback ->
-        run_shell_fallback(
-          command,
-          canonical_cwd,
-          context,
-          timeout_ms,
-          max_output_bytes,
-          compact?,
-          deadline,
-          opts
-        )
+        case try_heredoc(command, canonical_cwd, context) do
+          {:ok, res} ->
+            {:ok, res}
+
+          {:error, _} = err ->
+            err
+
+          :fallback ->
+            run_shell_fallback(
+              command,
+              canonical_cwd,
+              context,
+              timeout_ms,
+              max_output_bytes,
+              compact?,
+              deadline,
+              opts
+            )
+        end
     end
   end
 
@@ -282,143 +291,6 @@ defmodule AB.Tools.Elish do
     end
   rescue
     ArgumentError -> PathGuard.verify_directory(path, context)
-  end
-
-  defp direct_port_safe?(resolved_path) do
-    ext = resolved_path |> Path.extname() |> String.downcase()
-    not (match?({:win32, _}, :os.type()) and ext in [".bat", ".cmd"])
-  end
-
-  defp run_direct_port(
-         resolved_path,
-         args,
-         canonical_cwd,
-         context,
-         timeout_ms,
-         max_output_bytes,
-         compact?,
-         deadline
-       ) do
-    remaining = Clock.remaining(context.clock, deadline)
-    eff_timeout = min(timeout_ms, max(remaining, 1))
-
-    hard_cap =
-      if max_output_bytes == 0, do: 4 * 1024 * 1024, else: max(max_output_bytes * 4, 256 * 1024)
-
-    port_opts =
-      [
-        {:args, args},
-        {:cd, canonical_cwd},
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
-        :eof
-      ] ++ if(match?({:win32, _}, :os.type()), do: [:hide], else: [])
-
-    port = Port.open({:spawn_executable, resolved_path}, port_opts)
-
-    os_pid =
-      case Port.info(port, :os_pid) do
-        {:os_pid, pid} -> pid
-        _ -> nil
-      end
-
-    port_deadline = System.monotonic_time(:millisecond) + eff_timeout
-
-    case collect_port_output(port, port_deadline, hard_cap, 0, [], nil, false) do
-      {:ok, code, raw_out} ->
-        {:ok,
-         format_output(
-           raw_out,
-           code,
-           canonical_cwd,
-           max_output_bytes,
-           compact?,
-           context,
-           :direct
-         )}
-
-      {:error, :timeout} ->
-        reap_port_tree(port, os_pid)
-        {:error, :timeout}
-    end
-  rescue
-    e -> {:error, {:port_open_failed, Exception.message(e)}}
-  end
-
-  defp collect_port_output(port, deadline, hard_cap, bytes, acc, exit_code, eof?) do
-    cond do
-      exit_code != nil and eof? ->
-        safe_close_port(port)
-        {:ok, exit_code, IO.iodata_to_binary(Enum.reverse(acc))}
-
-      true ->
-        rem_ms =
-          if exit_code != nil do
-            # Post-exit pipe-hang guard: at most 80ms to drain buffered output, then break.
-            min(80, max(deadline - System.monotonic_time(:millisecond), 0))
-          else
-            max(deadline - System.monotonic_time(:millisecond), 0)
-          end
-
-        receive do
-          {^port, {:data, chunk}} ->
-            if bytes < hard_cap do
-              take = min(byte_size(chunk), hard_cap - bytes)
-              part = if take == byte_size(chunk), do: chunk, else: binary_part(chunk, 0, take)
-
-              collect_port_output(
-                port,
-                deadline,
-                hard_cap,
-                bytes + take,
-                [part | acc],
-                exit_code,
-                eof?
-              )
-            else
-              collect_port_output(port, deadline, hard_cap, bytes, acc, exit_code, eof?)
-            end
-
-          {^port, :eof} ->
-            collect_port_output(port, deadline, hard_cap, bytes, acc, exit_code, true)
-
-          {^port, {:exit_status, code}} ->
-            collect_port_output(port, deadline, hard_cap, bytes, acc, code, eof?)
-        after
-          rem_ms ->
-            if exit_code != nil do
-              safe_close_port(port)
-              {:ok, exit_code, IO.iodata_to_binary(Enum.reverse(acc))}
-            else
-              {:error, :timeout}
-            end
-        end
-    end
-  end
-
-  defp safe_close_port(port) do
-    if Port.info(port) != nil, do: Port.close(port)
-  rescue
-    _ -> :ok
-  end
-
-  defp reap_port_tree(port, os_pid) do
-    safe_close_port(port)
-
-    if is_integer(os_pid) do
-      if match?({:win32, _}, :os.type()) do
-        System.cmd("taskkill", ["/T", "/F", "/PID", Integer.to_string(os_pid)],
-          stderr_to_stdout: true
-        )
-      else
-        System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
-      end
-    end
-
-    :ok
-  rescue
-    _ -> :ok
   end
 
   defp resolve_executable_cached(program) do
@@ -471,20 +343,20 @@ defmodule AB.Tools.Elish do
          deadline,
          opts
        ) do
-    case resolve_executable_cached(program) do
-      {:ok, resolved_path} ->
-        if direct_port_safe?(resolved_path) do
-          run_direct_port(
-            resolved_path,
-            args,
-            canonical_cwd,
-            context,
-            timeout_ms,
-            max_output_bytes,
-            compact?,
-            deadline
-          )
-        else
+    if use_unix_session?() or is_function(Keyword.get(opts, :on_output), 1) do
+      run_shell_fallback(
+        command,
+        canonical_cwd,
+        context,
+        timeout_ms,
+        max_output_bytes,
+        compact?,
+        deadline,
+        opts
+      )
+    else
+      case resolve_executable_cached(program) do
+        {:ok, resolved_path} ->
           shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 4_096)
 
           case Shell.call(
@@ -516,19 +388,19 @@ defmodule AB.Tools.Elish do
             {:error, _} = err ->
               err
           end
-        end
 
-      {:error, _} ->
-        run_shell_fallback(
-          command,
-          canonical_cwd,
-          context,
-          timeout_ms,
-          max_output_bytes,
-          compact?,
-          deadline,
-          opts
-        )
+        {:error, _} ->
+          run_shell_fallback(
+            command,
+            canonical_cwd,
+            context,
+            timeout_ms,
+            max_output_bytes,
+            compact?,
+            deadline,
+            opts
+          )
+      end
     end
   end
 
@@ -572,62 +444,116 @@ defmodule AB.Tools.Elish do
     else
       effective_timeout = min(timeout_ms, max(remaining - 500, 100))
 
-      if use_pwsh_session?() do
-        session_key = Keyword.get(opts, :session_key, {canonical_cwd, context.actor.id})
-        session_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+      cond do
+        use_pwsh_session?() ->
+          session_key = Keyword.get(opts, :session_key, {canonical_cwd, context.actor.id})
 
-        case PwshSession.exec(session_key, command, canonical_cwd, effective_timeout, session_max) do
-          {:ok, res} ->
-            {:ok,
-             format_output(
-               res["output"] || "",
-               res["exit_code"],
-               canonical_cwd,
-               max_output_bytes,
-               compact?,
-               context,
-               :session
-             )}
+          session_max =
+            if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
 
-          {:error, %{"error" => _} = structured_err} ->
-            {:error, structured_err}
+          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe, :on_output])
 
-          {:error, reason} ->
-            {:error, {:process_start_failed, reason}}
-        end
-      else
-        {program, args} = resolve_unix_or_win_shell(command)
-        shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+          case PwshSession.exec(
+                 session_key,
+                 command,
+                 canonical_cwd,
+                 effective_timeout,
+                 session_max,
+                 session_opts
+               ) do
+            {:ok, res} ->
+              {:ok,
+               format_output(
+                 res["output"] || "",
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :session
+               )}
 
-        case Shell.call(
-               %{
-                 "command" => program,
-                 "args" => args,
-                 "cwd" => canonical_cwd,
-                 "timeout_ms" => effective_timeout,
-                 "max_output_bytes" => shell_max,
-                 "output_mode" => if(compact?, do: "digest", else: "head_tail")
-               },
-               context,
-               deadline
-             ) do
-          {:ok, res} ->
-            raw_out = (res["stdout"] || "") <> (res["stderr"] || "")
+            {:error, {:stalled, _info}} = stalled ->
+              stalled
 
-            {:ok,
-             format_output(
-               raw_out,
-               res["exit_code"],
-               canonical_cwd,
-               max_output_bytes,
-               compact?,
-               context,
-               :shell
-             )}
+            {:error, %{"error" => _} = structured_err} ->
+              {:error, structured_err}
 
-          {:error, _} = err ->
-            err
-        end
+            {:error, reason} ->
+              {:error, {:process_start_failed, reason}}
+          end
+
+        use_unix_session?() ->
+          session_key = Keyword.get(opts, :session_key, {canonical_cwd, context.actor.id})
+
+          session_max =
+            if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+
+          session_opts = Keyword.take(opts, [:stall_timeout_ms, :stall_probe, :on_output])
+
+          case UnixSession.exec(
+                 session_key,
+                 command,
+                 canonical_cwd,
+                 effective_timeout,
+                 session_max,
+                 session_opts
+               ) do
+            {:ok, res} ->
+              {:ok,
+               format_output(
+                 res["output"] || "",
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :session
+               )}
+
+            {:error, {:stalled, _info}} = stalled ->
+              stalled
+
+            {:error, %{"error" => _} = structured_err} ->
+              {:error, structured_err}
+
+            {:error, reason} ->
+              {:error, {:process_start_failed, reason}}
+          end
+
+        true ->
+          {program, args} = resolve_unix_or_win_shell(command)
+          shell_max = if max_output_bytes == 0, do: 1_048_576, else: max(max_output_bytes, 65_536)
+
+          case Shell.call(
+                 %{
+                   "command" => program,
+                   "args" => args,
+                   "cwd" => canonical_cwd,
+                   "timeout_ms" => effective_timeout,
+                   "max_output_bytes" => shell_max,
+                   "output_mode" => if(compact?, do: "digest", else: "head_tail")
+                 },
+                 context,
+                 deadline
+               ) do
+            {:ok, res} ->
+              raw_out = res["output"] || (res["stdout"] || "") <> (res["stderr"] || "")
+
+              {:ok,
+               format_output(
+                 raw_out,
+                 res["exit_code"],
+                 canonical_cwd,
+                 max_output_bytes,
+                 compact?,
+                 context,
+                 :shell
+               )}
+
+            {:error, _} = err ->
+              err
+          end
       end
     end
   end
@@ -636,6 +562,13 @@ defmodule AB.Tools.Elish do
     match?({:win32, _}, :os.type()) and
       System.get_env("AB_DOCKER_CONTAINER") in [nil, ""] and
       Application.get_env(:ab_tools, :pwsh_session_enabled, true) and
+      Process.whereis(AB.Tools.SessionSupervisor) != nil
+  end
+
+  defp use_unix_session? do
+    not match?({:win32, _}, :os.type()) and
+      System.get_env("AB_DOCKER_CONTAINER") in [nil, ""] and
+      Application.get_env(:ab_tools, :unix_session_enabled, true) and
       Process.whereis(AB.Tools.SessionSupervisor) != nil
   end
 
@@ -650,7 +583,7 @@ defmodule AB.Tools.Elish do
       end
     else
       case Executable.resolve("bash") do
-        {:ok, %Executable{path: p}} -> {p, ["-lc", command]}
+        {:ok, %Executable{path: p}} -> {p, ["--noprofile", "--norc", "-c", command]}
         _ -> {"sh", ["-c", command]}
       end
     end
@@ -907,6 +840,159 @@ defmodule AB.Tools.Elish do
       end)
     else
       cmd
+    end
+  end
+
+  # --- Pure-Elixir POSIX Heredoc Fast Path (Cross-OS, Line-Ending Preserving) ---
+
+  @heredoc_re_a ~r/\A\s*cat\s+<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2\s*(>>?)\s*(.+?)\s*\z/
+  @heredoc_re_b ~r/\A\s*cat\s+(>>?)\s*(.+?)\s+<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\4\s*\z/
+
+  defp try_heredoc(command, canonical_cwd, %Context{} = context) do
+    normalized = String.replace(command, "\r\n", "\n")
+
+    case String.split(normalized, "\n", parts: 2) do
+      [header, rest] ->
+        with {:ok, strip_tabs?, quoted?, delim, op, target_path} <- parse_heredoc_header(header),
+             {:ok, body} <- extract_heredoc_body(rest, delim, strip_tabs?),
+             true <- quoted? or not String.contains?(body, ["$", "`"]),
+             target = target_path |> unquote_target() |> Parser.normalize_path(),
+             {:ok, canonical_target} <- resolve_heredoc_target(target, canonical_cwd, context),
+             :ok <- File.mkdir_p(Path.dirname(canonical_target)),
+             {:ok, final_bytes} <- build_heredoc_bytes(op, canonical_target, body) do
+          case AB.Platform.Files.write(canonical_target, final_bytes) do
+            {:ok, _} ->
+              AB.Tools.FileCache.invalidate(canonical_target)
+
+              {:ok,
+               %{
+                 "exit_code" => 0,
+                 "output" => "",
+                 "truncated" => false,
+                 "bytes_read" => 0,
+                 "bytes_returned" => 0,
+                 "cwd" => canonical_cwd,
+                 "tier" => "builtin"
+               }}
+
+            {:error, reason} ->
+              {:error, reason}
+          end
+        else
+          false -> :fallback
+          :fallback -> :fallback
+          {:error, _} = err -> err
+        end
+
+      _ ->
+        :fallback
+    end
+  end
+
+  defp build_heredoc_bytes(">", canonical_target, body) do
+    {:ok, preserve_heredoc_eol(canonical_target, body)}
+  end
+
+  defp build_heredoc_bytes(">>", canonical_target, body) do
+    case File.read(canonical_target) do
+      {:ok, existing} -> {:ok, preserve_heredoc_eol(canonical_target, existing <> body)}
+      {:error, :enoent} -> {:ok, preserve_heredoc_eol(canonical_target, body)}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp parse_heredoc_header(header) do
+    cond do
+      match = Regex.run(@heredoc_re_a, header) ->
+        [_, dash, quote_ch, delim, op, target] = match
+        {:ok, dash == "-", quote_ch != "", delim, op, target}
+
+      match = Regex.run(@heredoc_re_b, header) ->
+        [_, op, target, dash, quote_ch, delim] = match
+        {:ok, dash == "-", quote_ch != "", delim, op, target}
+
+      true ->
+        :fallback
+    end
+  end
+
+  defp extract_heredoc_body(rest, delim, strip_tabs?) do
+    lines = String.split(rest, "\n")
+
+    case find_heredoc_end(lines, delim, strip_tabs?, []) do
+      {:ok, body_lines, trailing} ->
+        if Enum.all?(trailing, &(String.trim(&1) == "")) do
+          body =
+            if body_lines == [] do
+              ""
+            else
+              Enum.join(body_lines, "\n") <> "\n"
+            end
+
+          {:ok, body}
+        else
+          :fallback
+        end
+
+      :not_found ->
+        :fallback
+    end
+  end
+
+  defp find_heredoc_end([], _delim, _strip_tabs?, _acc), do: :not_found
+
+  defp find_heredoc_end([line | rest], delim, strip_tabs?, acc) do
+    candidate = if strip_tabs?, do: String.trim_leading(line, "\t"), else: line
+
+    if candidate == delim do
+      {:ok, Enum.reverse(acc), rest}
+    else
+      find_heredoc_end(rest, delim, strip_tabs?, [candidate | acc])
+    end
+  end
+
+  defp resolve_heredoc_target(target, canonical_cwd, %Context{} = context) do
+    candidate =
+      if Path.type(target) == :absolute,
+        do: target,
+        else: Path.join(canonical_cwd, target)
+
+    with {:ok, normalized_root} <- AB.Platform.Path.normalize(context.worktree),
+         {:ok, normalized_candidate} <- AB.Platform.Path.normalize(candidate),
+         {:ok, true} <- AB.Platform.Path.within?(normalized_root, normalized_candidate) do
+      {:ok, normalized_candidate}
+    else
+      {:ok, false} -> {:error, :outside_root}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp unquote_target(raw) do
+    trimmed = String.trim(raw)
+
+    cond do
+      byte_size(trimmed) >= 2 and String.starts_with?(trimmed, "'") and
+          String.ends_with?(trimmed, "'") ->
+        binary_part(trimmed, 1, byte_size(trimmed) - 2)
+
+      byte_size(trimmed) >= 2 and String.starts_with?(trimmed, "\"") and
+          String.ends_with?(trimmed, "\"") ->
+        binary_part(trimmed, 1, byte_size(trimmed) - 2)
+
+      true ->
+        trimmed
+    end
+  end
+
+  defp preserve_heredoc_eol(path, content) do
+    case File.read(path) do
+      {:ok, existing} ->
+        eol = AB.Tools.Native.Lines.detect_line_ending(existing)
+        lf = String.replace(content, "\r\n", "\n")
+        if eol == :crlf, do: String.replace(lf, "\n", "\r\n"), else: lf
+
+      {:error, _} ->
+        String.replace(content, "\r\n", "\n")
     end
   end
 

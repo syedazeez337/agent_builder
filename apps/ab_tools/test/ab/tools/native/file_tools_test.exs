@@ -201,10 +201,21 @@ defmodule AB.Tools.Native.FileToolsTest do
     assert {:error, {:tool_failed, :enoent, _intent_id}} =
              dispatch(ctx, "create_file", %{
                "path" => "no_such_dir/file.txt",
-               "content" => "never"
+               "content" => "never",
+               "create_parents" => false
              })
 
     refute File.exists?(Path.join(ctx.worktree, "no_such_dir/file.txt"))
+
+    # Default create_parents: true automatically creates missing parents inside the worktree.
+    assert {:ok, %Result{untrusted: false, output: auto_created}} =
+             dispatch(ctx, "create_file", %{
+               "path" => "auto_parent/sub/file.txt",
+               "content" => "created\n"
+             })
+
+    assert auto_created["path"] == "auto_parent/sub/file.txt"
+    assert File.read!(Path.join(ctx.worktree, "auto_parent/sub/file.txt")) == "created\n"
   end
 
   test "forbidden role and path traversal are refused before running or journaling", ctx do

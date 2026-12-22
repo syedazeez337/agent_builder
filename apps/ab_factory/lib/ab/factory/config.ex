@@ -24,7 +24,9 @@ defmodule AB.Factory.Config do
          true <- is_tuple(opts[:token_source]),
          concurrency when is_integer(concurrency) and concurrency in 1..16 <-
            Keyword.get(opts, :concurrency, 1),
-         {:ok, worker, reviewer, models} <- profiles(opts) do
+         {:ok, worker, reviewer, models} <- profiles(opts),
+         :ok <- AB.Agent.Options.validate_profile(worker),
+         :ok <- AB.Agent.Options.validate_profile(reviewer) do
       slug = "#{owner}/#{name}"
 
       seal =
@@ -102,13 +104,13 @@ defmodule AB.Factory.Config do
             worker_profile = [
               provider: :openai_compatible,
               model: worker_model,
-              endpoint: base_endpoint
+              provider_options: [endpoint: base_endpoint]
             ]
 
             reviewer_profile = [
               provider: :openai_compatible,
               model: review_model,
-              endpoint: base_endpoint
+              provider_options: [endpoint: base_endpoint]
             ]
 
             {:ok, worker_profile, reviewer_profile, [worker_model, review_model, base_endpoint]}

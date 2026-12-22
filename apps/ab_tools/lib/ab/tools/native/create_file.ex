@@ -12,7 +12,7 @@ defmodule AB.Tools.Native.CreateFile do
 
   alias AB.Observe.Clock
   alias AB.Platform.Files
-  alias AB.Tools.{Context, Tool}
+  alias AB.Tools.{Context, FileCache, Tool}
   alias AB.Tools.Native.{Lines, PathGuard}
 
   @max_file_bytes 2 * 1024 * 1024
@@ -26,7 +26,7 @@ defmodule AB.Tools.Native.CreateFile do
   @spec description() :: String.t()
   @impl AB.Tools.Tool
   def description do
-    "Create a new file inside the worktree. Refuses if the target path already exists."
+    "Create a new file inside the worktree (automatically creates parent directories). Refuses if the target path already exists."
   end
 
   @doc "Returns the Draft 2020-12 input JSON Schema for `create_file`."
@@ -68,13 +68,16 @@ defmodule AB.Tools.Native.CreateFile do
   def call(input, %Context{} = context, deadline) do
     path = Map.fetch!(input, "path")
     content = Map.fetch!(input, "content")
-    create_parents? = Map.get(input, "create_parents", false)
+    create_parents? = Map.get(input, "create_parents", true)
 
     with :ok <- check_deadline(context.clock, deadline),
          :ok <- check_size(byte_size(content)),
          {:ok, canonical} <- PathGuard.verify_new(path, context),
          :ok <- ensure_parent_dir(canonical, create_parents?),
          {:ok, _written_path} <- Files.write_new(canonical, content) do
+      FileCache.invalidate(canonical)
+      _ = AB.Index.Store.invalidate_path(context.worktree, canonical)
+
       {:ok,
        %{
          "path" => PathGuard.display_path(canonical, context.worktree),
