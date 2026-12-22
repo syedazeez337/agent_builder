@@ -11,6 +11,7 @@ defmodule AB.Factory.LedgerLawsTest do
       simp [«merged_is_absorbing:ensures/1»,
         Elixir.AB.Factory.Ledger.«allowed?/2»,
         Lynx.Term.isMember, Erlang.erlang.«=:=/2», Lynx.Term.false]
+      split <;> first | decide | simp
       """
     )
 
@@ -20,6 +21,7 @@ defmodule AB.Factory.LedgerLawsTest do
       simp [«failed_is_absorbing:ensures/1»,
         Elixir.AB.Factory.Ledger.«allowed?/2»,
         Lynx.Term.isMember, Erlang.erlang.«=:=/2», Lynx.Term.false]
+      split <;> first | decide | simp
       """
     )
 
