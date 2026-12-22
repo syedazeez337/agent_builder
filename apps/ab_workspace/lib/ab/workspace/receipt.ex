@@ -118,12 +118,20 @@ defmodule AB.Workspace.Receipt do
   @spec valid_proof?(term()) :: boolean()
   def valid_proof?(%{"digest" => digest, "entries" => [_ | _] = entries})
       when is_binary(digest) and byte_size(digest) == 64 do
-    String.match?(digest, ~r/\A[0-9a-f]{64}\z/) and
+    hex_lower?(digest) and
       length(entries) <= 64 and
       Enum.all?(entries, &valid_proof_entry?/1)
   end
 
   def valid_proof?(_), do: false
+
+  defp hex_lower?(<<>>), do: true
+
+  defp hex_lower?(<<c, rest::binary>>)
+       when (c >= ?0 and c <= ?9) or (c >= ?a and c <= ?f),
+       do: hex_lower?(rest)
+
+  defp hex_lower?(_), do: false
 
   defp valid_proof_entry?(%{
          "command" => [_ | _] = cmd,

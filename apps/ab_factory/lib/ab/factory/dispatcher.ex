@@ -47,7 +47,7 @@ defmodule AB.Factory.Dispatcher do
     case Config.normalize(root) do
       {:ok, normalized} ->
         case Registry.lookup(AB.Factory.Registry, {:dispatcher, normalized}) do
-          [{pid, _}] -> pid
+          [{pid, _}] -> if Process.alive?(pid), do: pid, else: nil
           [] -> nil
         end
 
