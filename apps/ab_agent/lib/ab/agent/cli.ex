@@ -74,8 +74,13 @@ defmodule AB.Agent.CLI do
     adaptive_reasoning = Map.get(cfg, "adaptive_reasoning")
     auto_compact = Map.get(cfg, "auto_compact")
     verify_completion = Map.get(cfg, "verify_completion", true)
+    completion_mode = Map.get(cfg, "completion_mode")
     adversarial_audit = Map.get(cfg, "adversarial_audit", false)
     completion_max_nudges = Map.get(cfg, "completion_max_nudges")
+    independent_review = Map.get(cfg, "independent_review", false)
+    critic_model = Map.get(cfg, "critic_model")
+    critic_mode = Map.get(cfg, "critic_mode")
+    critic_max_rounds = Map.get(cfg, "critic_max_rounds")
     trajectory_path = Map.get(cfg, "trajectory_path")
     session_label = Map.get(cfg, "session_id", "cli")
 
@@ -84,7 +89,16 @@ defmodule AB.Agent.CLI do
       "session_id" => session_label,
       "mode" => Atom.to_string(mode),
       "shell_backend" => Atom.to_string(shell_backend),
-      "worktree" => worktree
+      "worktree" => worktree,
+      "reasoning_effort" => reasoning_effort,
+      "verify_completion" => verify_completion,
+      "completion_mode" => completion_mode || "user_recheck_early",
+      "adversarial_audit" => adversarial_audit,
+      "independent_review" => independent_review,
+      "critic_model" => critic_model,
+      "critic_mode" => critic_mode,
+      "auto_compact" => auto_compact,
+      "context_tokens" => context_tokens
     })
 
     default_prompt =
@@ -120,8 +134,13 @@ defmodule AB.Agent.CLI do
       |> maybe_put_kw(:adaptive_reasoning, adaptive_reasoning)
       |> maybe_put_kw(:auto_compact, auto_compact)
       |> maybe_put_kw(:verify_completion, verify_completion)
+      |> maybe_put_kw(:completion_mode, completion_mode)
       |> maybe_put_kw(:adversarial_audit, adversarial_audit)
       |> maybe_put_kw(:completion_max_nudges, completion_max_nudges)
+      |> maybe_put_kw(:independent_review, independent_review)
+      |> maybe_put_kw(:critic_model, critic_model)
+      |> maybe_put_kw(:critic_mode, critic_mode)
+      |> maybe_put_kw(:critic_max_rounds, critic_max_rounds)
 
     opts =
       if is_binary(reasoning_effort) and reasoning_effort != "",

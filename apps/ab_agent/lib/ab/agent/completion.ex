@@ -23,6 +23,7 @@ defmodule AB.Agent.Completion do
 
   @default_max_nudges 1
   @min_remaining_ms 25_000
+  @early_trigger_fraction 0.20
   @mutating_tools MapSet.new(["edit_file", "write_file", "create_file", "patch"])
   @inspection_tools MapSet.new(["read_file", "search", "list_files", "inspect"])
   @trivial_shell_re ~r/\A\s*(?:pwd|ls(?:\s+[^;&|]*)?|cat\s+[^><;&|]*|head\s+[^;&|]*|tail\s+[^;&|]*|echo\s+[^><;&|]*|which\s+[^;&|]*|whoami|env|git\s+(?:status|diff|log|branch)(?:\s+[^;&|]*)?)\s*\z/i
@@ -37,14 +38,20 @@ defmodule AB.Agent.Completion do
     * `:max_nudges` - maximum gate rejections before accepting (default `1`)
     * `:adversarial_audit` - when `true`, requires a spec-contract & adversarial
       edge-case audit pass after initial verification of mutated code (default `false`)
+    * `:mode` - `:user_recheck_early` (default; plain user-role recheck without
+      automated bracketed markers plus 80% wall-time early trigger), `:user_recheck`,
+      or `:automated` (legacy `[completion_check: ...]` marker)
   """
   @spec initial(boolean(), keyword()) :: state()
   def initial(enabled? \\ true, opts \\ []) when is_boolean(enabled?) and is_list(opts) do
     max_nudges = max(Keyword.get(opts, :max_nudges, @default_max_nudges), 1)
     adversarial? = Keyword.get(opts, :adversarial_audit, false) == true
+    mode = normalize_mode(Keyword.get(opts, :mode, :user_recheck_early))
 
     %{
       "enabled" => enabled?,
+      "mode" => mode,
+      "early_triggered" => false,
       "revision" => 0,
       "last_mutation_rev" => 0,
       "last_ok_exec_rev" => 0,
@@ -57,6 +64,13 @@ defmodule AB.Agent.Completion do
       "nudges" => 0
     }
   end
+
+  defp normalize_mode(m) when m in [:user_recheck_early, "user_recheck_early"],
+    do: "user_recheck_early"
+
+  defp normalize_mode(m) when m in [:user_recheck, "user_recheck"], do: "user_recheck"
+  defp normalize_mode(m) when m in [:automated, "automated"], do: "automated"
+  defp normalize_mode(_), do: "user_recheck_early"
 
   @doc """
   Returns the sorted list of modified file paths that have not been followed by
@@ -180,6 +194,7 @@ defmodule AB.Agent.Completion do
     last_ok = state["last_tool_ok"]
     adversarial? = state["adversarial_audit"] == true
     audited? = state["adversarial_audited"] == true
+    mode = state["mode"] || "user_recheck_early"
     time_ok? = is_nil(remaining_ms) or remaining_ms >= @min_remaining_ms
     unverified = unverified_files(state)
 
@@ -192,7 +207,10 @@ defmodule AB.Agent.Completion do
         emit_rejected(:last_tool_failed, nudges + 1, length(unverified))
 
         {:verify, Map.put(state, "nudges", nudges + 1),
-         "[completion_check: your last tool call failed. Verify the requested outcome end-to-end from the user's perspective, fix any failure, and check completeness before finishing.]"}
+         format_nudge(
+           mode,
+           "Your last tool call failed. Before we call this done, please double-check your work by actually running it through its real command, route, or test, fix any failure, and check completeness."
+         )}
 
       last_mut > last_ok_exec ->
         emit_rejected(:unverified_mutation, nudges + 1, length(unverified))
@@ -204,7 +222,10 @@ defmodule AB.Agent.Completion do
           end
 
         {:verify, Map.put(state, "nudges", nudges + 1),
-         "[completion_check: you modified files without running a fresh verification command afterward.#{files_clause} Execute and verify the modified code end-to-end from the user's perspective (exact file paths, CLI/API contract, and edge cases) without destroying required deliverables before finishing.]"}
+         format_nudge(
+           mode,
+           "You modified files without running a fresh verification command afterward.#{files_clause} Before we call this done, please double-check your work by actually running what you changed the way it really gets used (the command, route, or test someone would actually hit) and read the actual output and exit code. Re-reading the code and not spotting anything is not evidence. Fix anything that is wrong without destroying required deliverables."
+         )}
 
       adversarial? and last_mut > 0 and verified_count >= 1 and not audited? ->
         emit_rejected(:adversarial_audit_required, nudges + 1, 0)
@@ -215,16 +236,61 @@ defmodule AB.Agent.Completion do
           |> Map.put("adversarial_audited", true)
 
         {:verify, next,
-         "[completion_check: before finishing, run ONE thorough adversarial self-audit against the prompt's exact contract: " <>
-           "(1) re-check every explicit requirement and negative constraint (e.g. exact file paths, CLI args, formatting/clean-input preservation, live ports/services); " <>
-           "(2) test minimal/default API calls (omitted optional args, positional calls) and boundary/malformed edge cases; " <>
-           "(3) run an end-to-end check from a fresh client perspective and ensure all required files and background services remain intact and running.]"}
+         format_nudge(
+           mode,
+           "Before we call this done, please run one thorough adversarial self-audit against the task's exact contract by actually executing the deliverable: " <>
+             "(1) re-check every explicit requirement and negative constraint (exact file paths, CLI args, formatting/clean-input preservation, live ports/services); " <>
+             "(2) test minimal/default API calls (omitted optional args, positional calls) and boundary/malformed edge cases; " <>
+             "(3) run an end-to-end check from a fresh client perspective and ensure all required files and background services remain intact and running."
+         )}
 
       true ->
         emit_accepted(nudges, verified_count)
         :accept
     end
   end
+
+  @doc """
+  Evaluates the 80% wall-time early recheck trigger (`mode: :user_recheck_early`).
+
+  Fires at most once at a turn boundary when >= 80% of `wall_ms` has elapsed and
+  at least `@min_remaining_ms` remains so long-running tasks wrap up and verify
+  before hitting the deadline.
+  """
+  @spec evaluate_early(state() | nil, integer() | nil, integer() | nil) ::
+          :noop | {:verify, state(), String.t()}
+  def evaluate_early(nil, _remaining_ms, _wall_ms), do: :noop
+  def evaluate_early(%{"enabled" => false}, _remaining_ms, _wall_ms), do: :noop
+
+  def evaluate_early(%{} = state, remaining_ms, wall_ms)
+      when is_integer(remaining_ms) and is_integer(wall_ms) and wall_ms > 0 do
+    mode = state["mode"] || "user_recheck_early"
+    early_triggered? = state["early_triggered"] == true
+    nudges = state["nudges"] || 0
+    max_nudges = state["max_nudges"] || @default_max_nudges
+    rev = state["revision"] || 0
+    threshold_ms = trunc(wall_ms * @early_trigger_fraction)
+
+    if mode == "user_recheck_early" and not early_triggered? and nudges < max_nudges and
+         rev > 0 and remaining_ms <= threshold_ms and remaining_ms >= @min_remaining_ms do
+      emit_rejected(:early_time_recheck, nudges + 1, length(unverified_files(state)))
+
+      next =
+        state
+        |> Map.put("early_triggered", true)
+        |> Map.put("nudges", nudges + 1)
+
+      {:verify, next,
+       "Time budget is nearly exhausted (~20% remaining). Before we call this done, please wrap up and double-check your work by actually running what you changed the way it really gets used (the command, route, or test someone would actually hit) and read the actual output and exit code. Fix anything that is wrong and ensure required deliverables and services are intact."}
+    else
+      :noop
+    end
+  end
+
+  def evaluate_early(_, _, _), do: :noop
+
+  defp format_nudge("automated", body), do: "[completion_check: " <> body <> "]"
+  defp format_nudge(_plain_user_mode, body), do: body
 
   defp extract_tool_mutated_paths(false, _args), do: []
 

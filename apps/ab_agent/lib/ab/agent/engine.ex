@@ -1,7 +1,7 @@
 defmodule AB.Agent.Engine do
   @moduledoc false
 
-  alias AB.Agent.{Cascade, Completion, Observation, Options, Result, Store}
+  alias AB.Agent.{Cascade, Completion, Critic, Observation, Options, Result, Store}
   alias AB.Observe.Clock
   alias AB.Provider.{Error, Request, Usage}
   alias AB.Tools.{Context, Policy, Redact, Registry, Untrusted}
@@ -171,7 +171,9 @@ defmodule AB.Agent.Engine do
 
       compact?(snapshot) ->
         case prune_old_tool_outputs(snapshot) do
-          {:pruned, pruned_snapshot} ->
+          {:pruned, pruned_snapshot, reclaimed} ->
+            emit(runtime, {:context_pruned, %{reclaimed_tokens: reclaimed}})
+
             with {:ok, store, pruned_snapshot, _next_seq} <- save(store, pruned_snapshot) do
               if compact?(pruned_snapshot) do
                 model(store, pruned_snapshot, runtime, deadline, :compact)
@@ -185,7 +187,17 @@ defmodule AB.Agent.Engine do
         end
 
       true ->
-        model(store, snapshot, runtime, deadline, :turn)
+        case maybe_early_recheck(snapshot, runtime) do
+          {:verify, updated_snapshot, meta} ->
+            emit(runtime, {:completion_gate, meta})
+
+            with {:ok, store, saved, _next_seq} <- save(store, updated_snapshot) do
+              model(store, saved, runtime, deadline, :turn)
+            end
+
+          :noop ->
+            model(store, snapshot, runtime, deadline, :turn)
+        end
     end
   end
 
@@ -262,7 +274,7 @@ defmodule AB.Agent.Engine do
       if timeout == 0 do
         record_model(store, intent, :failed, finish(snapshot, :deadline))
       else
-        {reasoning_effort, _trigger} = Cascade.route(snapshot, kind)
+        {reasoning_effort, effort_trigger} = Cascade.route(snapshot, kind)
         max_output = Cascade.max_output_tokens(snapshot, reasoning_effort)
 
         request = %Request{
@@ -277,7 +289,17 @@ defmodule AB.Agent.Engine do
           reasoning_effort: reasoning_effort
         }
 
-        emit(runtime, {:model_started, %{turn: (snapshot["turns"] || 0) + 1, kind: kind}})
+        emit(
+          runtime,
+          {:model_started,
+           %{
+             turn: (snapshot["turns"] || 0) + 1,
+             kind: kind,
+             reasoning_effort: reasoning_effort,
+             effort_trigger: effort_trigger
+           }}
+        )
+
         model_started_ms = System.monotonic_time(:millisecond)
         Process.delete(:ab_first_delta_ms)
 
@@ -310,7 +332,12 @@ defmodule AB.Agent.Engine do
           runtime,
           kind,
           deadline,
-          %{model_ms: model_ms, ttft_ms: ttft_ms}
+          %{
+            model_ms: model_ms,
+            ttft_ms: ttft_ms,
+            reasoning_effort: reasoning_effort,
+            effort_trigger: effort_trigger
+          }
         )
       end
     end
@@ -324,7 +351,7 @@ defmodule AB.Agent.Engine do
          {intent, _},
          runtime,
          kind,
-         _deadline,
+         deadline,
          timing
        ) do
     secrets = Options.secrets()
@@ -337,7 +364,7 @@ defmodule AB.Agent.Engine do
       |> Map.put("model_retries", 0)
       |> account(response, request)
       |> Map.put("target", target)
-      |> apply_response(response, secrets, kind)
+      |> apply_response(response, secrets, kind, runtime, deadline, store.run.id)
       |> maybe_write_transcript(store)
 
     journal_started_ms = System.monotonic_time(:millisecond)
@@ -483,7 +510,7 @@ defmodule AB.Agent.Engine do
     end)
   end
 
-  defp apply_response(snapshot, response, secrets, kind) do
+  defp apply_response(snapshot, response, secrets, kind, runtime, deadline, run_id) do
     content = Redact.redact(response.content, secrets)
     stop = response.stop_reason
     calls = Enum.filter(content, &(is_map(&1) and Map.has_key?(&1, "tool")))
@@ -513,28 +540,101 @@ defmodule AB.Agent.Engine do
         |> Map.put("pending", calls)
 
       stop in [:end_turn, :stop_sequence] and calls == [] and non_empty_content?(content) ->
-        remaining_ms =
-          case snapshot["expires_at"] do
-            exp when is_integer(exp) -> exp - Clock.system_time(Clock.system())
-            _ -> nil
-          end
+        remaining_ms = remaining_wall_ms(snapshot, runtime.clock)
+        comp_mode = get_in(snapshot, ["completion", "mode"]) || "user_recheck_early"
 
         case Completion.evaluate(snapshot["completion"], remaining_ms) do
           {:verify, updated_completion, nudge} ->
+            emit(
+              runtime,
+              {:completion_gate,
+               %{
+                 decision: :rejected,
+                 attempt: updated_completion["nudges"],
+                 mode: comp_mode
+               }}
+            )
+
             snapshot
             |> Map.put("incomplete_retries", 0)
             |> Map.put("completion", updated_completion)
             |> Map.update!("groups", &(&1 ++ [[["assistant", content], ["user", nudge]]]))
 
           :accept ->
-            snapshot
-            |> Map.put("incomplete_retries", 0)
-            |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
-            |> finish(:completed)
+            emit(
+              runtime,
+              {:completion_gate,
+               %{
+                 decision: :accepted,
+                 attempt: get_in(snapshot, ["completion", "nudges"]) || 0,
+                 mode: comp_mode
+               }}
+            )
+
+            maybe_run_critic(snapshot, content, runtime, deadline, run_id, remaining_ms)
         end
 
       true ->
         recover_incomplete_turn(snapshot, stop, content, calls)
+    end
+  end
+
+  defp maybe_run_critic(snapshot, content, runtime, deadline, run_id, remaining_ms) do
+    if Critic.should_review?(snapshot, remaining_ms) do
+      {:ok, decision, meta} = Critic.review(snapshot, runtime, deadline, run_id)
+      emit(runtime, {:critic_review, meta})
+      next_rounds = (snapshot["critic_rounds"] || 0) + 1
+
+      case decision do
+        {:rejected, objection} ->
+          snapshot
+          |> Map.put("incomplete_retries", 0)
+          |> Map.put("critic_rounds", next_rounds)
+          |> Map.update!("groups", &(&1 ++ [[["assistant", content], ["user", objection]]]))
+
+        _ ->
+          snapshot
+          |> Map.put("incomplete_retries", 0)
+          |> Map.put("critic_rounds", next_rounds)
+          |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
+          |> finish(:completed)
+      end
+    else
+      snapshot
+      |> Map.put("incomplete_retries", 0)
+      |> Map.update!("groups", &(&1 ++ [[["assistant", content]]]))
+      |> finish(:completed)
+    end
+  end
+
+  defp maybe_early_recheck(snapshot, runtime) do
+    remaining_ms = remaining_wall_ms(snapshot, runtime.clock)
+    wall_ms = get_in(snapshot, ["limits", "wall_ms"])
+
+    case Completion.evaluate_early(snapshot["completion"], remaining_ms, wall_ms) do
+      {:verify, updated_completion, prompt} ->
+        updated =
+          snapshot
+          |> Map.put("completion", updated_completion)
+          |> Map.update!("groups", &(&1 ++ [[["user", prompt]]]))
+
+        {:verify, updated,
+         %{
+           decision: :early_recheck,
+           reason: :early_time_recheck,
+           attempt: updated_completion["nudges"],
+           mode: updated_completion["mode"]
+         }}
+
+      :noop ->
+        :noop
+    end
+  end
+
+  defp remaining_wall_ms(snapshot, clock) do
+    case snapshot["expires_at"] do
+      exp when is_integer(exp) -> exp - Clock.system_time(clock)
+      _ -> nil
     end
   end
 
@@ -671,7 +771,7 @@ defmodule AB.Agent.Engine do
         %{mode: snapshot["mode"] || "native"}
       )
 
-      {:pruned, Map.put(snapshot, "groups", rev_groups)}
+      {:pruned, Map.put(snapshot, "groups", rev_groups), reclaimed}
     else
       :unchanged
     end
@@ -1836,6 +1936,8 @@ defmodule AB.Agent.Engine do
             cache_read_tokens: usage.cache_read_tokens || 0,
             cache_write_tokens: usage.cache_write_tokens || 0,
             cost_nano_usd: cost_nano,
+            reasoning_effort: Map.get(timing, :reasoning_effort),
+            effort_trigger: Map.get(timing, :effort_trigger),
             model_ms: Map.get(timing, :model_ms),
             ttft_ms: Map.get(timing, :ttft_ms),
             journal_ms: Map.get(timing, :journal_ms)

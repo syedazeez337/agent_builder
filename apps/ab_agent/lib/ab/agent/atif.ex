@@ -77,13 +77,16 @@ defmodule AB.Agent.ATIF do
 
   def event_sink(path, session_id) when is_binary(path) do
     fn
-      {:model_started, %{turn: turn, kind: kind}} ->
-        append(path, %{
+      {:model_started, %{turn: turn, kind: kind} = meta} ->
+        %{
           "type" => "turn_start",
           "session_id" => session_id,
           "turn" => turn,
           "kind" => to_string(kind)
-        })
+        }
+        |> maybe_put("reasoning_effort", Map.get(meta, :reasoning_effort))
+        |> maybe_put("effort_trigger", Map.get(meta, :effort_trigger))
+        |> then(&append(path, &1))
 
       {:turn_usage, %{} = meta} ->
         record =
@@ -98,12 +101,46 @@ defmodule AB.Agent.ATIF do
             "cache_write_tokens" => meta.cache_write_tokens,
             "cost_nano_usd" => meta.cost_nano_usd
           }
+          |> maybe_put("reasoning_effort", Map.get(meta, :reasoning_effort))
+          |> maybe_put("effort_trigger", Map.get(meta, :effort_trigger))
           |> maybe_put("reasoning_tokens", Map.get(meta, :reasoning_tokens))
           |> maybe_put("model_ms", Map.get(meta, :model_ms))
           |> maybe_put("ttft_ms", Map.get(meta, :ttft_ms))
           |> maybe_put("journal_ms", Map.get(meta, :journal_ms))
 
         append(path, record)
+
+      {:completion_gate, %{} = meta} ->
+        %{
+          "type" => "completion_gate",
+          "session_id" => session_id,
+          "decision" => to_string(Map.get(meta, :decision, :unknown))
+        }
+        |> maybe_put("reason", maybe_to_string(Map.get(meta, :reason)))
+        |> maybe_put("attempt", Map.get(meta, :attempt))
+        |> maybe_put("mode", maybe_to_string(Map.get(meta, :mode)))
+        |> then(&append(path, &1))
+
+      {:context_pruned, %{} = meta} ->
+        append(path, %{
+          "type" => "context_pruned",
+          "session_id" => session_id,
+          "reclaimed_tokens" => Map.get(meta, :reclaimed_tokens, 0)
+        })
+
+      {:critic_review, %{} = meta} ->
+        %{
+          "type" => "critic_review",
+          "session_id" => session_id,
+          "done" => Map.get(meta, :done),
+          "round" => Map.get(meta, :round, 1),
+          "duration_ms" => Map.get(meta, :duration_ms, 0)
+        }
+        |> maybe_put("critic_model", Map.get(meta, :critic_model))
+        |> maybe_put("critic_mode", maybe_to_string(Map.get(meta, :critic_mode)))
+        |> maybe_put("feedback_bytes", Map.get(meta, :feedback_bytes))
+        |> maybe_put("error", maybe_to_string(Map.get(meta, :error)))
+        |> then(&append(path, &1))
 
       {:tool_done, %{} = meta} ->
         record =
@@ -130,6 +167,11 @@ defmodule AB.Agent.ATIF do
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, _key, ""), do: map
   defp maybe_put(map, key, val), do: Map.put(map, key, val)
+
+  defp maybe_to_string(nil), do: nil
+  defp maybe_to_string(v) when is_binary(v), do: v
+  defp maybe_to_string(v) when is_atom(v), do: Atom.to_string(v)
+  defp maybe_to_string(v), do: inspect(v)
 
   defp bound_value(nil), do: nil
 

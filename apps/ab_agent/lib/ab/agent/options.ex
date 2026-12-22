@@ -33,8 +33,9 @@ defmodule AB.Agent.Options do
   @unlimited_allowed [:max_turns, :max_tokens]
   @keys Keyword.keys(@limits) ++
           ~w(root worktree task provider model endpoint mode tool_preset shell_backend
-             editable_context auto_compact verify_completion adversarial_audit
-             completion_max_nudges adaptive_reasoning reasoning_effort repo_map_context
+             editable_context auto_compact verify_completion completion_mode adversarial_audit
+             completion_max_nudges independent_review critic_model critic_mode critic_max_rounds
+             adaptive_reasoning reasoning_effort repo_map_context
              instruction_files skill_files system_prompt max_cost_nano_usd clock notify on_event
              adapter provider_options)a
 
@@ -210,6 +211,27 @@ defmodule AB.Agent.Options do
           else: []
 
       adversarial_audit = Keyword.get(opts, :adversarial_audit, false) == true
+      completion_mode = Keyword.get(opts, :completion_mode, :user_recheck_early)
+      independent_review = Keyword.get(opts, :independent_review, false) == true
+
+      critic_model =
+        case Keyword.get(opts, :critic_model) do
+          m when is_binary(m) and m != "" -> Redact.redact_string(m, secrets)
+          _ -> nil
+        end
+
+      critic_mode =
+        case Keyword.get(opts, :critic_mode, :task_first_changes) do
+          m when m in [:task_first_changes, "task_first_changes"] -> "task_first_changes"
+          m when m in [:task_first_trajectory, "task_first_trajectory"] -> "task_first_trajectory"
+          _ -> "task_first_changes"
+        end
+
+      critic_max_rounds =
+        case Keyword.get(opts, :critic_max_rounds) do
+          n when is_integer(n) and n in 1..4 -> n
+          _ -> 1
+        end
 
       completion_max_nudges =
         case Keyword.get(opts, :completion_max_nudges) do
@@ -233,9 +255,15 @@ defmodule AB.Agent.Options do
          "auto_compact" => auto_compact,
          "completion" =>
            Completion.initial(verify_completion,
+             mode: completion_mode,
              max_nudges: completion_max_nudges,
              adversarial_audit: adversarial_audit
            ),
+         "independent_review" => independent_review,
+         "critic_model" => critic_model,
+         "critic_mode" => critic_mode,
+         "critic_max_rounds" => critic_max_rounds,
+         "critic_rounds" => 0,
          "adaptive_reasoning" => adaptive_reasoning,
          "reasoning_effort" => reasoning_effort,
          "recent_tools" => [],

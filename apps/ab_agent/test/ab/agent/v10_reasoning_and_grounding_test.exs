@@ -23,7 +23,7 @@ defmodule AB.Agent.V10ReasoningAndGroundingTest do
     end
   end
 
-  test "adaptive multi-tier routing escalates cleanly across minimal, low, medium, and high" do
+  test "adaptive multi-tier routing floors routine turns at :medium and escalates to :high" do
     base = %{
       "reasoning_effort" => "adaptive",
       "mode" => "native",
@@ -33,30 +33,30 @@ defmodule AB.Agent.V10ReasoningAndGroundingTest do
       "completion" => Completion.initial(true)
     }
 
-    # Concise Turn 0 -> :low
-    assert {:low, :initial_diagnosis} = Cascade.route(base, :turn)
+    # Concise Turn 0 -> :medium
+    assert {:medium, :initial_diagnosis} = Cascade.route(base, :turn)
 
-    # Complex Turn 0 -> :medium
+    # Complex Turn 0 -> :high
     complex = Map.put(base, "base", [["user", String.duplicate("x", 450)]])
-    assert {:medium, :initial_architecture} = Cascade.route(complex, :turn)
+    assert {:high, :initial_architecture} = Cascade.route(complex, :turn)
 
-    # Routine read/search turn -> :minimal
+    # Routine read/search turn -> :medium
     read_turn = %{
       base
       | "turns" => 2,
         "recent_tools" => [%{"tool" => "read_file", "hash" => "1", "ok" => true}]
     }
 
-    assert {:minimal, :routine_inspection} = Cascade.route(read_turn, :turn)
+    assert {:medium, :routine_inspection} = Cascade.route(read_turn, :turn)
 
-    # Implementation edit turn -> :low
+    # Implementation edit turn -> :high
     edit_turn = %{
       base
       | "turns" => 3,
         "recent_tools" => [%{"tool" => "edit_file", "hash" => "2", "ok" => true}]
     }
 
-    assert {:low, :implementation_turn} = Cascade.route(edit_turn, :turn)
+    assert {:high, :implementation_turn} = Cascade.route(edit_turn, :turn)
 
     # Stall/timeout recovery -> :medium
     stall_turn = %{

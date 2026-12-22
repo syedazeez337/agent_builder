@@ -198,4 +198,31 @@ defmodule AB.Agent.CompletionTest do
       assert :accept = Completion.evaluate(final_state, 60_000)
     end
   end
+
+  test "default user_recheck_early omits automated bracketed marker and supports 80% early trigger" do
+    mutated =
+      Completion.initial(true)
+      |> Completion.record_tool("edit_file", true, %{"path" => "app.py"})
+
+    assert {:verify, _s, nudge} = Completion.evaluate(mutated, 60_000)
+    refute nudge =~ "[completion_check:"
+
+    automated =
+      Completion.initial(true, mode: :automated)
+      |> Completion.record_tool("edit_file", true, %{"path" => "app.py"})
+
+    assert {:verify, _s2, auto_nudge} = Completion.evaluate(automated, 60_000)
+    assert auto_nudge =~ "[completion_check:"
+
+    # Early trigger: >20% remaining -> :noop; <=20% remaining (>=25s) -> fires once.
+    assert :noop = Completion.evaluate_early(mutated, 300_000, 1_000_000)
+
+    assert {:verify, after_early, early_msg} =
+             Completion.evaluate_early(mutated, 180_000, 1_000_000)
+
+    assert early_msg =~ "double-check your work"
+    refute early_msg =~ "[completion_check:"
+    assert after_early["early_triggered"] == true
+    assert :noop = Completion.evaluate_early(after_early, 150_000, 1_000_000)
+  end
 end

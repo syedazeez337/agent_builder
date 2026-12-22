@@ -115,22 +115,22 @@ defmodule AB.Agent.Cascade do
           {:medium, :error_recovery}
 
         turns == 0 and complex_task?(snapshot) ->
-          {:medium, :initial_architecture}
+          {:high, :initial_architecture}
 
         turns == 0 ->
-          {:low, :initial_diagnosis}
+          {:medium, :initial_diagnosis}
 
         latest_failed? ->
-          {:low, :single_error_recovery}
+          {:high, :single_error_recovery}
 
         MapSet.member?(@edit_tools, latest_tool) ->
-          {:low, :implementation_turn}
+          {:high, :implementation_turn}
 
         MapSet.member?(@inspection_tools, latest_tool) ->
-          {:minimal, :routine_inspection}
+          {:medium, :routine_inspection}
 
         true ->
-          {:minimal, :exec_turn}
+          {:medium, :exec_turn}
       end
 
     emit_route_telemetry(snapshot, effort, trigger, turns)
