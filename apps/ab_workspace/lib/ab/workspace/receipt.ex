@@ -101,7 +101,7 @@ defmodule AB.Workspace.Receipt do
         commit,
         opts
       ) do
-    require_proof = Keyword.get(opts, :require_proof, false)
+    require_proof = require_proof?(opts)
 
     cond do
       not valid?(receipt) or not Parser.oid?(commit) -> {:error, :invalid_receipt}
@@ -120,10 +120,14 @@ defmodule AB.Workspace.Receipt do
       when is_binary(digest) and byte_size(digest) == 64 do
     hex_lower?(digest) and
       length(entries) <= 64 and
-      Enum.all?(entries, &valid_proof_entry?/1)
+      valid_proof_entries?(entries)
   end
 
   def valid_proof?(_), do: false
+
+  defp require_proof?([{:require_proof, value} | _]), do: value == true
+  defp require_proof?([_ | rest]), do: require_proof?(rest)
+  defp require_proof?(_), do: false
 
   defp hex_lower?(<<>>), do: true
 
@@ -133,6 +137,11 @@ defmodule AB.Workspace.Receipt do
 
   defp hex_lower?(_), do: false
 
+  defp valid_proof_entries?([]), do: true
+
+  defp valid_proof_entries?([entry | rest]),
+    do: valid_proof_entry?(entry) and valid_proof_entries?(rest)
+
   defp valid_proof_entry?(%{
          "command" => [_ | _] = cmd,
          "exit_status" => 0,
@@ -140,11 +149,21 @@ defmodule AB.Workspace.Receipt do
          "output" => output
        })
        when is_integer(duration) and duration >= 0 and is_binary(output) do
-    Enum.all?(cmd, &(is_binary(&1) and byte_size(&1) in 1..256 and valid_utf8_no_null?(&1))) and
-      String.valid?(output)
+    valid_proof_cmd?(cmd) and valid_utf8?(output)
   end
 
   defp valid_proof_entry?(_), do: false
+
+  defp valid_proof_cmd?([]), do: true
+
+  defp valid_proof_cmd?([arg | rest]) do
+    is_binary(arg) and byte_size(arg) >= 1 and byte_size(arg) <= 256 and
+      valid_utf8_no_null?(arg) and valid_proof_cmd?(rest)
+  end
+
+  defp valid_utf8?(<<>>), do: true
+  defp valid_utf8?(<<_c::utf8, rest::binary>>), do: valid_utf8?(rest)
+  defp valid_utf8?(_), do: false
 
   defp valid?(%__MODULE__{
          commit: commit,
