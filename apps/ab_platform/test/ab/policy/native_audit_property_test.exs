@@ -102,11 +102,9 @@ defmodule AB.Policy.NativeAuditPropertyTest do
     File.mkdir_p!(Path.join(deps, unique))
     File.write!(lock, "%{\"#{unique}\" => {:hex, :ignored, \"1.0.0\"}}\n")
 
-    before_count = :erlang.system_info(:atom_count)
+    assert_raise ArgumentError, fn -> String.to_existing_atom(unique) end
     assert NativeAudit.audit_project(deps_path: deps, lockfile: lock) == []
-    after_count = :erlang.system_info(:atom_count)
-
-    assert after_count == before_count
+    assert_raise ArgumentError, fn -> String.to_existing_atom(unique) end
   end
 
   test "unreadable deps_path returns a finding instead of raising File.Error", %{tmp_dir: root} do
