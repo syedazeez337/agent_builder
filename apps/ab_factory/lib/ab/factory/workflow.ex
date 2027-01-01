@@ -1,7 +1,7 @@
 defmodule AB.Factory.Workflow do
   @moduledoc false
 
-  alias AB.Factory.{Delivery, EffectJournal, Exec, Gate, Ledger, Native, Remote, Review}
+  alias AB.Factory.{Delivery, EffectJournal, Exec, Gate, Ledger, Native, Proof, Remote, Review}
   alias AB.Journal
   alias AB.Journal.{EffectIntent, EffectOutcome}
   alias AB.Tools.{Redact, Untrusted}
@@ -160,7 +160,10 @@ defmodule AB.Factory.Workflow do
   end
 
   defp gate(%{fields: f}),
-    do: Gate.evaluate(f["tier"], f["head"], receipt(f), f["review"], f["owner_head"])
+    do:
+      Gate.evaluate(f["tier"], f["head"], receipt(f), f["review"], f["owner_head"],
+        require_proof: true
+      )
 
   defp effect(journal, issue, ctx, step) do
     started = System.monotonic_time()
@@ -331,10 +334,14 @@ defmodule AB.Factory.Workflow do
 
     with {:ok, tree} <- Workspace.create(ctx.workspace, issue.effect.id, head),
          :ok <- clean(tree.path, head),
-         :ok <- Exec.check(tree.path, ctx.check),
+         {:ok, %{output: output, duration_ms: duration_ms}} <-
+           Exec.check_with_output(tree.path, ctx.check),
          :ok <- clean(tree.path, head),
-         {:ok, receipt} <- Receipt.new(head, ["configured repository check"], :passed) do
-      {:ok, %{"time" => receipt.time, "checks" => receipt.checks, "commit" => head}}
+         proof =
+           Proof.new(issue.id, head)
+           |> Proof.record_exec(ctx.check, 0, output, duration_ms),
+         {:ok, receipt} <- Proof.to_receipt(proof) do
+      {:ok, Receipt.to_map(receipt)}
     end
   end
 
@@ -623,9 +630,7 @@ defmodule AB.Factory.Workflow do
          do: {:ok, %{"pr" => number}}
   end
 
-  defp receipt(%{"receipt" => %{"commit" => commit, "checks" => checks, "time" => time}}),
-    do: %Receipt{commit: commit, checks: checks, result: :passed, time: time}
-
+  defp receipt(%{"receipt" => map}) when is_map(map), do: Receipt.from_map(map)
   defp receipt(_), do: nil
 
   defp fail(j, issue, reason, details \\ %{}),

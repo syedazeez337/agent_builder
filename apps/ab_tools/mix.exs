@@ -29,6 +29,7 @@ defmodule AB.Tools.MixProject do
   defp deps do
     [
       {:ab_data, in_umbrella: true},
+      {:ab_index, in_umbrella: true},
       {:ab_journal, in_umbrella: true},
       {:ab_observe, in_umbrella: true},
       {:ab_platform, in_umbrella: true},

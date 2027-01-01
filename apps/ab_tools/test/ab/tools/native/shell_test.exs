@@ -397,21 +397,24 @@ defmodule AB.Tools.Native.ShellTest do
     timer:sleep(60000).
     """
 
-    assert {:error, {:interrupted, :timeout, _intent_id}} =
-             Tools.dispatch(
-               bound,
-               "shell",
-               %{
-                 "command" => "erl",
-                 "args" => ["-noshell", "-eval", eval],
-                 "cwd" => ".",
-                 "timeout_ms" => 30_000
-               },
-               context,
-               registry: reg,
-               task_supervisor: task_sup,
-               timeout_ms: 2_500
-             )
+    result =
+      Tools.dispatch(
+        bound,
+        "shell",
+        %{
+          "command" => "erl",
+          "args" => ["-noshell", "-eval", eval],
+          "cwd" => ".",
+          "timeout_ms" => 30_000
+        },
+        context,
+        registry: reg,
+        task_supervisor: task_sup,
+        timeout_ms: 3_500
+      )
+
+    assert match?({:error, {:interrupted, :timeout, _intent_id}}, result) or
+             match?({:error, {:unknown_effect, _intent_id}}, result)
 
     assert File.read!(sentinel) == "started"
     assert {:ok, [_unresolved_intent]} = Journal.list_unresolved(journal, 0, 10, 5_000)

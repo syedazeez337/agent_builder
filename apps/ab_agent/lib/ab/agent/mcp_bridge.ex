@@ -18,7 +18,9 @@ defmodule AB.Agent.MCPBridge do
   alias AB.Tools.{Context, Redact}
 
   @default_init_timeout_ms 15_000
-  @default_call_timeout_ms 30_000
+  @default_call_timeout_ms 120_000
+  @max_call_timeout_ms 86_400_000
+  @ipc_timeout_grace_ms 2_000
   @max_output_bytes 256 * 1024
   @max_heap_words 8_000_000
 
@@ -215,7 +217,7 @@ defmodule AB.Agent.MCPBridge do
             {:reply, {:error, {:mcp_tool_forbidden_or_unknown, tool_name}}, state}
 
           _tool ->
-            timeout = min(remaining_ms, Map.get(spec, :timeout_ms, @default_call_timeout_ms))
+            timeout = effective_call_timeout(arguments, spec, remaining_ms)
 
             result =
               try do
@@ -224,19 +226,30 @@ defmodule AB.Agent.MCPBridge do
                 :exit, reason -> {:error, {:unknown_effect, {:mcp_exit, reason}}}
               end
 
-            reply =
+            {reply, next_state} =
               case result do
                 {:ok, map} when is_map(map) ->
-                  {:ok, bound_result(map)}
+                  {{:ok, bound_result(map)}, state}
 
                 {:error, :timeout} ->
-                  {:error, {:unknown_effect, :timeout}}
+                  # Recycle wedged stdio client cleanly so subsequent calls start fresh,
+                  # and return a recoverable structured timeout error instead of bricking
+                  # the whole session with :tool_outcome_unknown.
+                  next = maybe_recycle_stdio_server(state, server_name, spec, client, mod)
+
+                  {{:error,
+                    %{
+                      "error" => "command_timeout",
+                      "timeout_ms" => timeout,
+                      "cleanup_confirmed" => spec.transport == :stdio,
+                      "output" => ""
+                    }}, next}
 
                 {:error, reason} ->
-                  {:error, {:mcp_call_failed, reason}}
+                  {{:error, {:mcp_call_failed, reason}}, state}
               end
 
-            {:reply, reply, state}
+            {:reply, reply, next_state}
         end
     end
   end
@@ -340,6 +353,46 @@ defmodule AB.Agent.MCPBridge do
       other -> other
     end)
   end
+
+  defp effective_call_timeout(arguments, spec, remaining_ms) do
+    requested =
+      case arguments do
+        %{"timeout_ms" => ms} when is_integer(ms) and ms > 0 ->
+          # Give the MCP server's own internal command timeout a small grace window
+          # so it can reap the process and return partial output before JSON-RPC times out.
+          ms + @ipc_timeout_grace_ms
+
+        %{"timeout_s" => s} when is_integer(s) and s > 0 ->
+          s * 1_000 + @ipc_timeout_grace_ms
+
+        _ ->
+          Map.get(spec, :timeout_ms, @default_call_timeout_ms)
+      end
+
+    max_allowed = Map.get(spec, :max_timeout_ms, @max_call_timeout_ms)
+    requested |> min(max_allowed) |> min(remaining_ms) |> max(1)
+  end
+
+  defp maybe_recycle_stdio_server(state, server_name, %{transport: :stdio} = spec, client, mod) do
+    try do
+      if is_pid(client) and Process.alive?(client), do: mod.close(client)
+    catch
+      :exit, _ -> :ok
+    end
+
+    next_entry =
+      case start_server(spec, state.init_timeout) do
+        {:ok, entry} ->
+          entry
+
+        {:error, reason} ->
+          %{status: :error, reason: reason, spec: spec, tools: []}
+      end
+
+    %{state | servers: Map.put(state.servers, server_name, next_entry)}
+  end
+
+  defp maybe_recycle_stdio_server(state, _server_name, _spec, _client, _mod), do: state
 
   defp redact_value(v, context) when is_binary(v), do: Redact.redact_string(v, context)
   defp redact_value(v, context) when is_map(v), do: redact_result(v, context)

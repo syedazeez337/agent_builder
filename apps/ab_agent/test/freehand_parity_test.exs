@@ -113,9 +113,9 @@ defmodule AB.Agent.FreehandParityTest do
     assert File.read!(spill_path) =~ "HEAD_MARKER"
     assert File.read!(spill_path) =~ "TAIL_MARKER"
 
-    assert big_text =~ "[meter: turn 1/48 |"
+    assert big_text =~ "[meter: turn 1/200 |"
     assert big_text =~ "cost $0.0013"
-    assert big_text =~ ~r/\|\s*\d+s\]/
+    assert big_text =~ ~r/\|\s*\d+s(?:\s*\(\d+s left\))?\]/
   end
 
   test "mode: :freehand exposes only bash tool, executes compound commands, and supports self-edited transcript",

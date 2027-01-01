@@ -253,17 +253,17 @@ defmodule AB.Harness.Plugins.Native do
   end
 
   defp build_usage_payload(%AgentResult{} = res) do
-    input = max(res.input_tokens || 0, 0)
+    uncached_input = max(res.uncached_input_tokens || 0, 0)
+    output = max(res.output_tokens || 0, 0)
     cache_read = max(res.cache_read_tokens || 0, 0)
-    total = max(res.tokens || 0, 0)
-    uncached_input = max(input - cache_read, 0)
-    output = max(total - input, 0)
+    cache_write = max(res.cache_write_tokens || 0, 0)
     cost = nano_to_usd(res.cost_nano_usd)
 
     %{}
     |> maybe_put_pos("input_tokens", uncached_input)
     |> maybe_put_pos("output_tokens", output)
     |> maybe_put_pos("cache_read_tokens", cache_read)
+    |> maybe_put_pos("cache_write_tokens", cache_write)
     |> maybe_put_cost("cost_usd", cost)
   end
 

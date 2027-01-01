@@ -6,7 +6,9 @@ defmodule AB.Agent.Files do
   alias AB.Tools.{Redact, Untrusted}
 
   def effect(%{metadata: %{agent_owner: owner}, run_id: id}, fun) do
-    key = {:file_effect, id}
+    # Per-invocation unique ref so parallel read-only tools (e.g. concurrent list_files)
+    # do not collide in the unique AB.Agent.Registry.
+    key = {:file_effect, id, make_ref()}
 
     with {:ok, _} <- Registry.register(AB.Agent.Registry, key, nil) do
       try do

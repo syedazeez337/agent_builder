@@ -64,7 +64,7 @@ $pool.ThreadOptions = [Management.Automation.Runspaces.PSThreadOptions]::ReuseTh
 $pool.Open()
 
 $workerScript = @'
-    param($jobId, $specJson, $netStream, $writeLock, $jobsDict, $jobApiType, $allowList)
+    param($jobId, $specJson, $netStream, $writeLock, $jobsDict, $jobApiType, $allowList, $entry)
 
     function Send-Frame($ns, $lk, [string]$jid, [byte]$t, [byte[]]$pl) {
         $idBytes = [Text.Encoding]::ASCII.GetBytes($jid)
@@ -152,20 +152,16 @@ $workerScript = @'
 
     $jobHandle = [IntPtr]::Zero
     $child = $null
-    $cancelEvent = [Threading.ManualResetEventSlim]::new($false)
-    $stdinQueue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
-    $stdinSignal = [Threading.ManualResetEventSlim]::new($false)
-
-    $entry = @{
-        JobHandle = [IntPtr]::Zero
-        CancelEvent = $cancelEvent
-        Cancelled = $false
-        StdinQueue = $stdinQueue
-        StdinSignal = $stdinSignal
-    }
-    $jobsDict[$jobId] = $entry
+    $cancelEvent = $entry.CancelEvent
+    $stdinQueue = $entry.StdinQueue
+    $stdinSignal = $entry.StdinSignal
 
     try {
+        if ($entry.Cancelled -or $cancelEvent.IsSet) {
+            Send-Frame $netStream $writeLock $jobId 15 ([byte[]]::new(0))
+            return
+        }
+
         $jobHandle = $jobApiType::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
         if ($jobHandle -ne [IntPtr]::Zero) {
             if (!(Set-JobKillOnClose $jobHandle 0x2000)) {
@@ -174,6 +170,11 @@ $workerScript = @'
             }
         }
         $entry.JobHandle = $jobHandle
+
+        if ($entry.Cancelled -or $cancelEvent.IsSet) {
+            Send-Frame $netStream $writeLock $jobId 15 ([byte[]]::new(0))
+            return
+        }
 
         try {
             $child = [Diagnostics.Process]::Start($psi)
@@ -184,6 +185,17 @@ $workerScript = @'
 
         if ($jobHandle -ne [IntPtr]::Zero) {
             try { [void]$jobApiType::AssignProcessToJobObject($jobHandle, $child.Handle) } catch {}
+        }
+
+        if ($entry.Cancelled -or $cancelEvent.IsSet) {
+            if ($jobHandle -ne [IntPtr]::Zero) {
+                [void]$jobApiType::TerminateJobObject($jobHandle, 1)
+            } elseif (!$child.HasExited) {
+                try { $child.Kill($true) } catch { try { $child.Kill() } catch {} }
+            }
+            try { [void]$child.WaitForExit(500) } catch {}
+            Send-Frame $netStream $writeLock $jobId 15 ([byte[]]::new(0))
+            return
         }
 
         if ($spec.stdin_close -eq $true) {
@@ -344,6 +356,15 @@ try {
         switch ($type) {
             1 {
                 $specJson = $utf8.GetString($payload)
+                $entry = @{
+                    JobHandle = [IntPtr]::Zero
+                    CancelEvent = [Threading.ManualResetEventSlim]::new($false)
+                    Cancelled = $false
+                    StdinQueue = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+                    StdinSignal = [Threading.ManualResetEventSlim]::new($false)
+                }
+                $jobs[$jobId] = $entry
+
                 $ps = [PowerShell]::Create()
                 $ps.RunspacePool = $pool
                 [void]$ps.AddScript($workerScript).
@@ -353,7 +374,8 @@ try {
                     AddArgument($writeLock).
                     AddArgument($jobs).
                     AddArgument($jobApi).
-                    AddArgument($cleanEnvAllowList)
+                    AddArgument($cleanEnvAllowList).
+                    AddArgument($entry)
                 $handle = $ps.BeginInvoke()
                 $activePs.Add(@{ Ps = $ps; Handle = $handle })
             }

@@ -94,7 +94,7 @@ defmodule AB.Tools.Elish.Parser do
   end
 
   # Unsupported shell constructs -> immediate fallback
-  defp tokenize(<<c, _rest::binary>>, _acc) when c in [?$, ?`, ?(, ?), ?{, ?}, ?<] do
+  defp tokenize(<<c, _rest::binary>>, _acc) when c in [?$, ?`, ?(, ?), ?{, ?}, ?<, ?#, ?~] do
     :fallback
   end
 
@@ -126,7 +126,8 @@ defmodule AB.Tools.Elish.Parser do
     {:ok, IO.iodata_to_binary(Enum.reverse(acc)), rest}
   end
 
-  defp read_word(<<c, _::binary>>, _acc) when c in [?$, ?`, ?(, ?), ?{, ?}] do
+  defp read_word(<<c, _::binary>>, _acc)
+       when c in [?$, ?`, ?(, ?), ?{, ?}, ?*, ??, ?[, ?], ?\\] do
     :fallback
   end
 
@@ -143,12 +144,6 @@ defmodule AB.Tools.Elish.Parser do
       :fallback -> :fallback
     end
   end
-
-  defp read_word(<<"\\", c, rest::binary>>, acc) do
-    read_word(rest, [<<c>> | acc])
-  end
-
-  defp read_word(<<"\\">>, _acc), do: :fallback
 
   defp read_word(<<c, rest::binary>>, acc) do
     read_word(rest, [<<c>> | acc])

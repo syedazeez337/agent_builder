@@ -7,13 +7,16 @@ defmodule AB.Provider.Usage do
   """
 
   @fields [:input_tokens, :output_tokens, :cache_read_tokens, :cache_write_tokens]
-  defstruct Enum.map(@fields, &{&1, 0}) ++ [cost_nano_usd: nil, provider_reported_cost: nil]
+
+  defstruct Enum.map(@fields, &{&1, 0}) ++
+              [reasoning_tokens: nil, cost_nano_usd: nil, provider_reported_cost: nil]
 
   @type t :: %__MODULE__{
           input_tokens: non_neg_integer(),
           output_tokens: non_neg_integer(),
           cache_read_tokens: non_neg_integer(),
           cache_write_tokens: non_neg_integer(),
+          reasoning_tokens: non_neg_integer() | nil,
           cost_nano_usd: non_neg_integer() | nil,
           provider_reported_cost: non_neg_integer() | float() | nil
         }
@@ -70,6 +73,7 @@ defmodule AB.Provider.Usage do
   end
 
   defp valid_update?({:provider_reported_cost, cost}), do: is_number(cost) and cost >= 0
+  defp valid_update?({:reasoning_tokens, count}), do: is_nil(count) or count?(count)
   defp valid_update?({key, value}), do: key in @fields and count?(value)
 
   defp count?(value), do: is_integer(value) and value >= 0

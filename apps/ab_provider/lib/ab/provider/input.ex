@@ -17,7 +17,9 @@ defmodule AB.Provider.Input do
          true <-
            request.messages != [] and bounded_list?(request.messages, @max_messages, &message?/1),
          true <- bounded_list?(request.tools, @max_tools, &tool?/1),
-         {:ok, _} <- encode(%{"messages" => history(request), "tools" => request.tools}) do
+         payload = %{"messages" => history(request), "tools" => request.tools},
+         :ok <- JSON.validate_value(payload),
+         true <- within_byte_budget?(payload, @max_bytes) do
       :ok
     else
       _ -> :error
@@ -80,4 +82,48 @@ defmodule AB.Provider.Input do
     do: predicate.(head) and bounded_list?(tail, limit - 1, predicate)
 
   defp bounded_list?(_, _, _), do: false
+
+  defp within_byte_budget?(value, limit) do
+    case count_bytes(value, limit) do
+      {:ok, _rem} -> true
+      :exceeded -> false
+    end
+  end
+
+  defp count_bytes(_value, rem) when rem < 0, do: :exceeded
+  defp count_bytes(v, rem) when is_binary(v), do: check_rem(rem - byte_size(v) - 2)
+
+  defp count_bytes(v, rem) when is_integer(v),
+    do: check_rem(rem - byte_size(Integer.to_string(v)))
+
+  defp count_bytes(v, rem) when is_float(v), do: check_rem(rem - 24)
+  defp count_bytes(v, rem) when is_boolean(v) or is_nil(v), do: check_rem(rem - 5)
+
+  defp count_bytes(v, rem) when is_atom(v),
+    do: check_rem(rem - byte_size(Atom.to_string(v)) - 2)
+
+  defp count_bytes(list, rem) when is_list(list) do
+    Enum.reduce_while(list, {:ok, rem - 2}, fn item, {:ok, r} ->
+      case count_bytes(item, r - 1) do
+        {:ok, next} -> {:cont, {:ok, next}}
+        :exceeded -> {:halt, :exceeded}
+      end
+    end)
+  end
+
+  defp count_bytes(map, rem) when is_map(map) do
+    Enum.reduce_while(map, {:ok, rem - 2}, fn {k, v}, {:ok, r} ->
+      with {:ok, r1} <- count_bytes(k, r - 2),
+           {:ok, r2} <- count_bytes(v, r1) do
+        {:cont, {:ok, r2}}
+      else
+        :exceeded -> {:halt, :exceeded}
+      end
+    end)
+  end
+
+  defp count_bytes(_other, rem), do: check_rem(rem - 8)
+
+  defp check_rem(rem) when rem < 0, do: :exceeded
+  defp check_rem(rem), do: {:ok, rem}
 end

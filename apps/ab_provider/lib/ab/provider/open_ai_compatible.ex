@@ -161,7 +161,8 @@ defmodule AB.Provider.OpenAICompatible do
           request.reasoning_effort in [:minimal, :low, :medium, :high] ->
         {:ok, %{"reasoning" => %{"effort" => Atom.to_string(request.reasoning_effort)}}}
 
-      request.model in Keyword.get(opts, :reasoning_models, []) and
+      (request.model in Keyword.get(opts, :reasoning_models, []) or
+         Keyword.get(opts, :allow_reasoning_effort, false)) and
           request.reasoning_effort != :max ->
         {:ok, %{"reasoning_effort" => Atom.to_string(request.reasoning_effort)}}
 
@@ -425,6 +426,12 @@ defmodule AB.Provider.OpenAICompatible do
         cache_read_tokens: read,
         cache_write_tokens: written
       }
+
+      usage =
+        case get_in(counts, ["completion_tokens_details", "reasoning_tokens"]) do
+          rt when is_integer(rt) and rt >= 0 -> Map.put(usage, :reasoning_tokens, rt)
+          _ -> usage
+        end
 
       usage =
         case Map.get(counts, "cost") do

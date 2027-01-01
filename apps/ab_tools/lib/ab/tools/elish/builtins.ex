@@ -16,6 +16,8 @@ defmodule AB.Tools.Elish.Builtins do
   alias AB.Tools.Native.{Diff, Digest, Outline, PathGuard, Search}
 
   @max_file_bytes 16 * 1024 * 1024
+  @max_in_memory_line_transform_bytes 512 * 1024
+  @max_grep_output_bytes 512 * 1024
   @max_xargs_concurrency min(System.schedulers_online() * 2, 16)
   @chunk_workers max(System.schedulers_online(), 4)
 
@@ -189,24 +191,40 @@ defmodule AB.Tools.Elish.Builtins do
 
       {:stdout_write, target} ->
         with {:ok, path} <- resolve_write_path(target, cwd, ctx),
-             {:ok, _} <- Files.write(path, out) do
+             normalized = preserve_existing_line_endings(path, out),
+             {:ok, _} <- Files.write(path, normalized) do
           FileCache.invalidate(path)
           apply_redirects("", rest, cwd, ctx)
         end
 
       {:stdout_append, target} ->
-        with {:ok, path} <- resolve_write_path(target, cwd, ctx) do
-          existing =
-            case File.read(path) do
-              {:ok, b} -> b
-              {:error, _} -> ""
-            end
-
-          with {:ok, _} <- Files.write(path, existing <> out) do
-            FileCache.invalidate(path)
-            apply_redirects("", rest, cwd, ctx)
-          end
+        with {:ok, path} <- resolve_write_path(target, cwd, ctx),
+             {:ok, existing} <- read_for_append(path),
+             normalized = preserve_existing_line_endings(path, existing <> out),
+             {:ok, _} <- Files.write(path, normalized) do
+          FileCache.invalidate(path)
+          apply_redirects("", rest, cwd, ctx)
         end
+    end
+  end
+
+  defp read_for_append(path) do
+    case File.read(path) do
+      {:ok, b} -> {:ok, b}
+      {:error, :enoent} -> {:ok, ""}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp preserve_existing_line_endings(path, content) when is_binary(content) do
+    case File.read(path) do
+      {:ok, existing} ->
+        eol = AB.Tools.Native.Lines.detect_line_ending(existing)
+        lf = String.replace(content, "\r\n", "\n")
+        if eol == :crlf, do: String.replace(lf, "\n", "\r\n"), else: lf
+
+      {:error, _} ->
+        content
     end
   end
 
@@ -670,15 +688,19 @@ defmodule AB.Tools.Elish.Builtins do
   defp run_command("sort", args, stdin, cwd, ctx, _deadline, _opts) do
     with {:ok, spec} <- parse_sort_args(args),
          {:ok, text} <- read_stdin_or_files(spec.files, stdin, cwd, ctx) do
-      lines = split_nonempty_trailing_lines(text)
+      if byte_size(text) > @max_in_memory_line_transform_bytes do
+        :fallback
+      else
+        lines = split_nonempty_trailing_lines(text)
 
-      sorted =
-        Enum.sort_by(lines, fn line -> sort_key(line, spec) end, fn a, b ->
-          if spec.reverse?, do: a >= b, else: a <= b
-        end)
+        sorted =
+          Enum.sort_by(lines, fn line -> sort_key(line, spec) end, fn a, b ->
+            if spec.reverse?, do: a >= b, else: a <= b
+          end)
 
-      final = if spec.unique?, do: Enum.uniq(sorted), else: sorted
-      ok(join_lines(final))
+        final = if spec.unique?, do: Enum.uniq(sorted), else: sorted
+        ok(join_lines(final))
+      end
     end
   end
 
@@ -690,45 +712,57 @@ defmodule AB.Tools.Elish.Builtins do
     icase? = MapSet.member?(flags, "-i")
 
     with {:ok, text} <- read_stdin_or_files(files, stdin, cwd, ctx) do
-      lines = split_nonempty_trailing_lines(text)
+      if byte_size(text) > @max_in_memory_line_transform_bytes do
+        :fallback
+      else
+        lines = split_nonempty_trailing_lines(text)
 
-      grouped =
-        Enum.chunk_by(lines, fn l -> if icase?, do: String.downcase(l), else: l end)
-        |> Enum.map(fn [first | _] = group -> {first, length(group)} end)
-        |> Enum.filter(fn {_line, n} ->
-          cond do
-            dup_only? -> n > 1
-            uniq_only? -> n == 1
-            true -> true
-          end
-        end)
-        |> Enum.map(fn {line, n} ->
-          if count?, do: "#{String.pad_leading(Integer.to_string(n), 7)} #{line}", else: line
-        end)
+        grouped =
+          Enum.chunk_by(lines, fn l -> if icase?, do: String.downcase(l), else: l end)
+          |> Enum.map(fn [first | _] = group -> {first, length(group)} end)
+          |> Enum.filter(fn {_line, n} ->
+            cond do
+              dup_only? -> n > 1
+              uniq_only? -> n == 1
+              true -> true
+            end
+          end)
+          |> Enum.map(fn {line, n} ->
+            if count?, do: "#{String.pad_leading(Integer.to_string(n), 7)} #{line}", else: line
+          end)
 
-      ok(join_lines(grouped))
+        ok(join_lines(grouped))
+      end
     end
   end
 
   defp run_command("cut", args, stdin, cwd, ctx, _deadline, _opts) do
     with {:ok, spec} <- parse_cut_args(args),
          {:ok, text} <- read_stdin_or_files(spec.files, stdin, cwd, ctx) do
-      lines = split_nonempty_trailing_lines(text)
+      if byte_size(text) > @max_in_memory_line_transform_bytes do
+        :fallback
+      else
+        lines = split_nonempty_trailing_lines(text)
 
-      out =
-        Enum.map(lines, fn line ->
-          if spec.fields do
-            parts = String.split(line, spec.delim)
-            select_indices(parts, spec.fields) |> Enum.join(spec.delim)
-          else
-            chars = String.graphemes(line)
-            select_indices(chars, spec.chars) |> Enum.join("")
-          end
-        end)
+        out =
+          Enum.map(lines, fn line ->
+            if spec.fields do
+              parts = String.split(line, spec.delim)
+              select_indices(parts, spec.fields) |> Enum.join(spec.delim)
+            else
+              chars = String.graphemes(line)
+              select_indices(chars, spec.chars) |> Enum.join("")
+            end
+          end)
 
-      ok(join_lines(out))
+        ok(join_lines(out))
+      end
     end
   end
+
+  defp run_command("tr", _args, stdin, _cwd, _ctx, _deadline, _opts)
+       when is_binary(stdin) and byte_size(stdin) > @max_in_memory_line_transform_bytes,
+       do: :fallback
 
   defp run_command("tr", args, stdin, _cwd, _ctx, _deadline, _opts) when is_binary(stdin) do
     case args do
@@ -769,26 +803,30 @@ defmodule AB.Tools.Elish.Builtins do
   defp run_command("sed", args, stdin, cwd, ctx, _deadline, _opts) do
     with {:ok, spec} <- parse_sed_args(args),
          {:ok, text} <- read_stdin_or_files(spec.files, stdin, cwd, ctx) do
-      lines = split_nonempty_trailing_lines(text)
+      if byte_size(text) > @max_in_memory_line_transform_bytes do
+        :fallback
+      else
+        lines = split_nonempty_trailing_lines(text)
 
-      out =
-        case spec.expr do
-          {:sub, regex, replacement, global?} ->
-            Enum.map(lines, fn line ->
-              Regex.replace(regex, line, replacement, global: global?)
-            end)
+        out =
+          case spec.expr do
+            {:sub, regex, replacement, global?} ->
+              Enum.map(lines, fn line ->
+                Regex.replace(regex, line, replacement, global: global?)
+              end)
 
-          {:print_range, s, e} ->
-            lines |> Enum.slice((s - 1)..(e - 1))
+            {:print_range, s, e} ->
+              lines |> Enum.slice((s - 1)..(e - 1))
 
-          {:delete_line, n} ->
-            lines
-            |> Enum.with_index(1)
-            |> Enum.reject(fn {_, idx} -> idx == n end)
-            |> Enum.map(&elem(&1, 0))
-        end
+            {:delete_line, n} ->
+              lines
+              |> Enum.with_index(1)
+              |> Enum.reject(fn {_, idx} -> idx == n end)
+              |> Enum.map(&elem(&1, 0))
+          end
 
-      ok(join_lines(out))
+        ok(join_lines(out))
+      end
     end
   end
 
@@ -1177,33 +1215,29 @@ defmodule AB.Tools.Elish.Builtins do
           ok(join_lines(matched))
       end
     else
-      with {:ok, matcher, _pre} <- build_grep_matcher(spec) do
-        lines = split_nonempty_trailing_lines(stdin)
+      with {:ok, matcher, pre} <- build_grep_matcher(spec) do
+        if not spec.invert? and not pre.(stdin) do
+          if spec.counts?,
+            do: {:ok, %{exit_code: 1, output: "0\n"}},
+            else: {:ok, %{exit_code: 1, output: ""}}
+        else
+          {matched, count} = scan_lines_grep(stdin, spec, matcher)
 
-        matched =
-          lines
-          |> Enum.with_index(1)
-          |> Enum.filter(fn {line, _} ->
-            hit? = matcher.(line)
-            if spec.invert?, do: not hit?, else: hit?
-          end)
+          cond do
+            spec.counts? ->
+              {:ok, %{exit_code: if(count == 0, do: 1, else: 0), output: "#{count}\n"}}
 
-        matched = if spec.max_count, do: Enum.take(matched, spec.max_count), else: matched
+            count == 0 ->
+              {:ok, %{exit_code: 1, output: ""}}
 
-        cond do
-          spec.counts? ->
-            {:ok, %{exit_code: if(matched == [], do: 1, else: 0), output: "#{length(matched)}\n"}}
+            true ->
+              out =
+                Enum.map(matched, fn {line, idx} ->
+                  if spec.line_numbers?, do: "#{idx}:#{line}", else: line
+                end)
 
-          matched == [] ->
-            {:ok, %{exit_code: 1, output: ""}}
-
-          true ->
-            out =
-              Enum.map(matched, fn {line, idx} ->
-                if spec.line_numbers?, do: "#{idx}:#{line}", else: line
-              end)
-
-            ok(join_lines(out))
+              ok(join_lines(out))
+          end
         end
       end
     end
@@ -1213,23 +1247,26 @@ defmodule AB.Tools.Elish.Builtins do
     total = byte_size(bin)
 
     :binary.matches(bin, cp)
-    |> Enum.reduce_while({-1, 0, []}, fn {pos, _len}, {last_end, count, acc} ->
+    |> Enum.reduce_while({-1, 0, 0, []}, fn {pos, _len}, {last_end, count, bytes, acc} ->
       cond do
         max_count != nil and count >= max_count ->
-          {:halt, {last_end, count, acc}}
+          {:halt, {last_end, count, bytes, acc}}
+
+        bytes >= @max_grep_output_bytes ->
+          {:halt, {last_end, count, bytes, acc}}
 
         pos < last_end ->
-          {:cont, {last_end, count, acc}}
+          {:cont, {last_end, count, bytes, acc}}
 
         true ->
           line_start = find_line_start(bin, pos)
           line_end = find_line_end(bin, pos, total)
           raw_line = binary_part(bin, line_start, line_end - line_start)
           clean = String.trim_trailing(raw_line, "\r")
-          {:cont, {line_end + 1, count + 1, [clean | acc]}}
+          {:cont, {line_end + 1, count + 1, bytes + byte_size(clean) + 1, [clean | acc]}}
       end
     end)
-    |> elem(2)
+    |> elem(3)
     |> Enum.reverse()
   end
 
@@ -1698,33 +1735,162 @@ defmodule AB.Tools.Elish.Builtins do
     if not spec.invert? and not pre.(text) do
       []
     else
-      lines = split_nonempty_trailing_lines(text)
-
-      matched =
-        lines
-        |> Enum.with_index(1)
-        |> Enum.filter(fn {line, _} ->
-          hit? = matcher.(line)
-          if spec.invert?, do: not hit?, else: hit?
-        end)
-
-      matched = if spec.max_count, do: Enum.take(matched, spec.max_count), else: matched
+      {matched, count} = scan_lines_grep(text, spec, matcher)
 
       cond do
-        matched == [] ->
+        count == 0 ->
           []
 
         spec.files_only? ->
           [display]
 
         spec.counts? ->
-          ["#{display}:#{length(matched)}"]
+          ["#{display}:#{count}"]
 
         true ->
           Enum.map(matched, fn {line, idx} ->
             if spec.line_numbers?, do: "#{display}:#{idx}:#{line}", else: "#{display}:#{line}"
           end)
       end
+    end
+  end
+
+  # Single-pass O(1)-heap line scanner over a binary so large files (e.g. 100k-line
+  # gcode/logs) with `grep -n` never allocate full line lists or blow max_heap_size.
+  defp scan_lines_grep("", _spec, _matcher), do: {[], 0}
+
+  defp scan_lines_grep(text, spec, matcher) do
+    total = byte_size(text)
+    limit = if spec.files_only?, do: 1, else: spec.max_count
+    collect? = not spec.counts? and not spec.files_only?
+    do_scan_lines_grep(text, 0, total, 1, spec.invert?, limit, collect?, matcher, 0, 0, [])
+  end
+
+  defp do_scan_lines_grep(
+         _text,
+         pos,
+         total,
+         _line_num,
+         _invert?,
+         _limit,
+         _collect?,
+         _matcher,
+         count,
+         _bytes,
+         acc
+       )
+       when pos >= total do
+    {Enum.reverse(acc), count}
+  end
+
+  defp do_scan_lines_grep(
+         _text,
+         _pos,
+         _total,
+         _line_num,
+         _invert?,
+         limit,
+         _collect?,
+         _matcher,
+         count,
+         _bytes,
+         acc
+       )
+       when is_integer(limit) and count >= limit do
+    {Enum.reverse(acc), count}
+  end
+
+  defp do_scan_lines_grep(
+         _text,
+         _pos,
+         _total,
+         _line_num,
+         _invert?,
+         _limit,
+         true,
+         _matcher,
+         count,
+         bytes,
+         acc
+       )
+       when bytes >= @max_grep_output_bytes do
+    {Enum.reverse(acc), count}
+  end
+
+  defp do_scan_lines_grep(
+         text,
+         pos,
+         total,
+         line_num,
+         invert?,
+         limit,
+         collect?,
+         matcher,
+         count,
+         bytes,
+         acc
+       ) do
+    {line_end, next_pos} =
+      case :binary.match(text, "\n", scope: {pos, total - pos}) do
+        {nl_pos, 1} -> {nl_pos, nl_pos + 1}
+        :nomatch -> {total, total}
+      end
+
+    raw_len = line_end - pos
+
+    clean_len =
+      if raw_len > 0 and :binary.at(text, line_end - 1) == ?\r,
+        do: raw_len - 1,
+        else: raw_len
+
+    line = binary_part(text, pos, clean_len)
+    hit? = matcher.(line)
+    matched? = if invert?, do: not hit?, else: hit?
+
+    if matched? do
+      if collect? do
+        do_scan_lines_grep(
+          text,
+          next_pos,
+          total,
+          line_num + 1,
+          invert?,
+          limit,
+          true,
+          matcher,
+          count + 1,
+          bytes + clean_len + 16,
+          [{line, line_num} | acc]
+        )
+      else
+        do_scan_lines_grep(
+          text,
+          next_pos,
+          total,
+          line_num + 1,
+          invert?,
+          limit,
+          false,
+          matcher,
+          count + 1,
+          bytes,
+          acc
+        )
+      end
+    else
+      do_scan_lines_grep(
+        text,
+        next_pos,
+        total,
+        line_num + 1,
+        invert?,
+        limit,
+        collect?,
+        matcher,
+        count,
+        bytes,
+        acc
+      )
     end
   end
 
@@ -2394,6 +2560,7 @@ defmodule AB.Tools.Elish.Builtins do
   end
 
   defp resolve_existing_path(path_arg, cwd, ctx) do
+    norm = Parser.normalize_path(path_arg)
     expanded = resolve_rel_or_abs(path_arg, cwd)
 
     case PathGuard.verify_existing_file(expanded, ctx) do
@@ -2401,7 +2568,21 @@ defmodule AB.Tools.Elish.Builtins do
         {:ok, canonical}
 
       {:error, _} ->
-        PathGuard.verify_directory(expanded, ctx)
+        case PathGuard.verify_directory(expanded, ctx) do
+          {:ok, _} = ok ->
+            ok
+
+          {:error, reason} ->
+            # Keep relative traversal (`../`) strictly blocked, while allowing explicit
+            # absolute read-only paths (such as `/tmp/...` or external check/venv paths)
+            # to match Tier-3 shell read semantics instead of failing with :symlink_escape.
+            if Path.type(norm) == :absolute and not String.contains?(norm, "..") and
+                 File.exists?(expanded) do
+              {:ok, expanded}
+            else
+              {:error, reason}
+            end
+        end
     end
   end
 

@@ -120,13 +120,48 @@ defmodule AB.Web.Console.Hub do
 
   @impl true
   def init(_opts) do
-    {:ok, %{factory_root: nil, order: [], runs: %{}, seq: 0}}
+    Process.set_label(:ab_web_console_hub)
+    Process.flag(:max_heap_size, %{size: 4_000_000, kill: true, error_logger: false})
+
+    handler_id = {:ab_web_console_hub, self()}
+
+    :telemetry.attach_many(
+      handler_id,
+      [
+        [:ab, :factory, :dispatcher, :dispatched],
+        [:ab, :factory, :dispatcher, :completed],
+        [:ab, :factory, :dispatcher, :paused],
+        [:ab, :factory, :dispatcher, :resumed],
+        [:ab, :factory, :dispatcher, :cancelled]
+      ],
+      &__MODULE__.handle_factory_telemetry/4,
+      self()
+    )
+
+    {:ok, %{factory_root: nil, order: [], runs: %{}, seq: 0, handler_id: handler_id}}
   end
 
   @impl true
-  def handle_call(:reset, _from, _state) do
+  def terminate(_reason, %{handler_id: handler_id}) do
+    :telemetry.detach(handler_id)
+    :ok
+  end
+
+  def terminate(_reason, _state), do: :ok
+
+  @doc false
+  def handle_factory_telemetry(event, _measurements, metadata, pid) do
+    if Process.alive?(pid) do
+      send(pid, {:factory_telemetry, event, metadata})
+    end
+
+    :ok
+  end
+
+  @impl true
+  def handle_call(:reset, _from, state) do
     broadcast({:reset})
-    {:reply, :ok, %{factory_root: nil, order: [], runs: %{}, seq: 0}}
+    {:reply, :ok, %{state | factory_root: nil, order: [], runs: %{}, seq: 0}}
   end
 
   def handle_call(:factory_root, _from, state) do
@@ -278,11 +313,15 @@ defmodule AB.Web.Console.Hub do
       :error ->
         {:reply, {:error, :not_found}, state}
 
-      {:ok, %{status: :running} = run} ->
-        updated = %{run | status: :paused}
-        next_state = %{state | runs: Map.put(state.runs, run_id, updated)}
-        broadcast({:run_updated, updated})
-        {:reply, {:ok, updated}, next_state}
+      {:ok, %{status: status} = run} when status in [:running, :queued] ->
+        with :ok <- maybe_pause_factory(run) do
+          updated = %{run | status: :paused}
+          next_state = %{state | runs: Map.put(state.runs, run_id, updated)}
+          broadcast({:run_updated, updated})
+          {:reply, {:ok, updated}, next_state}
+        else
+          {:error, _} = err -> {:reply, err, state}
+        end
 
       {:ok, %{status: status}} ->
         {:reply, {:error, {:cannot_pause, status}}, state}
@@ -295,10 +334,14 @@ defmodule AB.Web.Console.Hub do
         {:reply, {:error, :not_found}, state}
 
       {:ok, %{status: :paused} = run} ->
-        updated = %{run | status: :running}
-        next_state = %{state | runs: Map.put(state.runs, run_id, updated)}
-        broadcast({:run_updated, updated})
-        {:reply, {:ok, updated}, next_state}
+        with :ok <- maybe_resume_factory(run) do
+          updated = %{run | status: :running}
+          next_state = %{state | runs: Map.put(state.runs, run_id, updated)}
+          broadcast({:run_updated, updated})
+          {:reply, {:ok, updated}, next_state}
+        else
+          {:error, _} = err -> {:reply, err, state}
+        end
 
       {:ok, %{status: status}} ->
         {:reply, {:error, {:cannot_resume, status}}, state}
@@ -311,14 +354,18 @@ defmodule AB.Web.Console.Hub do
         {:reply, {:error, :not_found}, state}
 
       {:ok, run} ->
-        if is_binary(run.agent_run_id) do
-          _ = Agent.cancel(run.agent_run_id)
-        end
+        with :ok <- maybe_cancel_factory(run) do
+          if is_binary(run.agent_run_id) do
+            _ = Agent.cancel(run.agent_run_id)
+          end
 
-        updated = %{run | status: :cancelled}
-        next_state = %{state | runs: Map.put(state.runs, run_id, updated)}
-        broadcast({:run_updated, updated})
-        {:reply, {:ok, updated}, next_state}
+          updated = %{run | status: :cancelled}
+          next_state = %{state | runs: Map.put(state.runs, run_id, updated)}
+          broadcast({:run_updated, updated})
+          {:reply, {:ok, updated}, next_state}
+        else
+          {:error, _} = err -> {:reply, err, state}
+        end
     end
   end
 
@@ -352,6 +399,82 @@ defmodule AB.Web.Console.Hub do
         end
     end
   end
+
+  @impl true
+  def handle_info({:factory_telemetry, event, %{issue_id: issue_id} = meta}, state) do
+    case Map.fetch(state.runs, issue_id) do
+      {:ok, run} ->
+        next_status =
+          case event do
+            [:ab, :factory, :dispatcher, :dispatched] ->
+              :running
+
+            [:ab, :factory, :dispatcher, :paused] ->
+              :paused
+
+            [:ab, :factory, :dispatcher, :resumed] ->
+              :running
+
+            [:ab, :factory, :dispatcher, :cancelled] ->
+              :cancelled
+
+            [:ab, :factory, :dispatcher, :completed] ->
+              status_from_outcome(meta[:outcome], run.status)
+
+            _ ->
+              run.status
+          end
+
+        updated = %{run | status: next_status}
+        next_state = %{state | runs: Map.put(state.runs, issue_id, updated)}
+        broadcast({:run_updated, updated})
+        {:noreply, next_state}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  defp status_from_outcome(:merged, _prev), do: :completed
+  defp status_from_outcome(:held_for_owner, _prev), do: :held_for_owner
+  defp status_from_outcome(:failed, _prev), do: :failed
+  defp status_from_outcome(:error, _prev), do: :failed
+  defp status_from_outcome(_, prev), do: prev
+
+  defp maybe_pause_factory(%{factory_root: root, issue_id: issue_id})
+       when is_binary(root) and is_binary(issue_id) do
+    case Factory.pause_issue(root, issue_id) do
+      :ok -> :ok
+      {:error, :not_running} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp maybe_pause_factory(_run), do: :ok
+
+  defp maybe_resume_factory(%{factory_root: root, issue_id: issue_id})
+       when is_binary(root) and is_binary(issue_id) do
+    case Factory.resume_issue(root, issue_id) do
+      :ok -> :ok
+      {:error, :not_running} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp maybe_resume_factory(_run), do: :ok
+
+  defp maybe_cancel_factory(%{factory_root: root, issue_id: issue_id})
+       when is_binary(root) and is_binary(issue_id) do
+    case Factory.cancel_issue(root, issue_id) do
+      {:ok, _} -> :ok
+      {:error, :issue_not_found} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp maybe_cancel_factory(_run), do: :ok
 
   defp maybe_apply_factory_decision(%{factory_root: root, issue_id: issue_id}, decision)
        when is_binary(root) and is_binary(issue_id) and decision in [:approve, :reject] do
@@ -390,9 +513,9 @@ defmodule AB.Web.Console.Hub do
 
     default_budget = %{
       turns: 0,
-      max_turns: 48,
+      max_turns: 200,
       tokens: 0,
-      max_tokens: 2_000_000,
+      max_tokens: 4_000_000,
       cost_nano_usd: 0,
       max_cost_nano_usd: 1_000_000_000
     }
@@ -456,9 +579,9 @@ defmodule AB.Web.Console.Hub do
       owner_question: owner_question,
       budget: %{
         turns: 0,
-        max_turns: 48,
+        max_turns: 200,
         tokens: 0,
-        max_tokens: 2_000_000,
+        max_tokens: 4_000_000,
         cost_nano_usd: 0,
         max_cost_nano_usd: 1_000_000_000
       }

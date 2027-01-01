@@ -76,17 +76,48 @@ defmodule AB.Factory.Exec do
   end
 
   @spec check(String.t(), [String.t()]) :: :ok | {:error, term()}
-  def check(dir, ["mix" | args]), do: run_check_helper(dir, "mix", args)
+  def check(dir, command) do
+    case check_with_output(dir, command) do
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+    end
+  end
 
-  def check(dir, [command | args]) do
+  @doc false
+  @spec check_with_output(String.t(), [String.t()]) ::
+          {:ok, %{output: binary(), duration_ms: non_neg_integer()}} | {:error, term()}
+  def check_with_output(dir, ["mix" | args]) do
+    started = System.monotonic_time(:millisecond)
+
+    case run_check_helper(dir, "mix", args) do
+      {:ok, output} ->
+        {:ok,
+         %{output: output, duration_ms: max(System.monotonic_time(:millisecond) - started, 0)}}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
+  def check_with_output(dir, [command | args]) do
+    started = System.monotonic_time(:millisecond)
+
     case Executable.resolve(command) do
       {:ok, %{kind: :batch}} ->
-        run_check_helper(dir, command, args)
+        case run_check_helper(dir, command, args) do
+          {:ok, output} ->
+            {:ok,
+             %{output: output, duration_ms: max(System.monotonic_time(:millisecond) - started, 0)}}
+
+          {:error, _} = error ->
+            error
+        end
 
       {:ok, executable} ->
         with {:ok, launch} <- prepare_resolved(executable, args, [{"SSH_AUTH_SOCK", ""}]),
-             {:ok, _} <- run_launch(launch, 120_000, @git_limit, cwd: dir) do
-          :ok
+             {:ok, output} <- run_launch(launch, 120_000, @git_limit, cwd: dir) do
+          {:ok,
+           %{output: output, duration_ms: max(System.monotonic_time(:millisecond) - started, 0)}}
         end
 
       {:error, reason} when reason in [:not_found, :enoent] ->
@@ -126,10 +157,7 @@ defmodule AB.Factory.Exec do
       encoded
     ]
 
-    case run("erl", argv, 120_000, @git_limit, [{"SSH_AUTH_SOCK", ""}], []) do
-      {:ok, _} -> :ok
-      {:error, reason} -> {:error, reason}
-    end
+    run("erl", argv, 120_000, @git_limit, [{"SSH_AUTH_SOCK", ""}], [])
   end
 
   defp run(program, args, timeout, max_output, env, process_opts) do

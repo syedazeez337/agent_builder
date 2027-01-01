@@ -51,9 +51,13 @@ jobs:
       - name: Format, compile, audit, tests
         run: mix check
 
-      - name: Release smoke test (start, readiness over RPC, stop)
+      - name: Release smoke test — ab_agent (11-app headless core)
         shell: pwsh
-        run: ./scripts/release-smoke.ps1 -Path "${{ runner.temp }}/agent_builder-release"
+        run: ./scripts/release-smoke.ps1 -Release ab_agent -Path "${{ runner.temp }}/ab-agent-release"
+
+      - name: Release smoke test — ab_factory (13-app autonomous factory)
+        shell: pwsh
+        run: ./scripts/release-smoke.ps1 -Release ab_factory -Path "${{ runner.temp }}/ab-factory-release"
 
   lean-verify:
     name: lean-verify (ubuntu-latest)

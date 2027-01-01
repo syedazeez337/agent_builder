@@ -193,4 +193,46 @@ defmodule AB.Tools.ElishTest do
       assert {:error, :cyclic_job_dag} = Elish.run_batch(cyclic, dir, ctx)
     end
   end
+
+  describe "large-file grep memory safety (gcode-to-text OOM regression)" do
+    @tag :tmp_dir
+    test "grep -n on a 100,000-line file succeeds under tight max_heap_size without OOM", %{
+      tmp_dir: dir
+    } do
+      path = Path.join(dir, "large.gcode")
+
+      lines =
+        for i <- 1..100_000 do
+          cond do
+            i == 500 -> "M486 S0 ; object start\n"
+            i == 99_500 -> "M486 S1 ; object end\n"
+            true -> "G1 X10.123 Y20.456 E0.01\n"
+          end
+        end
+
+      File.write!(path, lines)
+      ctx = make_context(dir)
+
+      parent = self()
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          Process.flag(:max_heap_size, %{size: 2_000_000, kill: true, error_logger: false})
+          res1 = Elish.run("grep -n M486 large.gcode", dir, ctx)
+          res2 = Elish.run("grep -n G1 large.gcode", dir, ctx)
+          send(parent, {:done, res1, res2})
+        end)
+
+      assert_receive {:done, {:ok, r1}, {:ok, r2}}, 10_000
+      assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 5_000
+
+      assert r1["exit_code"] == 0
+      assert r1["output"] =~ "large.gcode:500:M486 S0 ; object start"
+      assert r1["output"] =~ "large.gcode:99500:M486 S1 ; object end"
+
+      # Match-almost-everything query is output-capped and must not OOM.
+      assert r2["exit_code"] == 0
+      assert byte_size(r2["output"]) > 0
+    end
+  end
 end

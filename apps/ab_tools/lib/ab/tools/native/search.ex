@@ -838,7 +838,9 @@ defmodule AB.Tools.Native.Search do
   end
 
   defp compile_matchers(query, false, case_insensitive?) do
-    opts = if case_insensitive?, do: [:caseless, :unicode], else: [:unicode]
+    # Include :multiline so ^ and $ anchors match line boundaries in whole-file prefilters.
+    opts =
+      if case_insensitive?, do: [:caseless, :multiline, :unicode], else: [:multiline, :unicode]
 
     case :re.compile(query, opts) do
       {:ok, mp} ->

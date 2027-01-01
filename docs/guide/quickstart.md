@@ -117,7 +117,36 @@ reports `failed`, `held_step` and `held_effect`. Inspect the journal and compare
 the remote branch or PR before creating a replacement issue. The approve and
 reject commands act only on tier C owner decisions.
 
-Use an owner-controlled checkout, state directory and check command. The
+Use an owner-controlled checkout, state directory and check command.
+
+## Explicit OpenRouter / OpenAI-compatible configuration
+
+You can also configure explicit worker and reviewer models from distinct families
+against OpenRouter or any OpenAI-compatible endpoint:
+
+```powershell
+$env:OPENROUTER_API_KEY = Get-Secret OPENROUTER_API_KEY -AsPlainText
+$env:AB_FACTORY_WORKER_MODEL = 'deepseek/deepseek-v4.1-flash-1214'
+$env:AB_FACTORY_REVIEW_MODEL = 'anthropic/claude-sonnet-4'
+$env:AB_FACTORY_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
+
+mix ab.factory doctor
+```
+
+## OTP Releases (Windows, macOS, Linux)
+
+Three clean OTP release profiles are defined in root `mix.exs`:
+
+- `ab_agent` — 11-app headless coding agent core (`MIX_ENV=prod mix release ab_agent`)
+- `ab_factory` — 13-app autonomous factory (`MIX_ENV=prod mix release ab_factory`)
+- `ab_console` — factory + LiveView console + code explorer + MCP (`MIX_ENV=prod mix release ab_console`)
+
+Verify any release locally with:
+
+```powershell
+./scripts/release-smoke.ps1 -Release ab_agent
+./scripts/release-smoke.ps1 -Release ab_factory
+```
 verification process executes repository code under your OS account. Keep the
 scratch task small so the full diff fits the 9 KiB review limit.
 

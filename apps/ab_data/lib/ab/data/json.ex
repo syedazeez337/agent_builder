@@ -496,6 +496,13 @@ defmodule AB.Data.JSON do
     JSON.protocol_encode(value, encoder)
   end
 
+  # Flatten large encoded strings into off-heap ref-counted binaries so
+  # escape-heavy payloads do not accumulate giant cons-list iodata trees on
+  # bounded process heaps.
+  defp strict_encode(value, encoder) when is_binary(value) and byte_size(value) >= 1_024 do
+    value |> JSON.protocol_encode(encoder) |> IO.iodata_to_binary()
+  end
+
   defp strict_encode(value, encoder) do
     JSON.protocol_encode(value, encoder)
   end
@@ -537,6 +544,10 @@ defmodule AB.Data.JSON do
   defp canonical_encode(value, _encoder) when is_integer(value) do
     check_integer_limit!(value)
     canonical_integer(value)
+  end
+
+  defp canonical_encode(value, _encoder) when is_binary(value) and byte_size(value) >= 1_024 do
+    value |> canonical_string!() |> IO.iodata_to_binary()
   end
 
   defp canonical_encode(value, _encoder) when is_binary(value) do

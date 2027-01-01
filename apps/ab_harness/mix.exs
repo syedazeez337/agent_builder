@@ -26,9 +26,11 @@ defmodule AB.Harness.MixProject do
     [
       {:ab_agent, in_umbrella: true},
       {:ab_data, in_umbrella: true},
+      {:ab_factory, in_umbrella: true},
       {:ab_observe, in_umbrella: true},
       {:ab_platform, in_umbrella: true},
       {:ab_process, in_umbrella: true},
+      {:ab_workspace, in_umbrella: true},
       {:telemetry, "~> 1.3", manager: :mix, override: true},
       {:stream_data, "~> 1.2", only: :test}
     ]

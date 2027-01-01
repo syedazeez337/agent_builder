@@ -14,7 +14,9 @@ defmodule AB.Index.Application do
       {Registry, keys: :unique, name: AB.Index.Registry},
       {Task.Supervisor, name: AB.Index.TaskSupervisor},
       {DynamicSupervisor, name: AB.Index.StoreSupervisor, strategy: :one_for_one},
-      AB.Index.Hoard
+      AB.Index.Hoard,
+      {Registry, keys: :unique, name: AB.LSP.Registry},
+      {DynamicSupervisor, name: AB.LSP.ClientSupervisor, strategy: :one_for_one}
     ]
 
     Supervisor.start_link(children, strategy: :rest_for_one, name: AB.Index.Supervisor)

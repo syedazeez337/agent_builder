@@ -404,6 +404,37 @@ defmodule AB.Index do
       :ets.insert(ets, {{:callers, id}, list})
     end)
 
+    :ets.insert(ets, {:bm25, bm25})
+
+    components
+    |> Map.values()
+    |> Enum.group_by(& &1.name)
+    |> Enum.each(fn {name, comps} ->
+      sorted = Enum.sort_by(comps, &{&1.path, &1.start_line, &1.id})
+      :ets.insert(ets, {{:by_name, name}, sorted})
+    end)
+
+    components
+    |> Map.values()
+    |> Enum.group_by(& &1.path)
+    |> Enum.each(fn {path, comps} ->
+      sorted = Enum.sort_by(comps, &{&1.start_line, &1.id})
+      :ets.insert(ets, {{:file_components, path}, sorted})
+    end)
+
+    graph.call_edges
+    |> Enum.group_by(& &1.to)
+    |> Enum.each(fn {to_id, edges} ->
+      refs =
+        edges
+        |> Enum.map(fn edge ->
+          %{from: edge.from, path: edge.path, line: edge.line, kind: edge.kind}
+        end)
+        |> Enum.sort_by(&{&1.path, &1.line, &1.from})
+
+      :ets.insert(ets, {{:references, to_id}, refs})
+    end)
+
     %__MODULE__{
       root: root,
       ets: ets,

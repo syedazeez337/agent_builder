@@ -22,3 +22,8 @@ erl_crash.dump
 /tmp/
 
 .claude/settings.local.json
+
+# Python bytecode caches (e.g. Harbor scripts).
+__pycache__/
+*.py[cod]
+
