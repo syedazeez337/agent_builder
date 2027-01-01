@@ -6,6 +6,11 @@ defmodule AB.Agent.Server do
   alias AB.Observe.Clock
   require Logger
 
+  # Bounded per BEAM robustness principles, sized for 200K+ token conversations
+  # and request JSON encoding without OOM-killing long multi-turn runs.
+  @server_max_heap_words 16_000_000
+  @step_max_heap_words 32_000_000
+
   @type stop_reason :: :cancelled | :deadline
   @type phase ::
           :booting
@@ -51,7 +56,13 @@ defmodule AB.Agent.Server do
   def init({root, id, %AB.Agent.Options{initial: initial, runtime: runtime}}) do
     Process.set_label({:ab_agent, id})
     Process.flag(:trap_exit, true)
-    Process.flag(:max_heap_size, %{size: 1_500_000, kill: true, error_logger: false})
+
+    Process.flag(:max_heap_size, %{
+      size: @server_max_heap_words,
+      kill: true,
+      error_logger: false
+    })
+
     Logger.metadata(rung: 10, run_id: id)
 
     data = %__MODULE__{root: root, id: id, initial: initial, runtime: runtime}
@@ -174,7 +185,13 @@ defmodule AB.Agent.Server do
 
     Task.Supervisor.async(AB.Agent.Tasks, fn ->
       Process.set_label({:ab_agent_step, data.id})
-      Process.flag(:max_heap_size, %{size: 2_000_000, kill: true, error_logger: true})
+
+      Process.flag(:max_heap_size, %{
+        size: @step_max_heap_words,
+        kill: true,
+        error_logger: true
+      })
+
       Logger.metadata(rung: 10, run_id: data.id)
 
       try do
