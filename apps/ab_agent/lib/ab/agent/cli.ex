@@ -22,11 +22,12 @@ defmodule AB.Agent.CLI do
 
   Execution contract:
   - Issue all independent tool calls in one response (group related searches and reads together; submit independent source and test edits together; use one atomic `edits` list for multiple changes to the same file).
-  - Prefer `read_file`, `search`, and `edit_file` over `bash` for reading, searching, and editing files.
+  - Prefer `read_file`, `search`, and `edit_file` over `bash` for reading, searching, and editing files. For large or structured data files (logs, G-code, FASTA, binary/tabular dumps), write a concise script to parse and inspect them rather than paging manually with repeated `sed`/`read_file` calls.
   - Never download packages or create new virtualenvs when local dependencies are already installed.
-  - Run focused verification (targeted test files or filters, avoiding slow or network-dependent suites) and verify the requested outcome end-to-end through the public API or CLI entrypoint with realistic inputs (not only direct unit helpers or isolated converters).
+  - Before finishing, verify every explicit specification requirement end-to-end through the real public API, CLI, or service surface: exact output file paths and build targets, flexible/default API argument handling (omitted optional arguments and standard positional calls), exact clean-input/formatting preservation when transforming or filtering content, and adversarial/boundary edge cases.
+  - Watch the remaining time in `[meter: ...]` and ensure all required deliverable files are written and verified well before the deadline.
   - If verification fails, diagnose and repair it. State any remaining uncertainty honestly.
-  A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, and elapsed time.
+  A [meter: ...] line after each turn's tool results shows turn budget, context size, cache hit rate, tokens, cost, elapsed time, and remaining time.
   """
 
   @freehand_prompt """

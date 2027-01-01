@@ -23,7 +23,6 @@ defmodule AB.Agent.Tools.FreehandExec do
   alias AB.Tools.{AsyncJob, Context, Elish, Redact}
 
   @default_timeout_s 120
-  @default_test_timeout_s 25
   @max_timeout_s 86_400
   @max_output_bytes 65_536
   @test_runner_re ~r/(?:^|[;&|]\s*|\s)(?:pytest|py\.test|python3?\s+-m\s+(?:pytest|unittest)|mix\s+test|cargo\s+test|go\s+test|npm\s+test|pnpm\s+test|yarn\s+test|jest|vitest|rspec|phpunit)(?:\s|$)/i
@@ -150,14 +149,7 @@ defmodule AB.Agent.Tools.FreehandExec do
       when is_binary(command) do
     explicit_timeout? = Map.has_key?(input, "timeout_s")
     test_runner? = not explicit_timeout? and exploratory_test_command?(command)
-
-    timeout_s =
-      cond do
-        explicit_timeout? -> Map.get(input, "timeout_s")
-        test_runner? -> @default_test_timeout_s
-        true -> @default_timeout_s
-      end
-
+    timeout_s = Map.get(input, "timeout_s", @default_timeout_s)
     timeout_ms = timeout_s * 1_000
 
     result =

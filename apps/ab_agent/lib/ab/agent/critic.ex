@@ -18,13 +18,16 @@ defmodule AB.Agent.Critic do
   alias AB.Tools.Native.{ReadFile, Search}
 
   @max_turns 12
+  @max_format_retries 2
   @max_provider_retries 3
+  @critic_max_tokens 16_384
   @retryable_errors [:rate_limited, :overloaded, :server_error, :unavailable, :transport]
-  @max_heap_words 8_000_000
+  @max_heap_words 16_000_000
   @max_critic_timeout_ms 180_000
   @min_remaining_ms 45_000
-  @max_tool_output_bytes 4_000
+  @max_tool_output_bytes 8_000
   @max_feedback_bytes 4_000
+  @verdict_tool_name "submit_verdict"
   @critic_tools [FreehandExec, ReadFile, Search]
 
   @type review_outcome ::
@@ -145,11 +148,11 @@ defmodule AB.Agent.Critic do
   @doc "Parses a critic JSON verdict from raw assistant text."
   @spec parse_verdict(String.t()) :: {:ok, map()} | {:error, :invalid_verdict}
   def parse_verdict(text) when is_binary(text) do
-    candidates = [
-      String.trim(text),
-      extract_fenced_json(text),
-      extract_outer_json_object(text)
-    ]
+    candidates =
+      [String.trim(text)] ++
+        extract_all_fenced_json(text) ++
+        extract_balanced_json_objects(text) ++
+        [extract_outer_json_object(text)]
 
     Enum.find_value(candidates, {:error, :invalid_verdict}, fn
       nil ->
@@ -254,17 +257,38 @@ defmodule AB.Agent.Critic do
         ctx,
         deadline,
         run_id,
-        1
+        1,
+        0
       )
     end
   end
 
-  defp loop_turns(_messages, _tools, _snapshot, _runtime, _ctx, _deadline, _run_id, turn)
+  defp loop_turns(
+         _messages,
+         _tools,
+         _snapshot,
+         _runtime,
+         _ctx,
+         _deadline,
+         _run_id,
+         turn,
+         _format_retries
+       )
        when turn > @max_turns do
     {:error, :critic_turn_limit}
   end
 
-  defp loop_turns(messages, tools, snapshot, runtime, ctx, deadline, run_id, turn) do
+  defp loop_turns(
+         messages,
+         tools,
+         snapshot,
+         runtime,
+         ctx,
+         deadline,
+         run_id,
+         turn,
+         format_retries
+       ) do
     remaining = Clock.remaining(runtime.clock, deadline)
 
     if remaining < 5_000 do
@@ -277,8 +301,8 @@ defmodule AB.Agent.Critic do
           {messages ++
              [
                {:user,
-                "Final turn: stop calling tools and output ONLY your JSON verdict now based on all probes you already ran."}
-             ], []}
+                "Final turn: stop running probes and call `#{@verdict_tool_name}` now (or output ONLY your JSON verdict) based on all probes you already ran."}
+             ], [verdict_tool_definition()]}
         else
           {messages, tools}
         end
@@ -287,8 +311,8 @@ defmodule AB.Agent.Critic do
         model: snapshot["model"],
         messages: turn_messages,
         tools: turn_tools,
-        max_tokens: 4_096,
-        reasoning_effort: nil
+        max_tokens: @critic_max_tokens,
+        reasoning_effort: :high
       }
 
       with {:ok, adapter, options} <-
@@ -297,35 +321,82 @@ defmodule AB.Agent.Critic do
              call_with_retry(adapter, request, options, runtime.clock, deadline, 0) do
         {text_parts, tool_calls} = split_response_content(response.content)
 
-        if tool_calls == [] or final_turn? do
-          final_text = Enum.join(text_parts, "\n")
+        case extract_verdict_tool_call(tool_calls) do
+          {:ok, verdict} ->
+            {:ok, verdict, turn}
 
-          case parse_verdict(final_text) do
-            {:ok, verdict} -> {:ok, verdict, turn}
-            {:error, reason} -> {:error, reason}
-          end
-        else
-          assistant_msg = {:assistant, response.content}
+          :none ->
+            cond do
+              tool_calls == [] or final_turn? ->
+                final_text = Enum.join(text_parts, "\n")
 
-          tool_results =
-            Enum.map(tool_calls, fn call ->
-              output = execute_critic_tool(call, ctx, deadline)
-              {:tool_result, call.id, output}
-            end)
+                case parse_verdict(final_text) do
+                  {:ok, verdict} ->
+                    {:ok, verdict, turn}
 
-          loop_turns(
-            messages ++ [assistant_msg | tool_results],
-            tools,
-            snapshot,
-            runtime,
-            ctx,
-            deadline,
-            run_id,
-            turn + 1
-          )
+                  {:error, _reason}
+                  when format_retries < @max_format_retries and not final_turn? ->
+                    nudge =
+                      "You did not call `#{@verdict_tool_name}` or emit a valid JSON verdict. " <>
+                        "Either call a probe tool to keep verifying, or call `#{@verdict_tool_name}` now with boolean `done`, `feedback`, and `checklist`."
+
+                    next_messages =
+                      if response.content != [] do
+                        messages ++ [{:assistant, response.content}, {:user, nudge}]
+                      else
+                        messages ++ [{:user, nudge}]
+                      end
+
+                    loop_turns(
+                      next_messages,
+                      tools,
+                      snapshot,
+                      runtime,
+                      ctx,
+                      deadline,
+                      run_id,
+                      turn + 1,
+                      format_retries + 1
+                    )
+
+                  {:error, reason} ->
+                    {:error, reason}
+                end
+
+              true ->
+                assistant_msg = {:assistant, response.content}
+
+                tool_results =
+                  Enum.map(tool_calls, fn call ->
+                    output = execute_critic_tool(call, ctx, deadline)
+                    {:tool_result, call.id, output}
+                  end)
+
+                loop_turns(
+                  messages ++ [assistant_msg | tool_results],
+                  tools,
+                  snapshot,
+                  runtime,
+                  ctx,
+                  deadline,
+                  run_id,
+                  turn + 1,
+                  format_retries
+                )
+            end
         end
       end
     end
+  end
+
+  defp extract_verdict_tool_call(tool_calls) when is_list(tool_calls) do
+    Enum.find_value(tool_calls, :none, fn
+      %{name: @verdict_tool_name, args: %{"done" => done} = args} when is_boolean(done) ->
+        {:ok, args}
+
+      _ ->
+        nil
+    end)
   end
 
   defp call_with_retry(adapter, request, options, clock, deadline, attempt) do
@@ -430,7 +501,37 @@ defmodule AB.Agent.Critic do
         "description" => mod.description(),
         "input_schema" => mod.input_schema()
       }
-    end)
+    end) ++ [verdict_tool_definition()]
+  end
+
+  defp verdict_tool_definition do
+    %{
+      "name" => @verdict_tool_name,
+      "description" =>
+        "Submit your final verification verdict after running real probes against every core requirement.",
+      "input_schema" => %{
+        "type" => "object",
+        "required" => ["done", "feedback", "checklist"],
+        "additionalProperties" => false,
+        "properties" => %{
+          "done" => %{"type" => "boolean"},
+          "feedback" => %{"type" => "string"},
+          "checklist" => %{
+            "type" => "array",
+            "items" => %{
+              "type" => "object",
+              "required" => ["requirement", "met", "evidence"],
+              "additionalProperties" => false,
+              "properties" => %{
+                "requirement" => %{"type" => "string"},
+                "met" => %{"type" => "boolean"},
+                "evidence" => %{"type" => "string"}
+              }
+            }
+          }
+        }
+      }
+    }
   end
 
   defp critic_system_prompt(mode) do
@@ -450,12 +551,12 @@ defmodule AB.Agent.Critic do
       "1. CHECKLIST: enumerate the task's real requirements as a WEIGHTED list (3=core, 2=important, 1=nice-to-have), covering EVERY one. " <>
       "Name the deep correctness property the task hinges on (where a passing-looking solution could still be wrong) and put a weight-3 item there.\n" <>
       "2. VERIFY BY RUNNING (observation, not reading): for EACH item, probe the ACTUAL deliverable and ground your claim ONLY in output you observe. " <>
-      "Run it through the real surface its user/test hits (command, route, CLI, or API) and recompute expected answers independently from the spec. " <>
+      "Run it through the real surface its user/test hits (command, route, CLI, or API), test alternative/minimal/default argument conventions, " <>
+      "check exact artifact paths, test clean-input preservation AND adversarial edge cases, and recompute expected answers independently from the spec. " <>
       "You may write and run throwaway probes under /tmp (never in the workspace). A clean read settles nothing.\n" <>
       "3. VERDICT: judge strictly ONLY from evidence you observed. `done`=true ONLY when probes you ran positively demonstrate every core requirement holds. " <>
       "NEVER MUTATE THE DELIVERABLE: do not modify, delete, overwrite, or reset workspace files; throwaway probes go in /tmp.\n\n" <>
-      "When you have probed EVERY requirement, STOP calling tools and output ONLY this JSON on your final turn:\n" <>
-      "{\"done\": false, \"feedback\": \"concrete gap + observed output vs required result\", \"checklist\": [{\"requirement\": \"...\", \"met\": false, \"evidence\": \"probe run + observed output\"}]}"
+      "When you have probed EVERY requirement, call the `#{@verdict_tool_name}` tool with your final verdict (`done`, `feedback`, and `checklist`)."
   end
 
   defp build_critic_user_prompt(snapshot, ctx, mode) do
@@ -533,10 +634,62 @@ defmodule AB.Agent.Critic do
 
   defp summarize_trajectory(_), do: "(no trajectory)"
 
-  defp extract_fenced_json(text) do
-    case Regex.run(~r/```(?:json)?\s*(\{.*?\})\s*```/s, text) do
-      [_, json] -> json
-      _ -> nil
+  defp extract_all_fenced_json(text) do
+    ~r/```(?:json)?\s*(\{.*?\})\s*```/s
+    |> Regex.scan(text, capture: :all_but_first)
+    |> List.flatten()
+    |> Enum.reverse()
+  end
+
+  defp extract_balanced_json_objects(text) do
+    len = byte_size(text)
+
+    if len < 2 do
+      []
+    else
+      collect_balanced_objects(text, 0, len, [])
+      |> Enum.reverse()
+    end
+  end
+
+  defp collect_balanced_objects(_bin, idx, len, acc) when idx >= len, do: acc
+
+  defp collect_balanced_objects(bin, idx, len, acc) do
+    if :binary.at(bin, idx) == ?{ do
+      case scan_balanced_object(bin, idx + 1, len, 1, false, false) do
+        {:ok, end_idx} ->
+          obj = binary_part(bin, idx, end_idx - idx + 1)
+          collect_balanced_objects(bin, end_idx + 1, len, [obj | acc])
+
+        :incomplete ->
+          collect_balanced_objects(bin, idx + 1, len, acc)
+      end
+    else
+      collect_balanced_objects(bin, idx + 1, len, acc)
+    end
+  end
+
+  defp scan_balanced_object(_bin, idx, len, _depth, _in_str, _esc) when idx >= len,
+    do: :incomplete
+
+  defp scan_balanced_object(bin, idx, len, depth, true, true),
+    do: scan_balanced_object(bin, idx + 1, len, depth, true, false)
+
+  defp scan_balanced_object(bin, idx, len, depth, true, false) do
+    case :binary.at(bin, idx) do
+      ?\\ -> scan_balanced_object(bin, idx + 1, len, depth, true, true)
+      ?" -> scan_balanced_object(bin, idx + 1, len, depth, false, false)
+      _ -> scan_balanced_object(bin, idx + 1, len, depth, true, false)
+    end
+  end
+
+  defp scan_balanced_object(bin, idx, len, depth, false, _esc) do
+    case :binary.at(bin, idx) do
+      ?" -> scan_balanced_object(bin, idx + 1, len, depth, true, false)
+      ?{ -> scan_balanced_object(bin, idx + 1, len, depth + 1, false, false)
+      ?} when depth == 1 -> {:ok, idx}
+      ?} -> scan_balanced_object(bin, idx + 1, len, depth - 1, false, false)
+      _ -> scan_balanced_object(bin, idx + 1, len, depth, false, false)
     end
   end
 

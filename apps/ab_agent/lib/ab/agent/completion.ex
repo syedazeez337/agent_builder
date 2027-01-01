@@ -26,7 +26,7 @@ defmodule AB.Agent.Completion do
   @early_trigger_fraction 0.20
   @mutating_tools MapSet.new(["edit_file", "write_file", "create_file", "patch"])
   @inspection_tools MapSet.new(["read_file", "search", "list_files", "inspect"])
-  @trivial_shell_re ~r/\A\s*(?:pwd|ls(?:\s+[^;&|]*)?|cat\s+[^><;&|]*|head\s+[^;&|]*|tail\s+[^;&|]*|echo\s+[^><;&|]*|which\s+[^;&|]*|whoami|env|git\s+(?:status|diff|log|branch)(?:\s+[^;&|]*)?)\s*\z/i
+  @trivial_shell_re ~r/\A\s*(?:pwd|ls(?:\s+[^;&|]*)?|cat\s+[^><;&|]*|head\s+[^;&|]*|tail\s+[^;&|]*|echo\s+[^><;&|]*|which\s+[^;&|]*|whoami|env|chmod\s+[^;&|]*|chown\s+[^;&|]*|mkdir\s+[^;&|]*|cp\s+[^;&|]*|mv\s+[^;&|]*|rm\s+[^;&|]*|wc\s+[^;&|]*|stat\s+[^;&|]*|file\s+[^;&|]*|find\s+[^;&|]*|grep\s+[^;&|]*|sed\s+(?!-i)[^;&|]*|git\s+(?:status|diff|log|branch)(?:\s+[^;&|]*)?)\s*\z/i
   @shell_write_re ~r/(?:(?:^|[;&|\s])(?:\d?>>?)\s*(?!\/dev\/null\b)([A-Za-z0-9_.\/-]*[\/.][A-Za-z0-9_.-]+)|\btee\s+(?:-a\s+)?([A-Za-z0-9_.\/-]*[\/.][A-Za-z0-9_.-]+)|\bsed\s+-i\b)/i
 
   @type state :: %{required(String.t()) => term()}
@@ -267,21 +267,17 @@ defmodule AB.Agent.Completion do
     mode = state["mode"] || "user_recheck_early"
     early_triggered? = state["early_triggered"] == true
     nudges = state["nudges"] || 0
-    max_nudges = state["max_nudges"] || @default_max_nudges
     rev = state["revision"] || 0
     threshold_ms = trunc(wall_ms * @early_trigger_fraction)
 
-    if mode == "user_recheck_early" and not early_triggered? and nudges < max_nudges and
+    if mode == "user_recheck_early" and not early_triggered? and
          rev > 0 and remaining_ms <= threshold_ms and remaining_ms >= @min_remaining_ms do
-      emit_rejected(:early_time_recheck, nudges + 1, length(unverified_files(state)))
+      emit_rejected(:early_time_recheck, nudges, length(unverified_files(state)))
 
-      next =
-        state
-        |> Map.put("early_triggered", true)
-        |> Map.put("nudges", nudges + 1)
+      next = Map.put(state, "early_triggered", true)
 
       {:verify, next,
-       "Time budget is nearly exhausted (~20% remaining). Before we call this done, please wrap up and double-check your work by actually running what you changed the way it really gets used (the command, route, or test someone would actually hit) and read the actual output and exit code. Fix anything that is wrong and ensure required deliverables and services are intact."}
+       "Time budget is nearly exhausted (~20% remaining). Immediately write and finalize any required deliverable files, then double-check your work by actually running what you changed the way it really gets used and reading the actual output and exit code. Fix anything that is wrong and ensure required deliverables and services are intact."}
     else
       :noop
     end

@@ -103,16 +103,16 @@ defmodule AB.Agent.Cascade do
           {:high, :post_audit_failure}
 
         loop_hit? ->
-          {:medium, :doom_loop_recovery}
+          {:high, :doom_loop_recovery}
 
         completion_nudges > 0 ->
           {:high, :completion_audit}
 
         latest_err_class in ["command_stalled", "command_timeout"] ->
-          {:medium, :stall_or_timeout_recovery}
+          {:high, :stall_or_timeout_recovery}
 
         recent_failures >= 2 ->
-          {:medium, :error_recovery}
+          {:high, :error_recovery}
 
         turns == 0 and complex_task?(snapshot) ->
           {:high, :initial_architecture}
@@ -128,6 +128,9 @@ defmodule AB.Agent.Cascade do
 
         MapSet.member?(@inspection_tools, latest_tool) ->
           {:medium, :routine_inspection}
+
+        complex_task?(snapshot) ->
+          {:high, :complex_exec_turn}
 
         true ->
           {:medium, :exec_turn}

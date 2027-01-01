@@ -140,8 +140,15 @@ class ABAgentHarbor(BaseInstalledAgent):
 
         # Derive task-aware deadline from explicit wall_ms, env override, or Harbor timeout (with 45s grace).
         env_wall_ms = os.environ.get("AB_AGENT_WALL_MS")
-        harbor_timeout_s = getattr(self, "timeout_sec", None) or getattr(
-            environment, "timeout_sec", None
+        harbor_timeout_s = (
+            getattr(self, "timeout_sec", None)
+            or getattr(environment, "agent_timeout_sec", None)
+            or getattr(environment, "timeout_sec", None)
+            or (
+                int(os.environ["HARBOR_AGENT_TIMEOUT_SEC"])
+                if os.environ.get("HARBOR_AGENT_TIMEOUT_SEC", "").isdigit()
+                else None
+            )
         )
         if self.wall_ms is not None:
             effective_wall_ms = int(self.wall_ms)
@@ -150,7 +157,8 @@ class ABAgentHarbor(BaseInstalledAgent):
         elif harbor_timeout_s:
             effective_wall_ms = max(int(harbor_timeout_s) - 45, 30) * 1_000
         else:
-            effective_wall_ms = 1_800_000
+            # Default to 855s (14m15s) so internal wrap-up fires before standard 900s Harbor task timeouts.
+            effective_wall_ms = 855_000
 
         # Stream trajectory directly into Harbor's mounted /logs/agent so partial
         # turns, timing spans, and cost survive even on external CancelledError.

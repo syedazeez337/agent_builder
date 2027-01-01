@@ -223,6 +223,22 @@ defmodule AB.Agent.CompletionTest do
     assert early_msg =~ "double-check your work"
     refute early_msg =~ "[completion_check:"
     assert after_early["early_triggered"] == true
+    # Early time wrap-up warning must NOT disarm the normal completion gate nudge budget.
+    assert after_early["nudges"] == 0
+    assert {:verify, _after_gate, _} = Completion.evaluate(after_early, 150_000)
     assert :noop = Completion.evaluate_early(after_early, 150_000, 1_000_000)
+  end
+
+  test "housekeeping shell commands (chmod, grep, sed, mkdir) do not satisfy verification" do
+    mutated =
+      Completion.initial(true)
+      |> Completion.record_tool("edit_file", true, %{"path" => "app.py"})
+      |> Completion.record_tool("bash", true, %{"command" => "chmod 644 app.py"}, 0)
+      |> Completion.record_tool("bash", true, %{"command" => "grep -n def app.py"}, 0)
+      |> Completion.record_tool("bash", true, %{"command" => "wc -l app.py"}, 0)
+
+    assert Completion.unverified_files(mutated) == ["app.py"]
+    assert {:verify, _, msg} = Completion.evaluate(mutated, 60_000)
+    assert msg =~ "app.py"
   end
 end

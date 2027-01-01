@@ -58,7 +58,7 @@ defmodule AB.Agent.V10ReasoningAndGroundingTest do
 
     assert {:high, :implementation_turn} = Cascade.route(edit_turn, :turn)
 
-    # Stall/timeout recovery -> :medium
+    # Stall/timeout recovery -> :high (never downgrade on errors/stalls)
     stall_turn = %{
       base
       | "turns" => 4,
@@ -67,7 +67,28 @@ defmodule AB.Agent.V10ReasoningAndGroundingTest do
         ]
     }
 
-    assert {:medium, :stall_or_timeout_recovery} = Cascade.route(stall_turn, :turn)
+    assert {:high, :stall_or_timeout_recovery} = Cascade.route(stall_turn, :turn)
+
+    # Multi-failure recovery -> :high
+    multi_err_turn = %{
+      base
+      | "turns" => 4,
+        "recent_tools" => [
+          %{"tool" => "bash", "hash" => "a", "ok" => false},
+          %{"tool" => "bash", "hash" => "b", "ok" => false}
+        ]
+    }
+
+    assert {:high, :error_recovery} = Cascade.route(multi_err_turn, :turn)
+
+    # Complex task bash execution -> :high
+    complex_bash = %{
+      complex
+      | "turns" => 4,
+        "recent_tools" => [%{"tool" => "bash", "hash" => "ok", "ok" => true}]
+    }
+
+    assert {:high, :complex_exec_turn} = Cascade.route(complex_bash, :turn)
 
     # Pre-completion audit turn -> :high
     audit_turn = %{base | "turns" => 5, "completion" => %{"nudges" => 1}}

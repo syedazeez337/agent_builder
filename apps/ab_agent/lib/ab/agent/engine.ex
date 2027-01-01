@@ -1233,9 +1233,9 @@ defmodule AB.Agent.Engine do
          call,
          clock,
          _deadline,
-         _nudge
+         nudge
        ) do
-    text = format_live_output(output, spillover_opts(store, call["id"]))
+    text = format_live_output(output, spillover_opts(store, call["id"])) <> (nudge || "")
 
     snapshot
     |> add_tool_result(text, clock)
@@ -1360,8 +1360,15 @@ defmodule AB.Agent.Engine do
       end
 
     elapsed_part =
-      case {clock, snapshot["started_at_ms"]} do
-        {clk, start} when not is_nil(clk) and is_integer(start) ->
+      case {clock, snapshot["started_at_ms"], snapshot["expires_at"]} do
+        {clk, start, exp}
+        when not is_nil(clk) and is_integer(start) and is_integer(exp) ->
+          now = Clock.system_time(clk)
+          secs = max(div(now - start, 1_000), 0)
+          rem_s = max(div(exp - now, 1_000), 0)
+          " | #{secs}s (#{rem_s}s left)"
+
+        {clk, start, _} when not is_nil(clk) and is_integer(start) ->
           secs = max(div(Clock.system_time(clk) - start, 1_000), 0)
           " | #{secs}s"
 
@@ -1492,7 +1499,7 @@ defmodule AB.Agent.Engine do
   defp format_tool_payload(%{"exit_code" => exit_code, "cwd" => cwd, "output" => output}, opts)
        when is_integer(exit_code) and is_binary(cwd) and is_binary(output) do
     cleaned = Observation.clean_shell_output(output)
-    body = middle_truncate(cleaned, 6_000, 1_500, 3_800, nil, opts)
+    body = middle_truncate(cleaned, 16_000, 4_000, 10_000, nil, opts)
     "exit_code: #{exit_code} (cwd: #{cwd})\n" <> body
   end
 

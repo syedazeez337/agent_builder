@@ -192,4 +192,127 @@ defmodule AB.Agent.CriticTest do
     assert gate["decision"] == "rejected"
     assert gate["mode"] == "user_recheck_early"
   end
+
+  test "parse_verdict prefers the final fenced JSON block and ignores earlier braces in prose" do
+    text = """
+    I checked the probe output `{status: ok}` and ran:
+    ```json
+    {"sample": "not a verdict"}
+    ```
+    Final verdict:
+    ```json
+    {"done": false, "feedback": "ars(dnorm, 100) failed", "checklist": [{"requirement": "positional args", "met": false, "evidence": "lower error"}]}
+    ```
+    """
+
+    assert {:ok, %{"done" => false, "feedback" => "ars(dnorm, 100) failed"}} =
+             Critic.parse_verdict(text)
+  end
+
+  @tag :tmp_dir
+  test "critic accepts typed submit_verdict tool calls directly", %{tmp_dir: root} do
+    defmodule VerdictToolAdapter do
+      import ExUnit.Assertions
+      alias AB.Provider.Result
+
+      def turn(request, _opts) do
+        assert Enum.any?(request.tools, &(&1["name"] == "submit_verdict"))
+        assert request.max_tokens >= 16_384
+        assert request.reasoning_effort == :high
+
+        {:ok,
+         %Result{
+           stop_reason: :tool_use,
+           content: [
+             {:tool_use, "call_v1", "submit_verdict",
+              %{
+                "done" => false,
+                "feedback" => "clean HTML was mutated",
+                "checklist" => [
+                  %{
+                    "requirement" => "preserve clean HTML",
+                    "met" => false,
+                    "evidence" => "<br> became <br/>"
+                  }
+                ]
+              }}
+           ]
+         }}
+      end
+    end
+
+    snapshot = %{
+      "worktree" => root,
+      "model" => "test-model",
+      "provider" => "mock",
+      "base" => [["user", "Build filter.py preserving clean HTML"]],
+      "completion" => %{"revision" => 2, "modified_files" => %{"filter.py" => 1}},
+      "independent_review" => true,
+      "critic_rounds" => 0
+    }
+
+    runtime = %{
+      clock: AB.Observe.Clock.system(),
+      adapter: VerdictToolAdapter,
+      provider_options: []
+    }
+
+    deadline = System.monotonic_time(:millisecond) + 120_000
+    {:ok, run_id} = AB.Data.ID.new("run")
+
+    assert {:ok, {:rejected, objection}, %{done: false, turns: 1}} =
+             Critic.review(snapshot, runtime, deadline, run_id)
+
+    assert objection =~ "clean HTML was mutated"
+    assert objection =~ "<br> became <br/>"
+  end
+
+  @tag :tmp_dir
+  test "critic nudges once on empty/prose turn before succeeding on turn 2", %{tmp_dir: root} do
+    counter = start_supervised!({Agent, fn -> 0 end})
+
+    defmodule NudgeThenVerdictAdapter do
+      alias AB.Provider.Result
+
+      def turn(_request, opts) do
+        counter = Keyword.fetch!(opts, :counter)
+        n = Agent.get_and_update(counter, fn c -> {c + 1, c + 1} end)
+
+        if n == 1 do
+          {:ok, %Result{stop_reason: :max_tokens, content: []}}
+        else
+          {:ok,
+           %Result{
+             stop_reason: :tool_use,
+             content: [
+               {:tool_use, "call_v2", "submit_verdict",
+                %{"done" => true, "feedback" => "all probes passed", "checklist" => []}}
+             ]
+           }}
+        end
+      end
+    end
+
+    snapshot = %{
+      "worktree" => root,
+      "model" => "test-model",
+      "provider" => "mock",
+      "base" => [["user", "Build tool"]],
+      "completion" => %{"revision" => 2, "modified_files" => %{}},
+      "independent_review" => true,
+      "critic_rounds" => 0
+    }
+
+    runtime = %{
+      clock: AB.Observe.Clock.system(),
+      adapter: NudgeThenVerdictAdapter,
+      provider_options: [counter: counter]
+    }
+
+    deadline = System.monotonic_time(:millisecond) + 120_000
+    {:ok, run_id} = AB.Data.ID.new("run")
+
+    assert {:ok, :approved, %{done: true, turns: 2}} =
+             Critic.review(snapshot, runtime, deadline, run_id)
+  end
 end
