@@ -68,12 +68,14 @@ defmodule AB.Factory do
     with {:ok, normalized} <- Config.normalize(root) do
       _ = Dispatcher.cancel(normalized, id)
 
-      case Registry.lookup(AB.Factory.Registry, Ledger.key(normalized, id)) do
+      key = Ledger.key(normalized, id)
+
+      case Registry.lookup(AB.Factory.Registry, key) do
         [{pid, _}] -> _ = DynamicSupervisor.terminate_child(AB.Factory.Issues, pid)
         [] -> :ok
       end
 
-      Ledger.exclusive(Ledger.key(normalized, id), fn ->
+      exclusive_after_stop(key, 20, fn ->
         Ledger.open(normalized, id, false, fn journal ->
           with {:ok, issue} <- Ledger.read(journal) do
             if issue.phase in [:merged, :failed] do
@@ -89,6 +91,17 @@ defmodule AB.Factory do
           end
         end)
       end)
+    end
+  end
+
+  defp exclusive_after_stop(key, attempts, fun) do
+    case Ledger.exclusive(key, fun) do
+      {:error, :busy} when attempts > 1 ->
+        Process.sleep(25)
+        exclusive_after_stop(key, attempts - 1, fun)
+
+      other ->
+        other
     end
   end
 
